@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install pdd-kit
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/githubnext/pdd-kit/main/scripts/install.sh | bash -s -- --version 0.0.15 --minimal
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Verus + Rust toolchain
+        run: pdd-kit tool verus install
+
+      - name: Verify and run the Verus trust gate
+        run: |
+          set -eu
+          tools="${PDD_KIT_TOOLS_HOME:-$HOME/.pdd-kit/tools}"
+          v="$tools/verus/0.2026.11.29.f823b28/.verus/verus-x86-linux"
+          r="$tools/rust/1.100.0"
+          export RUSTUP_HOME="$r/rustup"
+          export RUSTUP_TOOLCHAIN='1.100.0-x86_64-unknown-linux-gnu'
+          export RUSTUP_AUTO_INSTALL=0
+          export PATH="$v:$r/bin:$PATH"
+          export VERUS_Z3_PATH="$v/z3"
+          cargo fmt --manifest-path Cargo.toml --check
+          cargo clippy --manifest-path Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path Cargo.toml
+          pdd-kit tool verus ready
+          node .github/pdd-kit/trust-gate.mjs verus --crate crates/shm-core
