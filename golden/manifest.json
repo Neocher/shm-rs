@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "source": {
+    "repo": "Neocher/self-evolving-hypergraph-memory",
+    "git_commit": "deb64e0",
+    "generator": "scripts/capture_contracts.py",
+    "captured_at": "2026-12-24",
+    "mode": "offline-static"
+  },
+  "counts": {
+    "http_routes": 67,
+    "http_contracts": 12,
+    "mcp_v1": 4,
+    "mcp_v2": 6,
+    "a2a": 7,
+    "acp": 3,
+    "cli": 9,
+    "sdk": 19,
+    "health_keys": 21,
+    "drift": 10
+  }
+}

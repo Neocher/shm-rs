@@ -1,0 +1,17 @@
+[
+  {
+    "action": "shm:write",
+    "method": "POST",
+    "path": "/action/shm:write"
+  },
+  {
+    "action": "shm:retrieve",
+    "method": "POST",
+    "path": "/action/shm:retrieve"
+  },
+  {
+    "action": "shm:health",
+    "method": "POST",
+    "path": "/action/shm:health"
+  }
+]

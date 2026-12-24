@@ -1,0 +1,38 @@
+[
+  {
+    "subcommand": "write",
+    "help": "写入感觉缓冲区 (Layer1)"
+  },
+  {
+    "subcommand": "episode",
+    "help": "创建情节节点 (Layer2)"
+  },
+  {
+    "subcommand": "retrieve",
+    "help": "三级融合检索"
+  },
+  {
+    "subcommand": "search",
+    "help": "纯向量检索"
+  },
+  {
+    "subcommand": "health",
+    "help": "深度健康检查"
+  },
+  {
+    "subcommand": "dream",
+    "help": "触发梦境"
+  },
+  {
+    "subcommand": "communities",
+    "help": "列出社区"
+  },
+  {
+    "subcommand": "hyperedges",
+    "help": "列出超边"
+  },
+  {
+    "subcommand": "cypher",
+    "help": "执行只读 Cypher 查询"
+  }
+]

@@ -1,0 +1,28 @@
+{
+  "keys": [
+    "status",
+    "graph_connected",
+    "faiss_loaded",
+    "dream_scheduler_running",
+    "timestamp",
+    "stats.version",
+    "stats.version_name",
+    "stats.uptime_seconds",
+    "stats.vector_index_size",
+    "stats.faiss_index_size",
+    "stats.chain_verified",
+    "stats.node_count",
+    "stats.hyperedge_count",
+    "stats.last_dream_time",
+    "stats.dream_run_count",
+    "stats.circuit_breaker",
+    "stats.memory.memory_status",
+    "stats.write_queue",
+    "community_metrics.total",
+    "community_metrics.placeholder_summary_ratio",
+    "community_metrics.single_node_ratio"
+  ],
+  "record_if_present": [
+    "community_metrics.*"
+  ]
+}
