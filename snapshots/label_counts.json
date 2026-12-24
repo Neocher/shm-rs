@@ -1,0 +1,28 @@
+{
+  "node_labels": {
+    "EpisodeNode": 589,
+    "HyperedgeNode": 83,
+    "SessionNode": 0,
+    "VisualNode": 0,
+    "PropertyVerNode": 0,
+    "CommunityNode": 52451,
+    "SystemNode": 1,
+    "ConflictNode": 6,
+    "EntityNode": 492,
+    "AtomicFactNode": 491,
+    "OntologyType": 23,
+    "OntologyEntity": 188,
+    "Conceptual": 0
+  },
+  "edge_labels": {
+    "HEBBIAN_CONNECTION": 430,
+    "COMMUNITY_MEMBER": 405137,
+    "MENTIONS": 2453,
+    "IS_A": 185,
+    "RELATES_TO": 1496,
+    "FACT_MENTIONS": 521,
+    "SUPERSEDES": 2
+  },
+  "node_total": 54324,
+  "hyperedge_count": 83
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "source": {
+    "repo": "Neocher/self-evolving-hypergraph-memory",
+    "git_commit": "deb64e0",
+    "captured_at": "2026-12-24T10:49:28.093665+00:00",
+    "note": "point-in-time; data/ is live-written"
+  },
+  "data_files": [
+    {
+      "name": "audit_chain.json",
+      "size": 247660070,
+      "mtime": "2026-12-24T10:42:21.951378+00:00"
+    },
+    {
+      "name": "community_members_index.json",
+      "size": 18166099,
+      "mtime": "2026-12-24T08:30:11.683612+00:00"
+    },
+    {
+      "name": "shm_overgraph_db",
+      "size": 392101903,
+      "mtime": "2026-12-23T18:21:35.734239+00:00",
+      "note": "segments+WAL, not committed"
+    }
+  ],
+  "runtime_ref": {
+    "node_count": 54324,
+    "hyperedge_count": 83,
+    "vector_index_size": 570,
+    "dream_run_count": 10968,
+    "write_queue": null
+  },
+  "fixtures": {
+    "label_counts": "label_counts.json",
+    "audit_chain": "audit_chain_summary.json",
+    "community_index": "community_index_summary.json",
+    "vector_topk": "vector_topk.json",
+    "sample_fixtures": "sample_fixtures.json"
+  }
+}

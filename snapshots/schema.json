@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "shm-rs data snapshot",
+  "type": "object",
+  "required": ["manifest", "label_counts", "audit_chain_summary", "community_index_summary", "vector_topk", "sample_fixtures"],
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "required": ["schema_version", "source", "data_files", "runtime_ref", "fixtures"],
+      "properties": {
+        "schema_version": {"type": "integer", "minimum": 1},
+        "source": {"type": "object", "required": ["repo", "git_commit", "captured_at"]},
+        "data_files": {"type": "array", "minItems": 3},
+        "runtime_ref": {"type": "object", "required": ["node_count", "hyperedge_count"]},
+        "fixtures": {"type": "object", "required": ["label_counts", "audit_chain", "community_index", "vector_topk", "sample_fixtures"]}
+      }
+    },
+    "label_counts": {
+      "type": "object",
+      "required": ["node_labels", "edge_labels", "node_total", "hyperedge_count"],
+      "properties": {
+        "node_labels": {"type": "object", "minProperties": 13},
+        "edge_labels": {"type": "object"},
+        "node_total": {"type": "integer", "minimum": 0},
+        "hyperedge_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "audit_chain_summary": {
+      "type": "object",
+      "required": ["block_count", "first_hash", "last_hash", "hash_algorithm", "hash_formula"],
+      "properties": {
+        "block_count": {"type": "integer", "minimum": 0},
+        "hash_algorithm": {"const": "blake3"}
+      }
+    },
+    "community_index_summary": {
+      "type": "object",
+      "required": ["_meta", "sample"],
+      "properties": {
+        "_meta": {"type": "object", "required": ["edge_total", "community_total"]},
+        "sample": {"type": "array", "minItems": 1}
+      }
+    },
+    "vector_topk": {
+      "type": "object",
+      "required": ["queries", "dim", "top_k"],
+      "properties": {
+        "dim": {"const": 512},
+        "queries": {"type": "array", "minItems": 1}
+      }
+    },
+    "sample_fixtures": {
+      "type": "object",
+      "required": ["node_samples", "total_nodes"],
+      "properties": {
+        "node_samples": {"type": "array", "minItems": 1}
+      }
+    }
+  }
+}
