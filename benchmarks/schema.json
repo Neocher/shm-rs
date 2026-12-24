@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "shm-rs M0 performance baseline",
+  "type": "object",
+  "required": ["schema_version", "env", "method", "retrieval", "write", "memory", "reference"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "env": {
+      "type": "object",
+      "required": ["host", "cpu_model", "python_commit", "captured_at", "interpreter", "instance"]
+    },
+    "method": {
+      "type": "object",
+      "required": ["percentile", "unit", "warmup_retrieval", "concurrency"],
+      "properties": {
+        "percentile": {"const": "nearest-rank"},
+        "unit": {"const": "ms"},
+        "warmup_retrieval": {"type": "integer", "minimum": 0},
+        "concurrency": {"type": "array", "minItems": 2}
+      }
+    },
+    "retrieval": {
+      "type": "object",
+      "required": ["single", "concurrency_8", "concurrency_12"],
+      "properties": {
+        "single": {"type": "object", "required": ["samples", "cache_hits", "p50_ms", "p95_ms", "measured", "source"]},
+        "concurrency_8": {"type": "object", "required": ["samples", "cache_hits", "req_per_s", "measured", "source"]},
+        "concurrency_12": {"type": "object", "required": ["samples", "cache_hits", "req_per_s", "measured", "source"]}
+      }
+    },
+    "write": {
+      "type": "object",
+      "required": ["samples", "p50_ms", "p95_ms", "ops_per_s", "measured", "source"]
+    },
+    "memory": {
+      "type": "object",
+      "required": ["rss_mb", "sample_point", "via", "measured", "source", "volatile"]
+    },
+    "reference": {
+      "type": "object",
+      "required": ["sd_retrieve_median_s", "sd_rss_mb", "sd_reranker_s", "sd_char_ngram_s"]
+    }
+  }
+}

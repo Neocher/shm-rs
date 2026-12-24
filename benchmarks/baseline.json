@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "env": {
+    "host": "linux x86_64",
+    "cpu_model": "12th Gen Intel(R) Core(TM) i5-12400F",
+    "load_1m": 1.17,
+    "python_commit": "deb64e0",
+    "captured_at": "2026-12-24T11:20:26.655246+00:00",
+    "interpreter": "3.12.13",
+    "instance": "production-http"
+  },
+  "method": {
+    "percentile": "nearest-rank",
+    "unit": "ms",
+    "warmup_retrieval": 10,
+    "warmup_write": 5,
+    "concurrency": [
+      8,
+      12
+    ]
+  },
+  "retrieval": {
+    "single": {
+      "samples": 100,
+      "cache_hits": 0,
+      "p50_ms": 1227.65,
+      "p95_ms": 2087.71,
+      "min_ms": 617.85,
+      "max_ms": 18588.11,
+      "measured": true,
+      "source": "production-http"
+    },
+    "concurrency_8": {
+      "samples": 160,
+      "cache_hits": 0,
+      "p50_ms": 1255.89,
+      "p95_ms": 1819.86,
+      "req_per_s": 5.17,
+      "measured": true,
+      "source": "production-http"
+    },
+    "concurrency_12": {
+      "samples": 240,
+      "cache_hits": 0,
+      "p50_ms": 1916.25,
+      "p95_ms": 2465.49,
+      "req_per_s": 6.05,
+      "measured": true,
+      "source": "production-http"
+    }
+  },
+  "write": {
+    "samples": 0,
+    "p50_ms": null,
+    "p95_ms": null,
+    "ops_per_s": null,
+    "measured": false,
+    "source": "sdd-reference",
+    "reference_note": "production write forbidden; isolated instance lacks bge-m3"
+  },
+  "memory": {
+    "rss_mb": 2191.97,
+    "vms_mb": 29468.79,
+    "sample_point": "steady_state",
+    "via": "/health",
+    "measured": true,
+    "source": "production-http",
+    "volatile": true
+  },
+  "reference": {
+    "sd_retrieve_median_s": "1.6-3.0",
+    "sd_rss_mb": 1923,
+    "sd_reranker_s": 0.94,
+    "sd_char_ngram_s": 0.53
+  }
+}
