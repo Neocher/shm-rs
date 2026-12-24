@@ -10,6 +10,8 @@ pub enum ModelError {
     EmptyFactComponent(&'static str),
     /// 超边成员少于 2（`ensure_member_ids_valid` 对照：`ValueError`）。
     HyperedgeTooFewMembers(usize),
+    /// 反序列化时构造要素与派生 id / 归一化名不一致。
+    IdMismatch(&'static str),
 }
 
 impl fmt::Display for ModelError {
@@ -24,6 +26,9 @@ impl fmt::Display for ModelError {
             }
             ModelError::HyperedgeTooFewMembers(n) => {
                 write!(f, "hyperedge must have at least 2 member nodes, got {n}")
+            }
+            ModelError::IdMismatch(field) => {
+                write!(f, "deserialized {field} does not match derived value")
             }
         }
     }

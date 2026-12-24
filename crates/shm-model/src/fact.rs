@@ -1,28 +1,34 @@
 //! AtomicFact 原子事实 + 双时态取代（纯函数，不落库）。
+//!
+//! 字段私有 + 只读 getter；构造走 `AtomicFact::new`（三元组非空 + `fact_<sha1>` 去重）。
+//! 反序列化走 `#[serde(try_from = "AtomicFactRaw")]`，TryFrom 调 `AtomicFact::new` 重校验，
+//! id 与派生值不一致 → `Err`（关闭 `derive(Deserialize)` 绕过构造器的洞）。
 
 use crate::error::ModelError;
 use crate::ids::FactId;
 
 /// 原子事实（Layer3 事实级中间层）。`supersedes/superseded_at/superseded_by` 为双时态
-/// 取代字段；构造走 `AtomicFact::new`（三元组非空 + `fact_<sha1>` 去重）。
+/// 取代字段；字段私有，构造/反序列化均经 `AtomicFact::new` 校验。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "AtomicFactRaw")]
 pub struct AtomicFact {
-    pub id: FactId,
-    pub subject: String,
-    pub predicate: String,
-    pub object: String,
-    pub valid_time: String,
-    pub source_episode: String,
-    pub confidence: f64,
-    pub archived: bool,
-    pub created_at: f64,
-    pub supersedes: Option<FactId>,
-    pub superseded_at: Option<f64>,
-    pub superseded_by: Option<FactId>,
+    id: FactId,
+    subject: String,
+    predicate: String,
+    object: String,
+    valid_time: String,
+    source_episode: String,
+    confidence: f64,
+    archived: bool,
+    created_at: f64,
+    supersedes: Option<FactId>,
+    superseded_at: Option<f64>,
+    superseded_by: Option<FactId>,
 }
 
 impl AtomicFact {
     /// 构造事实：subj/pred/obj 任一空 → `Err`；`id = fact_<sha1(...)>`。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         subject: &str,
         predicate: &str,
@@ -51,6 +57,91 @@ impl AtomicFact {
             superseded_at: None,
             superseded_by: None,
         })
+    }
+
+    pub fn id(&self) -> &FactId {
+        &self.id
+    }
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+    pub fn predicate(&self) -> &str {
+        &self.predicate
+    }
+    pub fn object(&self) -> &str {
+        &self.object
+    }
+    pub fn valid_time(&self) -> &str {
+        &self.valid_time
+    }
+    pub fn source_episode(&self) -> &str {
+        &self.source_episode
+    }
+    pub fn confidence(&self) -> f64 {
+        self.confidence
+    }
+    pub fn archived(&self) -> bool {
+        self.archived
+    }
+    pub fn created_at(&self) -> f64 {
+        self.created_at
+    }
+    pub fn supersedes(&self) -> Option<&FactId> {
+        self.supersedes.as_ref()
+    }
+    pub fn superseded_at(&self) -> Option<f64> {
+        self.superseded_at
+    }
+    pub fn superseded_by(&self) -> Option<&FactId> {
+        self.superseded_by.as_ref()
+    }
+}
+
+/// 反序列化中间体：全 pub，字段名对齐 `AtomicFact` 的序列化输出。
+#[derive(serde::Deserialize)]
+struct AtomicFactRaw {
+    id: FactId,
+    subject: String,
+    predicate: String,
+    object: String,
+    valid_time: String,
+    #[serde(default)]
+    source_episode: String,
+    #[serde(default)]
+    confidence: f64,
+    #[serde(default)]
+    archived: bool,
+    created_at: f64,
+    #[serde(default)]
+    supersedes: Option<FactId>,
+    #[serde(default)]
+    superseded_at: Option<f64>,
+    #[serde(default)]
+    superseded_by: Option<FactId>,
+}
+
+impl TryFrom<AtomicFactRaw> for AtomicFact {
+    type Error = ModelError;
+
+    fn try_from(raw: AtomicFactRaw) -> Result<Self, ModelError> {
+        let mut f = AtomicFact::new(
+            &raw.subject,
+            &raw.predicate,
+            &raw.object,
+            &raw.valid_time,
+            &raw.source_episode,
+            raw.confidence,
+            raw.created_at,
+        )?;
+        // 构造要素与 id 不一致 → Err（禁止静默修正）。
+        if f.id != raw.id {
+            return Err(ModelError::IdMismatch("fact.id"));
+        }
+        f.archived = raw.archived;
+        f.supersedes = raw.supersedes;
+        f.superseded_at = raw.superseded_at;
+        f.superseded_by = raw.superseded_by;
+        Ok(f)
     }
 }
 

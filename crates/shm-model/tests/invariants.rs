@@ -56,7 +56,7 @@ fn hyperedge_rejects_single_member() {
 
     let two = Hyperedge::new(vec![ep("e1"), ep("e2")], HyperedgeType::Episode, 1.0);
     assert!(two.is_ok());
-    assert_eq!(two.unwrap().member_ids.len(), 2);
+    assert_eq!(two.unwrap().member_ids().len(), 2);
 
     let three = Hyperedge::new(
         vec![ep("e1"), ep("e2"), ep("e3")],
@@ -124,9 +124,9 @@ fn supersession_marks_old_and_points_new() {
 
     assert_eq!(outcome.to_mark_superseded.len(), 1);
     let (old_id, ts) = &outcome.to_mark_superseded[0];
-    assert_eq!(*old_id, old.id);
+    assert_eq!(*old_id, *old.id());
     assert_eq!(*ts, 2.0);
-    assert_eq!(outcome.new_supersedes, Some(old.id));
+    assert_eq!(outcome.new_supersedes, Some(old.id().clone()));
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn supersession_newest_old_goes_into_supersedes() {
     // 全部作废
     assert_eq!(outcome.to_mark_superseded.len(), 2);
     // supersedes 只取 created_at 最大那条（older2, created_at=3.0）
-    assert_eq!(outcome.new_supersedes, Some(older2.id));
+    assert_eq!(outcome.new_supersedes, Some(older2.id().clone()));
 }
 
 // ── 5. 8 版链保留 ──────────────────────────────────────────────────────
@@ -343,16 +343,57 @@ fn fuzz_supersession_never_self_referential() {
         let new = AtomicFact::new("S", "P", "new_obj", "", "", 1.0, 50.0).unwrap();
         let outcome = apply_supersession(&active, &new, 51.0);
 
-        let active_ids: BTreeSet<_> = active.iter().map(|f| f.id.clone()).collect();
+        let active_ids: BTreeSet<_> = active.iter().map(|f| f.id().clone()).collect();
         // to_mark_superseded 的 id 都在 active 中，且不等于 new.id
         for (id, _) in &outcome.to_mark_superseded {
             assert!(active_ids.contains(id), "superseded id 不在 active");
-            assert_ne!(id, &new.id, "superseded id 自指 new");
+            assert_ne!(id, new.id(), "superseded id 自指 new");
         }
         // new_supersedes 指向 active 中存在的旧 id，且不等于 new.id
         if let Some(ns) = &outcome.new_supersedes {
             assert!(active_ids.contains(ns), "new_supersedes 不在 active");
-            assert_ne!(ns, &new.id, "new_supersedes 自指");
+            assert_ne!(ns, new.id(), "new_supersedes 自指");
         }
     }
+}
+
+// ── 9. 反序列化拒绝非法输入（关闭 derive(Deserialize) 绕过洞，B1 返修） ──
+
+#[test]
+fn deserialize_rejects_single_member_hyperedge() {
+    let valid = Hyperedge::new(vec![ep("e1"), ep("e2")], HyperedgeType::Episode, 1.0).unwrap();
+    let mut json = serde_json::to_value(&valid).unwrap();
+    json["member_ids"] = serde_json::json!(["e1"]); // 降到 1 成员
+    assert!(serde_json::from_value::<Hyperedge>(json).is_err());
+}
+
+#[test]
+fn deserialize_rejects_empty_entity_name() {
+    let valid = Entity::new("Alice", "Unknown", 1.0).unwrap();
+    let mut json = serde_json::to_value(&valid).unwrap();
+    json["name"] = serde_json::json!("  "); // trim 后为空
+    assert!(serde_json::from_value::<Entity>(json).is_err());
+}
+
+#[test]
+fn deserialize_rejects_empty_fact_predicate() {
+    let valid = AtomicFact::new("Alice", "age", "30", "", "", 1.0, 1.0).unwrap();
+    let mut json = serde_json::to_value(&valid).unwrap();
+    json["predicate"] = serde_json::json!("  "); // trim 后为空
+    assert!(serde_json::from_value::<AtomicFact>(json).is_err());
+}
+
+#[test]
+fn deserialize_rejects_id_mismatch() {
+    // Entity id 与 name 不一致 → Err(IdMismatch)
+    let valid = Entity::new("Alice", "Unknown", 1.0).unwrap();
+    let mut json = serde_json::to_value(&valid).unwrap();
+    json["name"] = serde_json::json!("Bob"); // id 仍是 ent_<sha1("alice")>
+    assert!(serde_json::from_value::<Entity>(json).is_err());
+
+    // AtomicFact id 与三元组不一致 → Err(IdMismatch)
+    let f = AtomicFact::new("Alice", "age", "30", "", "", 1.0, 1.0).unwrap();
+    let mut fj = serde_json::to_value(&f).unwrap();
+    fj["object"] = serde_json::json!("31"); // id 仍是 fact_<sha1(...,30,...)>
+    assert!(serde_json::from_value::<AtomicFact>(fj).is_err());
 }
