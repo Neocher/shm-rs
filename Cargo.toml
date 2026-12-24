@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/shm-core"]
+members = ["crates/shm-core", "crates/shm-model"]
 
 [profile.release]
 opt-level = 3
