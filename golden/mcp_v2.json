@@ -1,0 +1,45 @@
+[
+  {
+    "name": "shm_add_memory",
+    "parameters": [
+      "content",
+      "source",
+      "namespace",
+      "visibility"
+    ],
+    "returns": "str"
+  },
+  {
+    "name": "shm_search_memory",
+    "parameters": [
+      "query",
+      "top_k",
+      "namespace",
+      "include_shared",
+      "session_ts"
+    ],
+    "returns": "str"
+  },
+  {
+    "name": "shm_get_stats",
+    "parameters": [],
+    "returns": "str"
+  },
+  {
+    "name": "shm_trigger_dream",
+    "parameters": [],
+    "returns": "str"
+  },
+  {
+    "name": "shm_list_ontology",
+    "parameters": [],
+    "returns": "str"
+  },
+  {
+    "name": "shm_audit_node",
+    "parameters": [
+      "node_id"
+    ],
+    "returns": "str"
+  }
+]

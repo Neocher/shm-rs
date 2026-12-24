@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 vstd = "=0.0.0-2026-11-29-0413"
 
+[dev-dependencies]
+serde_json = "1"
+
 [package.metadata.verus]
 verify = true
 

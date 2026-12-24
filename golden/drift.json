@@ -1,0 +1,62 @@
+[
+  {
+    "id": "drift-01",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK search_vector 发 top_k，而 /search/vector 要 limit"
+  },
+  {
+    "id": "drift-02",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK query_cypher 读 results，而 /query 返回 rows"
+  },
+  {
+    "id": "drift-03",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK create_hyperedge 发 node_ids/name，而 /hyperedges 要 member_ids(min 2)+type"
+  },
+  {
+    "id": "drift-04",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK add_episode/add_sensory 不发 source_type/metadata/visibility，API 全字段"
+  },
+  {
+    "id": "drift-05",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK search 默认 top_k=5，API RetrieveRequest top_k 上限/默认不同"
+  },
+  {
+    "id": "drift-06",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK trigger_dream 只调 /memories/dream/trigger，缺 /dream/notify 方法（Hermes 协议）"
+  },
+  {
+    "id": "drift-07",
+    "surface": "a2a",
+    "frozen": true,
+    "desc": "A2A /memory/search 请求 SearchVectorRequest(limit)，客户端侧仍可能发 top_k"
+  },
+  {
+    "id": "drift-08",
+    "surface": "mcp_v1",
+    "frozen": true,
+    "desc": "MCP v1 四工具走 gateway pipeline_*，返回键与 v2 六工具 JSON 不一致"
+  },
+  {
+    "id": "drift-09",
+    "surface": "cli",
+    "frozen": true,
+    "desc": "CLI search --top-k 映射 top_k，打 /search/vector 时 API 要 limit"
+  },
+  {
+    "id": "drift-10",
+    "surface": "sdk",
+    "frozen": true,
+    "desc": "SDK stats() 依赖 health().stats 键，API 无独立 /stats 端点"
+  }
+]

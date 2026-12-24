@@ -1,0 +1,337 @@
+[
+  {
+    "method": "GET",
+    "path": "/communities",
+    "summary": "列出所有社区 (Layer3)"
+  },
+  {
+    "method": "GET",
+    "path": "/communities/{community_id}",
+    "summary": "查询社区详情"
+  },
+  {
+    "method": "GET",
+    "path": "/conflicts",
+    "summary": "列出所有未解决冲突（含 OCC 版本信息）"
+  },
+  {
+    "method": "POST",
+    "path": "/conflicts/{conflict_id}/resolve",
+    "summary": "标记冲突为已解决"
+  },
+  {
+    "method": "POST",
+    "path": "/conflicts/resolve-all",
+    "summary": "标记所有冲突为已解决"
+  },
+  {
+    "method": "POST",
+    "path": "/conflicts/reconcile",
+    "summary": "手动触发 OCC 写入消解"
+  },
+  {
+    "method": "GET",
+    "path": "/conflicts/reconcile/log",
+    "summary": "查询 OCC 冲突消解日志"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/dream/trigger",
+    "summary": "显式触发梦境"
+  },
+  {
+    "method": "POST",
+    "path": "/dream/reset",
+    "summary": "强制重启梦境（停止当前 → 重新触发）"
+  },
+  {
+    "method": "POST",
+    "path": "/dream/notify",
+    "summary": "通知调度器有新节点创建"
+  },
+  {
+    "method": "GET",
+    "path": "/dream/candidates",
+    "summary": "列出梦境候选（待审查）"
+  },
+  {
+    "method": "GET",
+    "path": "/dream/candidates/{dream_id}",
+    "summary": "审查梦境候选详情"
+  },
+  {
+    "method": "POST",
+    "path": "/dream/candidates/{dream_id}/apply",
+    "summary": "应用梦境候选到生产库"
+  },
+  {
+    "method": "POST",
+    "path": "/dream/candidates/{dream_id}/discard",
+    "summary": "丢弃梦境候选"
+  },
+  {
+    "method": "POST",
+    "path": "/hyperedges",
+    "summary": "创建超边 (Layer4)"
+  },
+  {
+    "method": "GET",
+    "path": "/hyperedges/{hyperedge_id}",
+    "summary": "查询超边"
+  },
+  {
+    "method": "GET",
+    "path": "/nodes/{node_id}/hyperedges",
+    "summary": "查询节点的所有超边"
+  },
+  {
+    "method": "GET",
+    "path": "/hyperedges",
+    "summary": "列出所有超边"
+  },
+  {
+    "method": "GET",
+    "path": "/hyperedges/by-node/{node_id}",
+    "summary": "查询节点所属的所有超边"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/types",
+    "summary": "注册实体类型"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/types",
+    "summary": "列出所有实体类型"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/types/{name}",
+    "summary": "查询实体类型详情"
+  },
+  {
+    "method": "DELETE",
+    "path": "/ontology/types/{name}",
+    "summary": "删除实体类型"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/edges",
+    "summary": "注册边类型"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/edges",
+    "summary": "列出所有边类型"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/edges/{name}",
+    "summary": "查询边类型详情"
+  },
+  {
+    "method": "DELETE",
+    "path": "/ontology/edges/{name}",
+    "summary": "删除边类型"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/stats",
+    "summary": "本体系统统计"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/discover",
+    "summary": "自动发现候选实体和类型"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/discover/apply",
+    "summary": "应用发现的候选到本体系统"
+  },
+  {
+    "method": "POST",
+    "path": "/batch/relations",
+    "summary": "批量写入关系边"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/export",
+    "summary": "导出本体为 OWL/Turtle"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/match",
+    "summary": "跨系统本体匹配"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/relations/extract",
+    "summary": "关系抽取（正则 + 动态关系缓存）"
+  },
+  {
+    "method": "POST",
+    "path": "/ontology/evolve",
+    "summary": "触发实体属性/关系演化（Schema 自进化 P0-②）"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/entity/{entity_id}/attributes",
+    "summary": "读实体属性侧车（候选 + 固化 + 证据）"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/entity/{entity_id}/relations",
+    "summary": "读实体关系侧车 + 已固化 REL 边"
+  },
+  {
+    "method": "GET",
+    "path": "/ontology/entity/{entity_id}/relations/neighbors",
+    "summary": "1 跳谓词邻居（P2 检索通道）"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/retrieve",
+    "summary": "粗到精三级检索（带降级）"
+  },
+  {
+    "method": "DELETE",
+    "path": "/memories/namespace/{namespace}",
+    "summary": "按命名空间批量删除节点"
+  },
+  {
+    "method": "POST",
+    "path": "/search/vector",
+    "summary": "纯向量检索（直通 FAISS）"
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/{session_id}/memories",
+    "summary": "查询会话的所有记忆"
+  },
+  {
+    "method": "POST",
+    "path": "/sessions/{session_id}/working-memory",
+    "summary": "写入工作记忆（会话级临时上下文，不持久化到GraphLite）"
+  },
+  {
+    "method": "GET",
+    "path": "/sessions/{session_id}/working-memory",
+    "summary": "查询工作记忆（最近N条，按时间倒序）"
+  },
+  {
+    "method": "DELETE",
+    "path": "/sessions/{session_id}/working-memory",
+    "summary": "清除工作记忆（指定memory_id则清除单条）"
+  },
+  {
+    "method": "GET",
+    "path": "/memories/audit/{node_id}",
+    "summary": "查询节点溯源链"
+  },
+  {
+    "method": "GET",
+    "path": "/health",
+    "summary": "深度健康检查"
+  },
+  {
+    "method": "POST",
+    "path": "/query",
+    "summary": "执行 Cypher 查询（只读代理）"
+  },
+  {
+    "method": "GET",
+    "path": "/metrics",
+    "summary": "Prometheus 指标端点"
+  },
+  {
+    "method": "GET",
+    "path": "/evidence/stats",
+    "summary": "置信度统计"
+  },
+  {
+    "method": "POST",
+    "path": "/index/rebuild",
+    "summary": "重建 FAISS 索引"
+  },
+  {
+    "method": "GET",
+    "path": "/procedural/patterns",
+    "summary": "查询程序模式（重复行动模式）"
+  },
+  {
+    "method": "GET",
+    "path": "/conceptual/concepts",
+    "summary": "查询跨社区概念（最高抽象层）"
+  },
+  {
+    "method": "POST",
+    "path": "/conceptual/analyze",
+    "summary": "分析社区并生成概念"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/visual",
+    "summary": "创建视觉记忆节点"
+  },
+  {
+    "method": "GET",
+    "path": "/memories/visual",
+    "summary": "列出视觉记忆"
+  },
+  {
+    "method": "GET",
+    "path": "/memories/visual/{visual_id}",
+    "summary": "查询视觉记忆详情"
+  },
+  {
+    "method": "GET",
+    "path": "/memories/visual/{visual_id}/heatmap",
+    "summary": "生成注意力热图"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/sensory",
+    "summary": "写入感觉缓冲区 (Layer1)"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/multimodal",
+    "summary": "多模态记忆写入 (图像/音频/视频+文本)"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/episodes",
+    "summary": "直接创建情节节点 (Layer2)"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/episodes/batch",
+    "summary": "批量创建情节节点 (Layer2)"
+  },
+  {
+    "method": "GET",
+    "path": "/memories/episodes/{episode_id}",
+    "summary": "查询情节节点"
+  },
+  {
+    "method": "POST",
+    "path": "/episodes/{episode_id}/restore",
+    "summary": "恢复已归档情节节点"
+  },
+  {
+    "method": "POST",
+    "path": "/memories/promote",
+    "summary": "Layer1 → Layer2 提升"
+  },
+  {
+    "method": "GET",
+    "path": "/api/health",
+    "summary": "轻量探活（免认证）"
+  },
+  {
+    "method": "GET",
+    "path": "/api/version",
+    "summary": "版本信息（免认证）"
+  }
+]

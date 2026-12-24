@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "shm-rs contract golden",
+  "type": "object",
+  "required": [
+    "manifest",
+    "http_routes",
+    "http_contracts",
+    "mcp_v1",
+    "mcp_v2",
+    "a2a",
+    "acp",
+    "cli",
+    "sdk",
+    "health",
+    "drift"
+  ],
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "counts"
+      ]
+    },
+    "http_routes": {
+      "type": "array",
+      "minItems": 1
+    },
+    "http_contracts": {
+      "type": "array",
+      "minItems": 1
+    },
+    "mcp_v1": {
+      "type": "array"
+    },
+    "mcp_v2": {
+      "type": "array"
+    },
+    "a2a": {
+      "type": "array"
+    },
+    "acp": {
+      "type": "array"
+    },
+    "cli": {
+      "type": "array"
+    },
+    "sdk": {
+      "type": "array"
+    },
+    "health": {
+      "type": "object",
+      "required": [
+        "keys"
+      ]
+    },
+    "drift": {
+      "type": "array"
+    }
+  }
+}

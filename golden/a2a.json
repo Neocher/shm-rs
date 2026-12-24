@@ -1,0 +1,37 @@
+[
+  {
+    "method": "POST",
+    "path": "/memory/write",
+    "summary": "写入感觉缓冲区"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/store_episode",
+    "summary": "创建情节记忆"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/retrieve",
+    "summary": "三级融合检索"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/search",
+    "summary": "纯向量检索"
+  },
+  {
+    "method": "GET",
+    "path": "/memory/health",
+    "summary": "深度健康检查"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/dream",
+    "summary": "触发梦境管道"
+  },
+  {
+    "method": "GET",
+    "path": "/.well-known/agent-card.json",
+    "summary": "AgentCard 元数据"
+  }
+]

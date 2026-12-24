@@ -1,0 +1,145 @@
+[
+  {
+    "method": "add_sensory",
+    "parameters": [
+      "self",
+      "content",
+      "source",
+      "namespace"
+    ]
+  },
+  {
+    "method": "add_episode",
+    "parameters": [
+      "self",
+      "content",
+      "source",
+      "namespace",
+      "force_promote"
+    ]
+  },
+  {
+    "method": "search",
+    "parameters": [
+      "self",
+      "query",
+      "top_k",
+      "namespace"
+    ]
+  },
+  {
+    "method": "search_vector",
+    "parameters": [
+      "self",
+      "query",
+      "top_k"
+    ]
+  },
+  {
+    "method": "query_cypher",
+    "parameters": [
+      "self",
+      "cypher"
+    ]
+  },
+  {
+    "method": "delete_namespace",
+    "parameters": [
+      "self",
+      "namespace"
+    ]
+  },
+  {
+    "method": "register_entity_type",
+    "parameters": [
+      "self",
+      "name",
+      "description",
+      "parent",
+      "attributes"
+    ]
+  },
+  {
+    "method": "list_entity_types",
+    "parameters": [
+      "self"
+    ]
+  },
+  {
+    "method": "get_entity_type",
+    "parameters": [
+      "self",
+      "name"
+    ]
+  },
+  {
+    "method": "delete_entity_type",
+    "parameters": [
+      "self",
+      "name"
+    ]
+  },
+  {
+    "method": "register_edge_type",
+    "parameters": [
+      "self",
+      "name",
+      "source_types",
+      "target_types",
+      "symmetry"
+    ]
+  },
+  {
+    "method": "list_edge_types",
+    "parameters": [
+      "self"
+    ]
+  },
+  {
+    "method": "get_edge_type",
+    "parameters": [
+      "self",
+      "name"
+    ]
+  },
+  {
+    "method": "delete_edge_type",
+    "parameters": [
+      "self",
+      "name"
+    ]
+  },
+  {
+    "method": "create_hyperedge",
+    "parameters": [
+      "self",
+      "node_ids",
+      "hyperedge_type",
+      "name"
+    ]
+  },
+  {
+    "method": "health",
+    "parameters": [
+      "self"
+    ]
+  },
+  {
+    "method": "stats",
+    "parameters": [
+      "self"
+    ]
+  },
+  {
+    "method": "trigger_dream",
+    "parameters": [
+      "self"
+    ]
+  },
+  {
+    "method": "rebuild_index",
+    "parameters": [
+      "self"
+    ]
+  }
+]

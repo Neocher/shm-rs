@@ -1,0 +1,307 @@
+[
+  {
+    "method": "POST",
+    "path": "/memories/episodes",
+    "summary": "直接创建情节节点 (Layer2)",
+    "request_fields": [
+      "content",
+      "source",
+      "source_type",
+      "metadata",
+      "force_promote",
+      "namespace",
+      "visibility"
+    ],
+    "response_fields": [
+      "episode_id",
+      "content",
+      "tau_initial",
+      "tau_decay_seconds",
+      "created_at",
+      "source",
+      "status",
+      "error"
+    ],
+    "status_codes": [
+      200,
+      401,
+      403,
+      413,
+      429,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/memories/retrieve",
+    "summary": "粗到精三级检索（带降级）",
+    "request_fields": [
+      "query",
+      "top_k",
+      "strategy",
+      "include_shared",
+      "include_archived",
+      "namespace",
+      "session_ts",
+      "include_audit"
+    ],
+    "response_fields": [
+      "results",
+      "degraded",
+      "strategy",
+      "query"
+    ],
+    "status_codes": [
+      200,
+      401,
+      429,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/search/vector",
+    "summary": "纯向量检索（直通 FAISS）",
+    "request_fields": [
+      "query",
+      "limit",
+      "namespace"
+    ],
+    "response_fields": [
+      "results",
+      "faiss_id"
+    ],
+    "status_codes": [
+      200,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "GET",
+    "path": "/health",
+    "summary": "深度健康检查",
+    "request_fields": [],
+    "response_fields": [
+      "status",
+      "graph_connected",
+      "faiss_loaded",
+      "dream_scheduler_running",
+      "stats",
+      "timestamp"
+    ],
+    "status_codes": [
+      200,
+      503
+    ],
+    "error_bodies": [
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/memories/sensory",
+    "summary": "写入感觉缓冲区 (Layer1)",
+    "request_fields": [
+      "content",
+      "source",
+      "namespace",
+      "metadata",
+      "visibility",
+      "force_promote"
+    ],
+    "response_fields": [
+      "episode_id",
+      "content",
+      "source",
+      "status",
+      "error"
+    ],
+    "status_codes": [
+      200,
+      403,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/memories/episodes/batch",
+    "summary": "批量创建情节节点 (Layer2)",
+    "request_fields": [
+      "episodes"
+    ],
+    "response_fields": [
+      "created",
+      "results",
+      "errors"
+    ],
+    "status_codes": [
+      200,
+      403,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/episodes/{episode_id}/restore",
+    "summary": "恢复已归档情节节点",
+    "request_fields": [],
+    "response_fields": [
+      "episode_id",
+      "status",
+      "error"
+    ],
+    "status_codes": [
+      200,
+      404,
+      503
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/memories/promote",
+    "summary": "Layer1 → Layer2 提升",
+    "request_fields": [
+      "episode_id",
+      "force"
+    ],
+    "response_fields": [
+      "episode_id",
+      "status",
+      "error"
+    ],
+    "status_codes": [
+      200,
+      404,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "GET",
+    "path": "/memories/audit/{node_id}",
+    "summary": "查询节点溯源链",
+    "request_fields": [],
+    "response_fields": [
+      "node_id",
+      "chain",
+      "blocks"
+    ],
+    "status_codes": [
+      200,
+      404,
+      503
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/query",
+    "summary": "执行 Cypher 查询（只读代理）",
+    "request_fields": [
+      "query",
+      "params"
+    ],
+    "response_fields": [
+      "rows",
+      "count"
+    ],
+    "status_codes": [
+      200,
+      400,
+      503
+    ],
+    "error_bodies": [
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/memories/dream/trigger",
+    "summary": "显式触发梦境",
+    "request_fields": [],
+    "response_fields": [
+      "dream_id",
+      "status",
+      "error"
+    ],
+    "status_codes": [
+      200,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  },
+  {
+    "method": "POST",
+    "path": "/dream/notify",
+    "summary": "通知调度器有新节点创建",
+    "request_fields": [
+      "node_ids",
+      "source"
+    ],
+    "response_fields": [
+      "status",
+      "error"
+    ],
+    "status_codes": [
+      200,
+      503,
+      422
+    ],
+    "error_bodies": [
+      "{\"error\"}",
+      "{\"detail\"}"
+    ],
+    "live_captured": false
+  }
+]

@@ -1,0 +1,27 @@
+[
+  {
+    "name": "shm_health",
+    "parameters": [],
+    "returns": "str"
+  },
+  {
+    "name": "pipeline_dispatch",
+    "parameters": [
+      "agent",
+      "prompt"
+    ],
+    "returns": "str"
+  },
+  {
+    "name": "pipeline_trio",
+    "parameters": [
+      "prompt"
+    ],
+    "returns": "str"
+  },
+  {
+    "name": "pipeline_status",
+    "parameters": [],
+    "returns": "str"
+  }
+]
