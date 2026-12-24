@@ -1,0 +1,11 @@
+{
+  "block_count": 10968,
+  "first_hash": "dddec966f2955a1e9996ff7a008e5e963b8545fc5600569a415829024ccce008",
+  "last_hash": "9230c37c495d6cc57644dc820590c4b6cdc1faadb4bfa847964092389ae5264a",
+  "first_timestamp": "2026-08-03T05:02:01",
+  "last_timestamp": "2026-12-24T10:42:18",
+  "file_size_bytes": 247660070,
+  "file_mtime": "2026-12-24T10:42:21.951378+00:00",
+  "hash_algorithm": "blake3",
+  "hash_formula": "blake3(prev_hash + blake3(ops_sorted_json) + blake3(stats_sorted_json) + timestamp)"
+}

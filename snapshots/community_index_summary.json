@@ -1,0 +1,411 @@
+{
+  "_meta": {
+    "built_at": 1798101011.5495112,
+    "edge_total": 399631,
+    "community_total": 51801
+  },
+  "community_total_actual": 51801,
+  "sample": [
+    {
+      "cid": "00027a76-4762-4d63-9608-da066c0bee3a",
+      "member_count": 1
+    },
+    {
+      "cid": "027eabc6-aa1b-4555-aa93-2a9505666725",
+      "member_count": 1
+    },
+    {
+      "cid": "05590394-5293-4a4b-b3b9-e00dab3db219",
+      "member_count": 1
+    },
+    {
+      "cid": "07b16864-46f8-4ac4-a7be-6feb60c081cc",
+      "member_count": 1
+    },
+    {
+      "cid": "0a2bc881-e714-4e13-8712-0b9c0208b7ee",
+      "member_count": 1
+    },
+    {
+      "cid": "0cf8ced2-a101-44e9-937b-a4ed31ee6ec6",
+      "member_count": 1
+    },
+    {
+      "cid": "0f80147d-44ae-4fc0-97e8-e2765ebb5cf4",
+      "member_count": 0
+    },
+    {
+      "cid": "12319da2-816b-48fc-b17b-05dc59487e20",
+      "member_count": 1
+    },
+    {
+      "cid": "14c7841d-e3e3-41fc-9970-1221a3b54900",
+      "member_count": 1
+    },
+    {
+      "cid": "1769808a-1bca-4f1a-beae-e6d31a944fbf",
+      "member_count": 1
+    },
+    {
+      "cid": "1a1ed926-1068-47da-aee2-05046431c15a",
+      "member_count": 1
+    },
+    {
+      "cid": "1cbb0f86-ad48-4bed-8948-66d0f5796559",
+      "member_count": 1
+    },
+    {
+      "cid": "1f6c33cc-eeca-4caa-87d0-3e3175fdb0d2",
+      "member_count": 1
+    },
+    {
+      "cid": "21fd7676-9632-43e3-b1cf-5bafedb8bdfe",
+      "member_count": 1
+    },
+    {
+      "cid": "2488ef14-8d5f-4d85-b81f-ff431aefbefa",
+      "member_count": 1
+    },
+    {
+      "cid": "27545ac8-ab64-4f9a-9d88-ddf4ccdd22df",
+      "member_count": 1
+    },
+    {
+      "cid": "2a05396c-330e-4911-98a6-80c6a28cd468",
+      "member_count": 1
+    },
+    {
+      "cid": "2c7aeb6f-1560-4a07-b406-8abe5235dc68",
+      "member_count": 1
+    },
+    {
+      "cid": "2f1b64c8-0806-4ef1-bd9b-29eb2b7ad83d",
+      "member_count": 1
+    },
+    {
+      "cid": "31d8c660-bcd1-4531-8b9d-043221d26d5f",
+      "member_count": 1
+    },
+    {
+      "cid": "349323bf-4ba8-46bc-9b4d-4dfbd7af5350",
+      "member_count": 9
+    },
+    {
+      "cid": "36fb5f0e-ffd9-4d7b-b487-4ef2775d88ed",
+      "member_count": 9
+    },
+    {
+      "cid": "39d45fdc-41af-49f1-a2a2-d2cb9b1c9be9",
+      "member_count": 1
+    },
+    {
+      "cid": "3c89e2d6-6118-496d-a7dd-93a2a3815d07",
+      "member_count": 1
+    },
+    {
+      "cid": "3ee60598-2724-443e-b793-a48e48281d7d",
+      "member_count": 1
+    },
+    {
+      "cid": "4184d368-3e0a-4443-9f25-f6f729b7275e",
+      "member_count": 1
+    },
+    {
+      "cid": "4418263b-f891-414a-9566-ecf6cd7b6ba0",
+      "member_count": 1
+    },
+    {
+      "cid": "46e41903-e6d9-4559-8138-cd84a0639a25",
+      "member_count": 5
+    },
+    {
+      "cid": "4965aad6-73a3-4d93-99f7-c960ed90e4b6",
+      "member_count": 1
+    },
+    {
+      "cid": "4be68a0f-95e8-4f4c-8ea8-d65e0ca86da8",
+      "member_count": 1
+    },
+    {
+      "cid": "4e84c0bf-2e0b-4c72-aad0-8e966dddb3e8",
+      "member_count": 1
+    },
+    {
+      "cid": "51183cc8-31a7-4d8f-b821-040b31a6c735",
+      "member_count": 1
+    },
+    {
+      "cid": "53ae2266-4d30-42cf-aed6-1b04a289ec58",
+      "member_count": 1
+    },
+    {
+      "cid": "561f1477-f7d7-4bd2-919b-59b474db55c7",
+      "member_count": 1
+    },
+    {
+      "cid": "58b1f5fb-dbb0-427b-99be-09b42f44d27b",
+      "member_count": 1
+    },
+    {
+      "cid": "5b34b8a2-80f6-4543-b4e6-6c56dd99aba0",
+      "member_count": 147
+    },
+    {
+      "cid": "5dfae5e2-fbd9-4f6b-9d4d-6511ee673d39",
+      "member_count": 1
+    },
+    {
+      "cid": "6063b647-f834-4080-8a5b-b21ff392b544",
+      "member_count": 1
+    },
+    {
+      "cid": "63032e2b-b51b-4e7e-9594-1204a20d1219",
+      "member_count": 0
+    },
+    {
+      "cid": "65daaff5-796d-468c-ae98-cb67f7182f01",
+      "member_count": 1
+    },
+    {
+      "cid": "6847b2db-7462-4fa8-9926-9a02ace0cbe7",
+      "member_count": 1
+    },
+    {
+      "cid": "6ae5d2c6-47dc-4f12-81c7-187973d18feb",
+      "member_count": 1
+    },
+    {
+      "cid": "6d5898a7-ca9d-485d-90b6-95d3957efb67",
+      "member_count": 1
+    },
+    {
+      "cid": "700456ac-b7ee-4fdd-bc5d-bfe163b0703e",
+      "member_count": 1
+    },
+    {
+      "cid": "729bdfdd-85f2-47cb-91bb-852d1a62fad6",
+      "member_count": 1
+    },
+    {
+      "cid": "751700dc-64ea-4e38-9e6a-2558dee799aa",
+      "member_count": 1
+    },
+    {
+      "cid": "77bf3860-9e39-4d32-b9c4-25b38d5072a0",
+      "member_count": 1
+    },
+    {
+      "cid": "7a593964-3669-4aa7-9b8f-08d29f63ee00",
+      "member_count": 1
+    },
+    {
+      "cid": "7ceba99d-594f-4ef6-8e4c-127b3e502253",
+      "member_count": 1
+    },
+    {
+      "cid": "7f76ba0c-a8c1-421c-b68d-989827fb8c3c",
+      "member_count": 1
+    },
+    {
+      "cid": "82271376-b1ed-40c9-9239-01ee3fdf76e4",
+      "member_count": 1
+    },
+    {
+      "cid": "84cd7fd5-9e84-436c-8013-300f54ae68a7",
+      "member_count": 1
+    },
+    {
+      "cid": "8755cba8-c9f7-4cae-a99e-ff3d709bfd52",
+      "member_count": 1
+    },
+    {
+      "cid": "89d23b3b-3bab-4720-b2ef-7efb7f1eb382",
+      "member_count": 1
+    },
+    {
+      "cid": "8c5f4570-1b0b-4397-8c7d-42e212acfd56",
+      "member_count": 1
+    },
+    {
+      "cid": "8ee240af-58a0-424b-b13a-dcb27d254d0b",
+      "member_count": 1
+    },
+    {
+      "cid": "9170c9c6-9a5e-4d14-b9f5-7701498bff0d",
+      "member_count": 1
+    },
+    {
+      "cid": "93d6a1e8-c3ae-44b8-94dd-df36604ccfb3",
+      "member_count": 1
+    },
+    {
+      "cid": "963a9c7f-8bd3-4e3e-9b6e-8aaab77b2304",
+      "member_count": 9
+    },
+    {
+      "cid": "98e36367-b8b8-45d7-b56e-a63c80902c15",
+      "member_count": 1
+    },
+    {
+      "cid": "9b4504e8-d8c0-4eb6-9b3d-8d5c776701f2",
+      "member_count": 1
+    },
+    {
+      "cid": "9dce7eff-2e34-40f5-a6e4-238d3a43dc49",
+      "member_count": 1
+    },
+    {
+      "cid": "a081ebca-3b86-490c-b208-cf59cf264a5f",
+      "member_count": 1
+    },
+    {
+      "cid": "a355b3cd-a5b3-4dc8-ad1d-9839976711b2",
+      "member_count": 1
+    },
+    {
+      "cid": "a5cbd576-9074-4da5-a92b-3a2d28865416",
+      "member_count": 1
+    },
+    {
+      "cid": "a84af9e9-1f19-4cbd-ada5-99a27e8dbd1f",
+      "member_count": 1
+    },
+    {
+      "cid": "ab0d473c-cb97-48a7-a27c-4cfd09c658f9",
+      "member_count": 1
+    },
+    {
+      "cid": "adc0f086-6727-43ab-acae-2449a534ea72",
+      "member_count": 1
+    },
+    {
+      "cid": "b06b715d-f440-465d-9cfc-16e75bc4db4a",
+      "member_count": 1
+    },
+    {
+      "cid": "b2cdf163-2407-4e7a-8890-49632858bd08",
+      "member_count": 1
+    },
+    {
+      "cid": "b577b125-6f26-4c3f-b077-aa9f6ab1879a",
+      "member_count": 6
+    },
+    {
+      "cid": "b7f492a6-cbad-4344-96b0-b814fdf8afcc",
+      "member_count": 1
+    },
+    {
+      "cid": "bacfb126-94b0-490d-8da5-6400df2a7008",
+      "member_count": 1
+    },
+    {
+      "cid": "bd7bfdf4-cc06-4065-9b5f-31a6c0c43fda",
+      "member_count": 1
+    },
+    {
+      "cid": "bff36e0d-b802-4ec0-8fc7-7ffbad709f87",
+      "member_count": 0
+    },
+    {
+      "cid": "c2586fd6-88b2-451e-80a7-fbd0259865b5",
+      "member_count": 1
+    },
+    {
+      "cid": "c4e9fc42-22b3-4b8a-9fbf-e208ff5878ed",
+      "member_count": 1
+    },
+    {
+      "cid": "c78a889c-0677-4506-862e-6a3f8811e359",
+      "member_count": 7
+    },
+    {
+      "cid": "ca5d3671-158b-4922-a1cb-9e1dbb1053c5",
+      "member_count": 1
+    },
+    {
+      "cid": "ccbf38d0-4605-4dc4-888c-1960442a1562",
+      "member_count": 1
+    },
+    {
+      "cid": "cf64738b-ea56-4803-b11e-19041b048ba7",
+      "member_count": 1
+    },
+    {
+      "cid": "d216c7fe-5d2b-4ccd-a7c2-d99cc7e6820a",
+      "member_count": 120
+    },
+    {
+      "cid": "d4cdb9e5-a2b2-4b25-98fc-77698af0febb",
+      "member_count": 0
+    },
+    {
+      "cid": "d7523a37-fb63-4d98-a150-0c6b3cf4709a",
+      "member_count": 1
+    },
+    {
+      "cid": "d9c4a526-c552-465e-b1ef-104d1961f583",
+      "member_count": 1
+    },
+    {
+      "cid": "dc4a0f5c-5ab2-44fd-a10e-02cd9cd15771",
+      "member_count": 0
+    },
+    {
+      "cid": "ded1a31f-0158-4009-a9ac-fc0519704443",
+      "member_count": 1
+    },
+    {
+      "cid": "e145e2cc-0345-48ff-9303-789cab998643",
+      "member_count": 0
+    },
+    {
+      "cid": "e3f2414e-aa0d-4a8b-8639-1df74b6f0d96",
+      "member_count": 1
+    },
+    {
+      "cid": "e6652149-c337-424e-89f9-9f455488f4af",
+      "member_count": 1
+    },
+    {
+      "cid": "e8ffcac9-9f4b-4917-89db-a8ba912c6b37",
+      "member_count": 1
+    },
+    {
+      "cid": "eba6a93c-4099-43bc-ba19-df9a7ad6b61f",
+      "member_count": 0
+    },
+    {
+      "cid": "ee0e9b75-626b-4c63-865b-72771d5053d7",
+      "member_count": 1
+    },
+    {
+      "cid": "f0718305-21c9-4370-a99b-67fcd5617c79",
+      "member_count": 1
+    },
+    {
+      "cid": "f312e25d-004e-4e1b-a012-8690a64fa320",
+      "member_count": 1
+    },
+    {
+      "cid": "f5b3fbe1-2058-4c91-bef7-24b93c35b43e",
+      "member_count": 1
+    },
+    {
+      "cid": "f8478af6-bee0-453e-a016-12fc01e502fb",
+      "member_count": 1
+    },
+    {
+      "cid": "fac82974-1d80-495e-9bbe-78b7d74bf104",
+      "member_count": 1
+    },
+    {
+      "cid": "fd6fc86f-8962-4d84-8e83-d47f2c86d180",
+      "member_count": 1
+    },
+    {
+      "cid": "ffffa3f4-af7a-4955-863f-b8139a7ded1d",
+      "member_count": 1
+    }
+  ],
+  "sample_size": 100
+}
