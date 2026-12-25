@@ -1,0 +1,16 @@
+//! SHM-RS M3 12 步写入管线骨架（TASK-20261224-13）。
+//!
+//! 只做编排骨架 + 顺序契约：12 个 `WriteStepId` + `PipelineStep` trait +
+//! `WritePipeline` 编排 + 构造期顺序强校验 + 短路/失败语义 + `StepSink`。
+//! 步骤算法（SSM/RPE/defense/ontology/抽取/消歧/版本链/embedding/超边）留 M3 后续子任务。
+
+pub mod error;
+pub mod pipeline;
+pub mod step;
+
+pub use error::PipelineError;
+pub use pipeline::{PipelineOutcome, StepSink, WriteContext, WritePipeline, WriteRequest};
+pub use step::{
+    GateStep, NoopStep, PIPELINE_ORDER, PipelineStep, RpeGateStep, StepOutcome, WriteQueueStep,
+    WriteStepId,
+};
