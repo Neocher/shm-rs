@@ -7,10 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use shm_model::{
-    apply_supersession, retain_largest_community_per_episode, AtomicFact, Community, CommunityId,
-    Conflict, ConflictId, Entity, EntityId, Episode, EpisodeId, FactId, FactTrack, Hyperedge,
-    HyperedgeType, ModelError, PropertyVersion, PropertyVersionId, SourceType, TauShape,
-    VersionChain, PROPERTY_MAX_VERSIONS,
+    AtomicFact, Community, CommunityId, Conflict, ConflictId, Entity, EntityId, Episode, EpisodeId,
+    FactId, FactTrack, Hyperedge, HyperedgeType, ModelError, PROPERTY_MAX_VERSIONS,
+    PropertyVersion, PropertyVersionId, SourceType, TauShape, VersionChain, apply_supersession,
+    retain_largest_community_per_episode,
 };
 
 // ── 工具 ────────────────────────────────────────────────────────────────
@@ -168,7 +168,7 @@ fn version_chain_keeps_latest_eight() {
         chain = chain.push(pv);
     }
     assert_eq!(chain.len(), PROPERTY_MAX_VERSIONS); // == 8
-                                                    // 保留最新 8 版：valid_from 最大的 8 个 = 2..=9
+    // 保留最新 8 版：valid_from 最大的 8 个 = 2..=9
     let versions = chain.versions();
     assert_eq!(versions[0].valid_from, 2.0);
     assert_eq!(versions[7].valid_from, 9.0);
