@@ -12,8 +12,14 @@ pub enum ModelError {
     HyperedgeTooFewMembers(usize),
     /// 反序列化时构造要素与派生 id / 归一化名不一致。
     IdMismatch(&'static str),
+    /// 模态字符串不在五值闭域（`modality_rules.py::MODALITIES`）。
+    InvalidModality(String),
 }
 
+// TRUSTED: Display for ModelError 是标准 trait 实现，用 `write!`/`format_args!` 写格式化
+// 文本（`fmt::Formatter`/`fmt::Write` 是外部类型，Verus 无法验证其写入）；`ModelError` 声明于
+// verus! 外（外部类型，04 既有），且本任务按其 design §二 新增 `InvalidModality(String)` 变体
+// 后落入 trust-gate 的「Verus knows」清单。非证明义务豁免，不削弱任何不变量。
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -29,6 +35,9 @@ impl fmt::Display for ModelError {
             }
             ModelError::IdMismatch(field) => {
                 write!(f, "deserialized {field} does not match derived value")
+            }
+            ModelError::InvalidModality(s) => {
+                write!(f, "invalid modality: {s}")
             }
         }
     }

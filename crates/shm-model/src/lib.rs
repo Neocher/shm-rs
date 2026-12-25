@@ -19,6 +19,7 @@ pub mod fact;
 pub mod hyperedge;
 pub mod ids;
 pub mod instance_key;
+pub mod modality;
 pub mod property_version;
 pub mod state_projection;
 
@@ -33,5 +34,6 @@ pub use ids::{
     CommunityId, ConflictId, EntityId, EpisodeId, FactId, HyperedgeId, PropertyVersionId,
 };
 pub use instance_key::{InstanceKey, IsoWeek, instance_key, iso_week_of, normalize_alias};
+pub use modality::Modality;
 pub use property_version::{PROPERTY_MAX_VERSIONS, PropertyVersion, VersionChain};
 pub use state_projection::{ProjectionRow, ProjectionState, Value, resolve_vec, timeline_vec};
