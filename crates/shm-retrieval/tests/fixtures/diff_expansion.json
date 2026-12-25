@@ -1,0 +1,311 @@
+[
+  {
+    "id": "e-001",
+    "input": {
+      "max_seed": 0.9,
+      "boost": 0.9
+    },
+    "expected": {
+      "score": 0.81
+    }
+  },
+  {
+    "id": "e-002",
+    "input": {
+      "max_seed": 0.9,
+      "boost": 1.5
+    },
+    "expected": {
+      "score": 0.81
+    }
+  },
+  {
+    "id": "e-003",
+    "input": {
+      "max_seed": 0.7,
+      "boost": 0.85
+    },
+    "expected": {
+      "score": 0.595
+    }
+  },
+  {
+    "id": "e-004",
+    "input": {
+      "max_seed": 0.5,
+      "boost": 0.0
+    },
+    "expected": {
+      "score": 0.0
+    }
+  },
+  {
+    "id": "e-005",
+    "input": {
+      "max_seed": 1.0,
+      "boost": -1.0
+    },
+    "expected": {
+      "score": 0.0
+    }
+  },
+  {
+    "id": "e-006",
+    "kind": "orchestrate",
+    "input": {
+      "seeds": [
+        {
+          "node_id": "ep_1",
+          "score": 0.9,
+          "sources": "vector"
+        }
+      ],
+      "entity": [
+        {
+          "node_id": "ent_x",
+          "score": 0.81
+        },
+        {
+          "node_id": "ent_y",
+          "score": 0.5
+        },
+        {
+          "node_id": "ep_1",
+          "score": 0.7
+        }
+      ]
+    },
+    "expected": {
+      "expanded": [
+        {
+          "node_id": "ep_1",
+          "score": 0.9,
+          "sources": "vector+expansion"
+        },
+        {
+          "node_id": "ent_x",
+          "score": 0.81,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_y",
+          "score": 0.5,
+          "sources": "expansion"
+        }
+      ]
+    }
+  },
+  {
+    "id": "e-007",
+    "kind": "orchestrate",
+    "input": {
+      "seeds": [],
+      "entity": [
+        {
+          "node_id": "ent_00",
+          "score": 0.9
+        },
+        {
+          "node_id": "ent_01",
+          "score": 0.89
+        },
+        {
+          "node_id": "ent_02",
+          "score": 0.88
+        },
+        {
+          "node_id": "ent_03",
+          "score": 0.87
+        },
+        {
+          "node_id": "ent_04",
+          "score": 0.86
+        },
+        {
+          "node_id": "ent_05",
+          "score": 0.85
+        },
+        {
+          "node_id": "ent_06",
+          "score": 0.84
+        },
+        {
+          "node_id": "ent_07",
+          "score": 0.83
+        },
+        {
+          "node_id": "ent_08",
+          "score": 0.82
+        },
+        {
+          "node_id": "ent_09",
+          "score": 0.81
+        },
+        {
+          "node_id": "ent_10",
+          "score": 0.8
+        },
+        {
+          "node_id": "ent_11",
+          "score": 0.79
+        },
+        {
+          "node_id": "ent_12",
+          "score": 0.78
+        },
+        {
+          "node_id": "ent_13",
+          "score": 0.77
+        },
+        {
+          "node_id": "ent_14",
+          "score": 0.76
+        },
+        {
+          "node_id": "ent_15",
+          "score": 0.75
+        },
+        {
+          "node_id": "ent_16",
+          "score": 0.74
+        },
+        {
+          "node_id": "ent_17",
+          "score": 0.73
+        },
+        {
+          "node_id": "ent_18",
+          "score": 0.72
+        },
+        {
+          "node_id": "ent_19",
+          "score": 0.71
+        },
+        {
+          "node_id": "ent_20",
+          "score": 0.7
+        },
+        {
+          "node_id": "ent_21",
+          "score": 0.69
+        },
+        {
+          "node_id": "ent_22",
+          "score": 0.68
+        },
+        {
+          "node_id": "ent_23",
+          "score": 0.67
+        },
+        {
+          "node_id": "ent_24",
+          "score": 0.66
+        }
+      ]
+    },
+    "expected": {
+      "expanded": [
+        {
+          "node_id": "ent_00",
+          "score": 0.9,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_01",
+          "score": 0.89,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_02",
+          "score": 0.88,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_03",
+          "score": 0.87,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_04",
+          "score": 0.86,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_05",
+          "score": 0.85,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_06",
+          "score": 0.84,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_07",
+          "score": 0.83,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_08",
+          "score": 0.82,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_09",
+          "score": 0.81,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_10",
+          "score": 0.8,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_11",
+          "score": 0.79,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_12",
+          "score": 0.78,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_13",
+          "score": 0.77,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_14",
+          "score": 0.76,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_15",
+          "score": 0.75,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_16",
+          "score": 0.74,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_17",
+          "score": 0.73,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_18",
+          "score": 0.72,
+          "sources": "expansion"
+        },
+        {
+          "node_id": "ent_19",
+          "score": 0.71,
+          "sources": "expansion"
+        }
+      ]
+    }
+  }
+]

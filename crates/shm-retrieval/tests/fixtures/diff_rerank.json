@@ -1,0 +1,256 @@
+[
+  {
+    "id": "r-001",
+    "input": [
+      {
+        "node_id": "n00",
+        "score": 1.0
+      },
+      {
+        "node_id": "n01",
+        "score": 0.95
+      },
+      {
+        "node_id": "n02",
+        "score": 0.9
+      },
+      {
+        "node_id": "n03",
+        "score": 0.85
+      },
+      {
+        "node_id": "n04",
+        "score": 0.8
+      },
+      {
+        "node_id": "n05",
+        "score": 0.75
+      },
+      {
+        "node_id": "n06",
+        "score": 0.7
+      },
+      {
+        "node_id": "n07",
+        "score": 0.65
+      },
+      {
+        "node_id": "n08",
+        "score": 0.6
+      },
+      {
+        "node_id": "n09",
+        "score": 0.55
+      },
+      {
+        "node_id": "n10",
+        "score": 0.5
+      },
+      {
+        "node_id": "n11",
+        "score": 0.45
+      },
+      {
+        "node_id": "n12",
+        "score": 0.4
+      },
+      {
+        "node_id": "n13",
+        "score": 0.35
+      },
+      {
+        "node_id": "n14",
+        "score": 0.3
+      },
+      {
+        "node_id": "n15",
+        "score": 0.25
+      }
+    ],
+    "expected": [
+      {
+        "node_id": "n00",
+        "score": 1.0
+      },
+      {
+        "node_id": "n01",
+        "score": 0.95
+      },
+      {
+        "node_id": "n02",
+        "score": 0.9
+      },
+      {
+        "node_id": "n03",
+        "score": 0.85
+      },
+      {
+        "node_id": "n04",
+        "score": 0.8
+      },
+      {
+        "node_id": "n05",
+        "score": 0.75
+      },
+      {
+        "node_id": "n06",
+        "score": 0.7
+      },
+      {
+        "node_id": "n07",
+        "score": 0.65
+      },
+      {
+        "node_id": "n08",
+        "score": 0.6
+      },
+      {
+        "node_id": "n09",
+        "score": 0.55
+      },
+      {
+        "node_id": "n10",
+        "score": 0.5
+      },
+      {
+        "node_id": "n11",
+        "score": 0.45
+      },
+      {
+        "node_id": "n12",
+        "score": 0.4
+      },
+      {
+        "node_id": "n13",
+        "score": 0.35
+      },
+      {
+        "node_id": "n14",
+        "score": 0.3
+      },
+      {
+        "node_id": "n15",
+        "score": 0.25
+      }
+    ]
+  },
+  {
+    "id": "r-002",
+    "input": [
+      {
+        "node_id": "n00",
+        "score": 1.0
+      },
+      {
+        "node_id": "n01",
+        "score": 0.95
+      },
+      {
+        "node_id": "n02",
+        "score": 0.9
+      },
+      {
+        "node_id": "n03",
+        "score": 0.85
+      },
+      {
+        "node_id": "n04",
+        "score": 0.8
+      },
+      {
+        "node_id": "n05",
+        "score": 0.75
+      },
+      {
+        "node_id": "n06",
+        "score": 0.7
+      },
+      {
+        "node_id": "n07",
+        "score": 0.65
+      },
+      {
+        "node_id": "n08",
+        "score": 0.6
+      },
+      {
+        "node_id": "n09",
+        "score": 0.55
+      },
+      {
+        "node_id": "n10",
+        "score": 0.5
+      },
+      {
+        "node_id": "n11",
+        "score": 0.45
+      },
+      {
+        "node_id": "n12",
+        "score": 0.4
+      },
+      {
+        "node_id": "n13",
+        "score": 0.35
+      }
+    ],
+    "expected": [
+      {
+        "node_id": "n00",
+        "score": 1.0
+      },
+      {
+        "node_id": "n01",
+        "score": 0.95
+      },
+      {
+        "node_id": "n02",
+        "score": 0.9
+      },
+      {
+        "node_id": "n03",
+        "score": 0.85
+      },
+      {
+        "node_id": "n04",
+        "score": 0.8
+      },
+      {
+        "node_id": "n05",
+        "score": 0.75
+      },
+      {
+        "node_id": "n06",
+        "score": 0.7
+      },
+      {
+        "node_id": "n07",
+        "score": 0.65
+      },
+      {
+        "node_id": "n08",
+        "score": 0.6
+      },
+      {
+        "node_id": "n09",
+        "score": 0.55
+      },
+      {
+        "node_id": "n10",
+        "score": 0.5
+      },
+      {
+        "node_id": "n11",
+        "score": 0.45
+      },
+      {
+        "node_id": "n12",
+        "score": 0.4
+      },
+      {
+        "node_id": "n13",
+        "score": 0.35
+      }
+    ]
+  }
+]

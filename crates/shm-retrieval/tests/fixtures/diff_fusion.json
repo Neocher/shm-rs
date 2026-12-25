@@ -1,0 +1,177 @@
+[
+  {
+    "id": "f-001",
+    "input": {
+      "vector": [
+        {
+          "node_id": "ep_1",
+          "score": 0.82
+        }
+      ],
+      "bm25": [
+        {
+          "node_id": "ep_2",
+          "score": 3.0
+        }
+      ],
+      "entity": [
+        {
+          "node_id": "ent_a",
+          "score": 1.3
+        }
+      ]
+    },
+    "expected": {
+      "fused": [
+        {
+          "node_id": "ep_2",
+          "score": 0.3,
+          "sources": "bm25"
+        },
+        {
+          "node_id": "ep_1",
+          "score": 0.287,
+          "sources": "vector"
+        },
+        {
+          "node_id": "ent_a",
+          "score": 0.25,
+          "sources": "entity"
+        }
+      ]
+    }
+  },
+  {
+    "id": "f-002",
+    "input": {
+      "vector": [
+        {
+          "node_id": "ep_1",
+          "score": 0.8
+        }
+      ],
+      "bm25": [
+        {
+          "node_id": "ep_1",
+          "score": 3.0
+        }
+      ],
+      "entity": []
+    },
+    "expected": {
+      "fused": [
+        {
+          "node_id": "ep_1",
+          "score": 0.58,
+          "sources": "vector+bm25"
+        }
+      ]
+    }
+  },
+  {
+    "id": "f-003",
+    "input": {
+      "vector": [
+        {
+          "node_id": "b",
+          "score": 0.5
+        },
+        {
+          "node_id": "a",
+          "score": 0.5
+        }
+      ],
+      "bm25": [],
+      "entity": []
+    },
+    "expected": {
+      "fused": [
+        {
+          "node_id": "a",
+          "score": 0.175,
+          "sources": "vector"
+        },
+        {
+          "node_id": "b",
+          "score": 0.175,
+          "sources": "vector"
+        }
+      ]
+    }
+  },
+  {
+    "id": "f-004",
+    "input": {
+      "vector": [
+        {
+          "node_id": "ep_x",
+          "score": 1.0
+        }
+      ],
+      "bm25": [
+        {
+          "node_id": "ep_x",
+          "score": 1.0
+        }
+      ],
+      "entity": [
+        {
+          "node_id": "ep_x",
+          "score": 1.0
+        }
+      ]
+    },
+    "expected": {
+      "fused": [
+        {
+          "node_id": "ep_x",
+          "score": 0.8,
+          "sources": "vector+bm25+entity"
+        }
+      ]
+    }
+  },
+  {
+    "id": "f-005",
+    "input": {
+      "vector": [
+        {
+          "node_id": "v1",
+          "score": 2.5
+        }
+      ],
+      "bm25": [],
+      "entity": [
+        {
+          "node_id": "e1",
+          "score": -0.5
+        }
+      ]
+    },
+    "expected": {
+      "fused": [
+        {
+          "node_id": "v1",
+          "score": 0.35,
+          "sources": "vector"
+        },
+        {
+          "node_id": "e1",
+          "score": 0.0,
+          "sources": "entity"
+        }
+      ]
+    }
+  },
+  {
+    "id": "f-006",
+    "input": {
+      "vector": [],
+      "bm25": [],
+      "entity": []
+    },
+    "expected": {
+      "fused": []
+    }
+  }
+]
