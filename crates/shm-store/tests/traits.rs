@@ -451,8 +451,8 @@ fn label_vocabulary_matches_python() {
         assert_eq!(label.as_str(), s);
     }
 
-    // 9 固定边 label（逐常量对照 Python 实际用到的边 label）。
-    let edges: [(EdgeLabel, &str); 9] = [
+    // 10 固定边 label（逐常量对照 Python 实际用到的边 label）。
+    let edges: [(EdgeLabel, &str); 10] = [
         (EdgeLabel::Mentions, "MENTIONS"),
         (EdgeLabel::FactMentions, "FACT_MENTIONS"),
         (EdgeLabel::Supersedes, "SUPERSEDES"),
@@ -462,6 +462,7 @@ fn label_vocabulary_matches_python() {
         (EdgeLabel::HebbianConnection, "HEBBIAN_CONNECTION"),
         (EdgeLabel::AliasOf, "ALIAS_OF"),
         (EdgeLabel::RelatesTo, "RELATES_TO"),
+        (EdgeLabel::IsA, "IS_A"),
     ];
     for (label, s) in edges {
         assert_eq!(label.as_str(), s);

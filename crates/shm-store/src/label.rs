@@ -1,11 +1,15 @@
 //! 存储面词汇：节点/边 label 封闭枚举（替换 GQL 字符串的 typed-query seam）。
 //!
 //! 常量逐字对齐 Python 真值：
-//! - 节点 13 类 = `graph/overgraph_store.py:96-109` 的 `LABEL_*` + `schema_distiller.py:31` 的
-//!   `_LABEL = "Conceptual"`。
-//! - 边 9 固定 = Python 实际 `_ensure_edge`/`INSERT`/`MATCH` 用到的全部固定边 label
+//! - 节点 13 类 = `graph/overgraph_store.py:96-109` 的 `LABEL_*` + `schema_distiller.py:31`
+//!   的 `_LABEL = "Conceptual"`。
+//! - 边 10 固定 = Python 实际 `_ensure_edge`/`INSERT`/`MATCH` 用到的全部固定边 label
 //!   （`MENTIONS`/`FACT_MENTIONS`/`SUPERSEDES`/`HYPEREDGE_MEMBER`/`COMMUNITY_MEMBER`/
-//!   `SESSION_MEMBER`/`HEBBIAN_CONNECTION`/`ALIAS_OF`/`RELATES_TO`）+ 动态 `REL_<pred>`。
+//!   `SESSION_MEMBER`/`HEBBIAN_CONNECTION`/`ALIAS_OF`/`RELATES_TO`/`IS_A`）+ 动态
+//!   `REL_<pred>`。
+//!
+//! 其中 `ALIAS_OF`（`entity_resolver.py`）与 `IS_A`（`ontology_validator.py`）属 GraphLite
+//! （Ontology 面），其余属 OverGraph 主存储。
 
 /// 节点 label（13 类）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,7 +50,7 @@ impl NodeLabel {
     }
 }
 
-/// 边 label（9 固定 + 动态 `REL_<pred>`）。
+/// 边 label（10 固定 + 动态 `REL_<pred>`）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeLabel {
     Mentions,
@@ -58,6 +62,7 @@ pub enum EdgeLabel {
     HebbianConnection,
     AliasOf,
     RelatesTo,
+    IsA,
     /// 动态谓词边：`REL_<predicate>`（对齐 `overgraph_store.py:1190` `label = f"REL_{predicate}"`）。
     Rel(String),
 }
@@ -77,6 +82,7 @@ impl EdgeLabel {
             EdgeLabel::HebbianConnection => "HEBBIAN_CONNECTION".to_string(),
             EdgeLabel::AliasOf => "ALIAS_OF".to_string(),
             EdgeLabel::RelatesTo => "RELATES_TO".to_string(),
+            EdgeLabel::IsA => "IS_A".to_string(),
             EdgeLabel::Rel(pred) => format!("REL_{pred}"),
         }
     }
