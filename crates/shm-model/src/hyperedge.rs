@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::ModelError;
-use crate::ids::{sha1_hex16, EpisodeId, HyperedgeId};
+use crate::ids::{EpisodeId, HyperedgeId, sha1_hex16};
 
 /// 超边类型：`episode | semantic | temporal`（封闭，未知 `#[serde(other)]` 兜底）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

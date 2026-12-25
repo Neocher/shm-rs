@@ -28,7 +28,7 @@ export VERUS_Z3_PATH="$VERUS_DIR/z3"
 # "BUILD ENV ... loader 可能加载别的代码" 而拒绝整套证明；验证时清掉。
 unset LD_LIBRARY_PATH
 
-CRATE="crates/shm-core"
+CRATES=(crates/shm-core crates/shm-model)
 MANIFEST="Cargo.toml"
 
 cmd="${1:-all}"
@@ -45,12 +45,14 @@ case "$cmd" in
   verify)
     echo "== pdd-kit tool verus ready"
     pdd-kit tool verus ready
-    echo "== pdd-kit tool verus report ($CRATE)"
-    pdd-kit tool verus report --crate "$CRATE"
-    echo "== pdd-kit tool verus trust ($CRATE)"
-    pdd-kit tool verus trust --crate "$CRATE"
-    echo "== node .github/pdd-kit/trust-gate.mjs verus ($CRATE)"
-    node .github/pdd-kit/trust-gate.mjs verus --crate "$CRATE"
+    for CRATE in "${CRATES[@]}"; do
+      echo "== pdd-kit tool verus report ($CRATE)"
+      pdd-kit tool verus report --crate "$CRATE"
+      echo "== pdd-kit tool verus trust ($CRATE)"
+      pdd-kit tool verus trust --crate "$CRATE"
+      echo "== node .github/pdd-kit/trust-gate.mjs verus ($CRATE)"
+      node .github/pdd-kit/trust-gate.mjs verus --crate "$CRATE"
+    done
     ;;
   all)
     "$0" fmt

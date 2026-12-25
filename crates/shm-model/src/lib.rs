@@ -7,6 +7,9 @@
 //!
 //! 本任务零 Verus 证明目标（SDD §2.2 的四个确定性不变量留待 05-08 接线时再证）。
 
+#[cfg(verus_only)]
+mod verus_specs;
+
 pub mod community;
 pub mod conflict;
 pub mod entity;
@@ -16,15 +19,17 @@ pub mod fact;
 pub mod hyperedge;
 pub mod ids;
 pub mod property_version;
+pub mod state_projection;
 
-pub use community::{retain_largest_community_per_episode, Community};
+pub use community::{Community, retain_largest_community_per_episode};
 pub use conflict::Conflict;
 pub use entity::Entity;
 pub use episode::{Episode, FactTrack, SourceType, TauShape};
 pub use error::ModelError;
-pub use fact::{apply_supersession, AtomicFact, SupersessionOutcome};
+pub use fact::{AtomicFact, SupersessionOutcome, apply_supersession};
 pub use hyperedge::{Hyperedge, HyperedgeType};
 pub use ids::{
     CommunityId, ConflictId, EntityId, EpisodeId, FactId, HyperedgeId, PropertyVersionId,
 };
-pub use property_version::{PropertyVersion, VersionChain, PROPERTY_MAX_VERSIONS};
+pub use property_version::{PROPERTY_MAX_VERSIONS, PropertyVersion, VersionChain};
+pub use state_projection::{ProjectionRow, ProjectionState, Value, resolve_vec, timeline_vec};

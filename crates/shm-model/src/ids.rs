@@ -15,43 +15,54 @@ pub(crate) fn sha1_hex16(data: &[u8]) -> String {
     hex
 }
 
-macro_rules! id_newtype {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-        #[serde(transparent)]
-        pub struct $name(pub String);
-    };
-}
+/// 实体 ID：`ent_<sha1(norm)[:16]>`（同名复用，确定性）。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct EntityId(pub String);
 
-id_newtype!(
-    /// 实体 ID：`ent_<sha1(norm)[:16]>`（同名复用，确定性）。
-    EntityId
-);
-id_newtype!(
-    /// 事实 ID：`fact_<sha1(subject|predicate|object|valid_time)[:16]>`。
-    FactId
-);
-id_newtype!(
-    /// 情节节点 ID（Python `uuid4`，无前缀；本任务调用方传入）。
-    EpisodeId
-);
-id_newtype!(
-    /// 超边 ID。
-    HyperedgeId
-);
-id_newtype!(
-    /// 社区 ID（Python `uuid4`）。
-    CommunityId
-);
-id_newtype!(
-    /// 属性版本 ID（Python `uuid4`）。
-    PropertyVersionId
-);
-id_newtype!(
-    /// 冲突节点 ID。
-    ConflictId
-);
+/// 事实 ID：`fact_<sha1(subject|predicate|object|valid_time)[:16]>`。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct FactId(pub String);
+
+/// 情节节点 ID（Python `uuid4`，无前缀；本任务调用方传入）。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct EpisodeId(pub String);
+
+/// 超边 ID。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct HyperedgeId(pub String);
+
+/// 社区 ID（Python `uuid4`）。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct CommunityId(pub String);
+
+/// 属性版本 ID（Python `uuid4`）。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct PropertyVersionId(pub String);
+
+/// 冲突节点 ID。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct ConflictId(pub String);
 
 impl EntityId {
     /// `ent_<sha1(norm)[:16]>`，`norm = name.trim().to_lowercase()`；空名 → `Err`。
