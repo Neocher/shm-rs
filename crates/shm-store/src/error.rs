@@ -35,6 +35,8 @@ pub enum QueueError {
     Full,
     /// 入队超时。
     Timeout,
+    /// 队列已关闭（shutdown 后入队，对齐 `WriteQueueClosedError`）。
+    Closed,
 }
 
 /// 向量索引错误。
@@ -72,6 +74,7 @@ impl fmt::Display for QueueError {
         match self {
             QueueError::Full => write!(f, "write queue full"),
             QueueError::Timeout => write!(f, "enqueue timed out"),
+            QueueError::Closed => write!(f, "write queue closed"),
         }
     }
 }
