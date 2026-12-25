@@ -431,28 +431,27 @@ fn vector_index_roundtrip_and_empty() {
 
 #[test]
 fn label_vocabulary_matches_python() {
-    // 13 节点 label（逐常量对照 Python LABEL_* + schema_distiller _LABEL）。
-    let nodes: [(NodeLabel, &str); 13] = [
+    // 12 节点 label（逐常量对照 Python LABEL_*，OverGraph 面；不含 Conceptual）。
+    let nodes: [(NodeLabel, &str); 12] = [
         (NodeLabel::EpisodeNode, "EpisodeNode"),
-        (NodeLabel::EntityNode, "EntityNode"),
         (NodeLabel::HyperedgeNode, "HyperedgeNode"),
-        (NodeLabel::CommunityNode, "CommunityNode"),
-        (NodeLabel::AtomicFactNode, "AtomicFactNode"),
-        (NodeLabel::PropertyVerNode, "PropertyVerNode"),
-        (NodeLabel::ConflictNode, "ConflictNode"),
         (NodeLabel::SessionNode, "SessionNode"),
         (NodeLabel::VisualNode, "VisualNode"),
+        (NodeLabel::PropertyVerNode, "PropertyVerNode"),
+        (NodeLabel::CommunityNode, "CommunityNode"),
         (NodeLabel::SystemNode, "SystemNode"),
+        (NodeLabel::ConflictNode, "ConflictNode"),
+        (NodeLabel::EntityNode, "EntityNode"),
+        (NodeLabel::AtomicFactNode, "AtomicFactNode"),
         (NodeLabel::OntologyType, "OntologyType"),
         (NodeLabel::OntologyEntity, "OntologyEntity"),
-        (NodeLabel::Conceptual, "Conceptual"),
     ];
     for (label, s) in nodes {
         assert_eq!(label.as_str(), s);
     }
 
-    // 10 固定边 label（逐常量对照 Python 实际用到的边 label）。
-    let edges: [(EdgeLabel, &str); 10] = [
+    // 9 固定边 label（逐常量对照 Python 实际用到的边 label，OverGraph 面；不含 AliasOf）。
+    let edges: [(EdgeLabel, &str); 9] = [
         (EdgeLabel::Mentions, "MENTIONS"),
         (EdgeLabel::FactMentions, "FACT_MENTIONS"),
         (EdgeLabel::Supersedes, "SUPERSEDES"),
@@ -460,7 +459,6 @@ fn label_vocabulary_matches_python() {
         (EdgeLabel::CommunityMember, "COMMUNITY_MEMBER"),
         (EdgeLabel::SessionMember, "SESSION_MEMBER"),
         (EdgeLabel::HebbianConnection, "HEBBIAN_CONNECTION"),
-        (EdgeLabel::AliasOf, "ALIAS_OF"),
         (EdgeLabel::RelatesTo, "RELATES_TO"),
         (EdgeLabel::IsA, "IS_A"),
     ];

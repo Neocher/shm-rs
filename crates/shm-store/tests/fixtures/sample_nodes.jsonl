@@ -1,0 +1,4 @@
+{"label":"EntityNode","key":"ent_alice","props":{"name":"alice","count":42,"score":2.5,"active":true,"note":null}}
+{"label":"EpisodeNode","key":"ep_001","props":{"ts":100,"summary":"first"}}
+{"label":"EntityNode","key":"ent_bob","props":{"name":"bob","count":7}}
+{"label":"CommunityNode","key":"comm_1","props":{"size":12}}

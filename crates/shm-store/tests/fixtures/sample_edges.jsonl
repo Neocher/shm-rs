@@ -1,0 +1,3 @@
+{"label":"REL_likes","from":"ent_alice","to":"ent_bob","props":{"confidence":0.9}}
+{"label":"SUPERSEDES","from":"ep_old","to":"ep_new","props":{}}
+{"label":"MENTIONS","from":"ent_alice","to":"ep_001","props":{"weight":1}}

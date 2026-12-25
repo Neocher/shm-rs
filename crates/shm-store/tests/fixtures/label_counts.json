@@ -1,0 +1,28 @@
+{
+  "node_labels": {
+    "EpisodeNode": 3,
+    "HyperedgeNode": 2,
+    "SessionNode": 0,
+    "VisualNode": 0,
+    "PropertyVerNode": 0,
+    "CommunityNode": 4,
+    "SystemNode": 1,
+    "ConflictNode": 1,
+    "EntityNode": 5,
+    "AtomicFactNode": 2,
+    "OntologyType": 1,
+    "OntologyEntity": 1
+  },
+  "edge_labels": {
+    "MENTIONS": 2,
+    "FACT_MENTIONS": 1,
+    "SUPERSEDES": 1,
+    "HYPEREDGE_MEMBER": 0,
+    "COMMUNITY_MEMBER": 3,
+    "SESSION_MEMBER": 0,
+    "HEBBIAN_CONNECTION": 1,
+    "RELATES_TO": 1,
+    "IS_A": 1,
+    "REL_likes": 1
+  }
+}

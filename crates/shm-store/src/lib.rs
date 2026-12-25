@@ -6,18 +6,24 @@
 //! 本任务**只定契约**、零 Verus（IO/并发/trait 抽象属 SDD §7 TLA+(M3) + test），
 //! 不实现 OverGraph backend（M2 后续「只读导入器 + 校验器」才落地 impl）。
 
+mod json;
+
 pub mod error;
+pub mod importer;
 pub mod index;
 pub mod label;
 pub mod query;
+pub mod raw;
 pub mod store;
 pub mod tx;
 pub mod writer;
 
 pub use error::{IndexError, QueueError, StoreError, TxError};
+pub use importer::{ImportedGraph, Importer};
 pub use index::VectorIndex;
 pub use label::{EdgeLabel, NodeLabel};
 pub use query::{EdgeRef, IndexId, NodeRef, PropValue, Props, Query, QueryResult, ReturnExpr};
+pub use raw::{RawEdge, RawLabelCount, RawNode, RawReader, SnapshotReader};
 pub use store::{Store, StoreStats};
 pub use tx::Transaction;
 pub use writer::{SingleWriter, WriteOp};
