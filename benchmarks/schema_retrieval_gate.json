@@ -1,0 +1,55 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "shm-rs M4 retrieval pipeline micro-benchmark",
+  "type": "object",
+  "required": ["kind", "schema_version", "env", "method", "pipeline", "note"],
+  "properties": {
+    "kind": {"const": "retrieval-pipeline-micro"},
+    "schema_version": {"type": "integer", "const": 1},
+    "env": {
+      "type": "object",
+      "required": ["host", "cpu_model", "rustc", "os", "commit", "captured_at", "instance"],
+      "properties": {
+        "host": {"type": "string"},
+        "cpu_model": {"type": "string"},
+        "rustc": {"type": "string"},
+        "os": {"type": "string"},
+        "commit": {"type": "string"},
+        "captured_at": {"type": "string"},
+        "instance": {"const": "rust-pure-pipeline"}
+      }
+    },
+    "method": {
+      "type": "object",
+      "required": ["percentile", "unit", "warmup", "runs", "candidates_per_channel"],
+      "properties": {
+        "percentile": {"const": "nearest-rank"},
+        "unit": {"const": "us"},
+        "warmup": {"type": "integer", "minimum": 0},
+        "runs": {"type": "integer", "minimum": 100},
+        "candidates_per_channel": {"type": "integer", "exclusiveMinimum": 0}
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "required": ["fuse", "rerank_head", "expansion", "total"],
+      "properties": {
+        "fuse": {"$ref": "#/definitions/stage"},
+        "rerank_head": {"$ref": "#/definitions/stage"},
+        "expansion": {"$ref": "#/definitions/stage"},
+        "total": {"$ref": "#/definitions/stage"}
+      }
+    },
+    "note": {"type": "string"}
+  },
+  "definitions": {
+    "stage": {
+      "type": "object",
+      "required": ["p50_us", "p95_us"],
+      "properties": {
+        "p50_us": {"type": "number", "exclusiveMinimum": 0},
+        "p95_us": {"type": "number", "exclusiveMinimum": 0}
+      }
+    }
+  }
+}
