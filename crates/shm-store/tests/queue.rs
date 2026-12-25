@@ -131,22 +131,30 @@ fn reentrant_enqueue() {
     assert_eq!(got, vec!["a", "b", "c"]);
 }
 
-/// 7. 探活/只死重启：空闲 alive / 慢写 alive / 心跳停滞 dead。
+/// 7. 探活/只死重启：① 空闲超时 → Alive；② alive 慢 → Alive；③ 明确死亡 → Dead。
 #[test]
 fn probe_only_restarts_dead() {
-    // 空闲 + 刚创建 → Alive
+    // ① 空闲 + 刚创建 → Alive
     let q = WriterQueue::new(4, 2, Duration::from_millis(200));
     assert_eq!(q.probe(), WorkerHealth::Alive);
 
-    // 慢但 alive（有 heartbeat，elapsed < timeout）→ Alive
-    q.enqueue_prio(op("a"), Priority::High).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    // ① 空闲超时（无任何活动，超过 probe_timeout）→ 仍 Alive（不误判）
+    thread::sleep(Duration::from_millis(250));
     assert_eq!(q.probe(), WorkerHealth::Alive);
 
-    // 心跳停滞超 timeout → Dead
+    // ② alive 慢（有 enqueue/显式心跳，但此后停滞超 timeout）→ Alive（心跳只作「慢」观测）
     let q2 = WriterQueue::new(4, 2, Duration::from_millis(5));
+    q2.enqueue_prio(op("a"), Priority::High).unwrap();
+    q2.heartbeat(); // 显式探活
     thread::sleep(Duration::from_millis(30));
-    assert_eq!(q2.probe(), WorkerHealth::Dead);
+    assert!(q2.heartbeat_stale(), "心跳应停滞（慢），但不得误判死亡");
+    assert_eq!(q2.probe(), WorkerHealth::Alive);
+
+    // ③ 明确死亡 → Dead（仅 mark_dead 判死）
+    let q3 = WriterQueue::new(4, 2, Duration::from_millis(200));
+    assert_eq!(q3.probe(), WorkerHealth::Alive);
+    q3.mark_dead();
+    assert_eq!(q3.probe(), WorkerHealth::Dead);
 }
 
 /// 8. 优雅关闭：shutdown(drain=true) 排空残留；关闭后 enqueue → Err(Closed)。

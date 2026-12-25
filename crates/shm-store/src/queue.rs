@@ -5,11 +5,12 @@
 //! - 双优先级 High(0)/Low(1)，同优先级 FIFO（`VecDeque` 自然序），High 全先于 Low；
 //! - 低准入闸：`Low && size ≥ low_max` → `Err`（`low_max < capacity` 为 High 预留）；
 //! - 重入：写线程上下文内 `enqueue_prio` 同步直排（绕过满/低准入闸，防死锁）；
-//! - 探活：`probe()` 仅在线程死亡（heartbeat 停滞超 `probe_timeout`）返回 `Dead`；
+//! - 探活：`probe()` 仅在工作线程明确死亡（`mark_dead`）返回 `Dead`，空闲/慢写不误判；
 //! - 优雅关闭：`shutdown(drain)` 关闭后 `enqueue` → `Err(Closed)`，drain 仍可取残留。
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::QueueError;
@@ -58,6 +59,7 @@ thread_local! {
 pub struct WriterQueue {
     state: Mutex<QueueState>,
     heartbeat: Mutex<Heartbeat>,
+    worker_dead: AtomicBool,
     probe_timeout: Duration,
 }
 
@@ -76,6 +78,7 @@ impl WriterQueue {
             heartbeat: Mutex::new(Heartbeat {
                 last: Instant::now(),
             }),
+            worker_dead: AtomicBool::new(false),
             probe_timeout,
         }
     }
@@ -88,6 +91,7 @@ impl WriterQueue {
         let mut st = self.state.lock().unwrap();
         if reentrant {
             self.push_locked(&mut st, op, prio);
+            self.touch();
             return Ok(());
         }
         if st.closed {
@@ -100,6 +104,7 @@ impl WriterQueue {
             return Err(QueueError::Full);
         }
         self.push_locked(&mut st, op, prio);
+        self.touch();
         Ok(())
     }
 
@@ -129,10 +134,9 @@ impl WriterQueue {
         self.state.lock().unwrap().len()
     }
 
-    /// 探活：心跳停滞超 `probe_timeout` → `Dead`，否则 `Alive`（空闲/慢写不误判）。
+    /// 探活：仅当工作线程明确死亡（`mark_dead`）返回 `Dead`；空闲/慢写（心跳停滞）→ `Alive`（不误判）。
     pub fn probe(&self) -> WorkerHealth {
-        let hb = self.heartbeat.lock().unwrap();
-        if hb.last.elapsed() > self.probe_timeout {
+        if self.worker_dead.load(Ordering::SeqCst) {
             WorkerHealth::Dead
         } else {
             WorkerHealth::Alive
@@ -167,9 +171,26 @@ impl WriterQueue {
         })
     }
 
-    /// 更新心跳（producer 入队 / 消费者 drain / 显式探活）。
+    /// 更新心跳（producer 入队 / 消费者 drain / 显式探活 `heartbeat`）。
     fn touch(&self) {
         self.heartbeat.lock().unwrap().last = Instant::now();
+    }
+
+    /// 显式探活：真实 worker 周期调用记录活动；空闲队列不探活也不判死。
+    pub fn heartbeat(&self) {
+        self.touch();
+    }
+
+    /// 标记工作线程明确死亡（真实 worker 退出时调用；测试钩子模拟线程死亡）。
+    ///
+    /// 仅在 `mark_dead` 之后 `probe()` 才返回 `Dead`。
+    pub fn mark_dead(&self) {
+        self.worker_dead.store(true, Ordering::SeqCst);
+    }
+
+    /// 心跳是否停滞（距上次活动超过 `probe_timeout`）——「慢」观测，不参与死亡判定。
+    pub fn heartbeat_stale(&self) -> bool {
+        self.heartbeat.lock().unwrap().last.elapsed() > self.probe_timeout
     }
 }
 
