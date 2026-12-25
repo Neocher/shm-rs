@@ -11,6 +11,8 @@ pub enum PipelineError {
     WriteQueueBusy,
     /// 底层存储错误（事务 stage/commit 失败等）。
     Store(String),
+    /// 防御 block / 超时 fail-closed（403「blocked_by_defense」，不落库）。
+    BlockedByDefense { reason: String },
 }
 
 impl fmt::Display for PipelineError {
@@ -19,6 +21,9 @@ impl fmt::Display for PipelineError {
             PipelineError::OrderViolation(s) => write!(f, "pipeline order violation: {s}"),
             PipelineError::WriteQueueBusy => write!(f, "write queue busy"),
             PipelineError::Store(s) => write!(f, "store error: {s}"),
+            PipelineError::BlockedByDefense { reason } => {
+                write!(f, "blocked by defense: {reason}")
+            }
         }
     }
 }
