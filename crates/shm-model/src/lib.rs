@@ -1,0 +1,30 @@
+//! SHM-RS M1 核心类型与不变量（TASK-20261224-04）。
+//!
+//! 纯类型 + 确定性不变量函数，零 IO、零系统时钟（时间戳均为调用方传入的 `f64`）。
+//! 不变量（超边成员 ≥2、实体去重 `ent_<sha1>`、fact 去重 `fact_<sha1>`、双时态取代、
+//! PropertyVer 8 版链、每 Episode 只留最大社区）禁止静默修正：非法输入显式
+//! `Err(ModelError)`。
+//!
+//! 本任务零 Verus 证明目标（SDD §2.2 的四个确定性不变量留待 05-08 接线时再证）。
+
+pub mod community;
+pub mod conflict;
+pub mod entity;
+pub mod episode;
+pub mod error;
+pub mod fact;
+pub mod hyperedge;
+pub mod ids;
+pub mod property_version;
+
+pub use community::{retain_largest_community_per_episode, Community};
+pub use conflict::Conflict;
+pub use entity::Entity;
+pub use episode::{Episode, FactTrack, SourceType, TauShape};
+pub use error::ModelError;
+pub use fact::{apply_supersession, AtomicFact, SupersessionOutcome};
+pub use hyperedge::{Hyperedge, HyperedgeType};
+pub use ids::{
+    CommunityId, ConflictId, EntityId, EpisodeId, FactId, HyperedgeId, PropertyVersionId,
+};
+pub use property_version::{PropertyVersion, VersionChain, PROPERTY_MAX_VERSIONS};
