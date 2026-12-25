@@ -23,7 +23,7 @@ pub use importer::{ImportedGraph, Importer};
 pub use index::VectorIndex;
 pub use label::{EdgeLabel, NodeLabel};
 pub use query::{EdgeRef, IndexId, NodeRef, PropValue, Props, Query, QueryResult, ReturnExpr};
-pub use raw::{RawEdge, RawLabelCount, RawNode, RawReader, SnapshotReader};
+pub use raw::{JsonlReader, RawEdge, RawLabelCount, RawNode, RawReader, SnapshotReader};
 pub use store::{Store, StoreStats};
 pub use tx::Transaction;
 pub use writer::{SingleWriter, WriteOp};

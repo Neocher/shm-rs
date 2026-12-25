@@ -1,7 +1,7 @@
 //! 最小 JSON 解析器（stdlib-only：shm-store 零新外部 crate）。
 //!
-//! 仅支持 SnapshotReader 所需子集：object / string / number（int+float）/ bool / null。
-//! 不支持数组与嵌套 object 值；字符串仅 ASCII（fixture 为合成 ASCII JSON）。
+//! 支持 SnapshotReader / JsonlReader 所需子集：object / array / string / number（int+float）
+//! / bool / null。字符串仅 ASCII（fixture 与 02 快照均为 ASCII JSON）。
 
 use std::collections::BTreeMap;
 
@@ -13,6 +13,7 @@ pub(crate) enum JsonVal {
     Float(f64),
     Str(String),
     Object(BTreeMap<String, JsonVal>),
+    Array(Vec<JsonVal>),
 }
 
 pub(crate) fn parse(s: &str) -> Result<JsonVal, String> {
@@ -45,12 +46,37 @@ impl Parser<'_> {
         self.ws();
         match self.b.get(self.i) {
             Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
             Some(b'"') => Ok(JsonVal::Str(self.string()?)),
             Some(b't') => self.lit("true", JsonVal::Bool(true)),
             Some(b'f') => self.lit("false", JsonVal::Bool(false)),
             Some(b'n') => self.lit("null", JsonVal::Null),
             Some(c) if c.is_ascii_digit() || *c == b'-' => self.number(),
             _ => Err(format!("unexpected character at byte {}", self.i)),
+        }
+    }
+
+    fn array(&mut self) -> Result<JsonVal, String> {
+        self.i += 1; // consume '['
+        let mut items = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Ok(JsonVal::Array(items));
+        }
+        loop {
+            self.ws();
+            let v = self.value()?;
+            items.push(v);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(JsonVal::Array(items));
+                }
+                _ => return Err("expected ',' or ']'".to_string()),
+            }
         }
     }
 
