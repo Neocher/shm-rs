@@ -7,6 +7,7 @@
 pub mod conflict;
 pub mod defense;
 pub mod error;
+pub mod hebbian;
 pub mod pipeline;
 pub mod response;
 pub mod step;
@@ -19,6 +20,10 @@ pub use conflict::{
 };
 pub use defense::{DefenseBlock, DefenseChecker, DefensePrecheckStep, DefenseVerdict};
 pub use error::PipelineError;
+pub use hebbian::{
+    HebbianConfig, HebbianError, compute_connection_strength, hebbian_update, prune_connections,
+    tau_decay_connections,
+};
 pub use pipeline::{PipelineOutcome, StepSink, WriteContext, WritePipeline, WriteRequest};
 pub use response::{
     ErrorBody, WriteResponse, WriteStatus, WriteStatusError, error_to_body, outcome_to_response,
