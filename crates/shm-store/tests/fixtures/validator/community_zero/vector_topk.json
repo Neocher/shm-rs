@@ -1,0 +1,23 @@
+{
+  "queries": [
+    {
+      "qid": 0,
+      "seed": 42,
+      "dim": 512,
+      "query_vec_sha256": "eba2580f93599fe6359d7004dee9259f5d4fe64fe4419c5b39eed8dc9ebbe31e",
+      "top_k": 2,
+      "results": [
+        [
+          "ep-1",
+          0.5
+        ],
+        [
+          "ep-2",
+          0.3
+        ]
+      ]
+    }
+  ],
+  "dim": 512,
+  "top_k": 2
+}
