@@ -4,15 +4,24 @@
 //! `WritePipeline` 编排 + 构造期顺序强校验 + 短路/失败语义 + `StepSink`。
 //! 步骤算法（SSM/RPE/defense/ontology/抽取/消歧/版本链/embedding/超边）留 M3 后续子任务。
 
+pub mod conflict;
 pub mod defense;
 pub mod error;
 pub mod pipeline;
 pub mod step;
+pub mod supersession;
 
+pub use conflict::{
+    ConflictOutcome, ConflictRevokeStep, Record, Strategy, check, resolve_additive, resolve_lww,
+    resolve_merge,
+};
 pub use defense::{DefenseBlock, DefenseChecker, DefensePrecheckStep, DefenseVerdict};
 pub use error::PipelineError;
 pub use pipeline::{PipelineOutcome, StepSink, WriteContext, WritePipeline, WriteRequest};
 pub use step::{
     GateStep, NoopStep, PIPELINE_ORDER, PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep,
     StepOutcome, TauRegisterStep, WriteQueueStep, WriteStepId,
+};
+pub use supersession::{
+    SupersessionPlan, VersionChainStep, append_property_version, plan_fact_supersession,
 };

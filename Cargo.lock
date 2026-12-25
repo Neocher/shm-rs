@@ -186,6 +186,7 @@ dependencies = [
 name = "shm-engine"
 version = "0.1.0"
 dependencies = [
+ "shm-model",
  "shm-store",
 ]
 
