@@ -183,6 +183,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shm-engine"
+version = "0.1.0"
+dependencies = [
+ "shm-store",
+]
+
+[[package]]
 name = "shm-model"
 version = "0.1.0"
 dependencies = [
