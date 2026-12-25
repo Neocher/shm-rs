@@ -11,6 +11,7 @@ pub mod pipeline;
 pub mod response;
 pub mod step;
 pub mod supersession;
+pub mod tau;
 
 pub use conflict::{
     ConflictOutcome, ConflictRevokeStep, Record, Strategy, check, resolve_additive, resolve_lww,
@@ -29,3 +30,4 @@ pub use step::{
 pub use supersession::{
     SupersessionPlan, VersionChainStep, append_property_version, plan_fact_supersession,
 };
+pub use tau::{TauConfig, TauError, TauForm, tau_value};
