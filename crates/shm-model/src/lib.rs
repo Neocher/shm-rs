@@ -21,6 +21,7 @@ pub mod ids;
 pub mod instance_key;
 pub mod modality;
 pub mod property_version;
+pub mod slot_facts;
 pub mod state_projection;
 
 pub use community::{Community, retain_largest_community_per_episode};
@@ -36,4 +37,5 @@ pub use ids::{
 pub use instance_key::{InstanceKey, IsoWeek, instance_key, iso_week_of, normalize_alias};
 pub use modality::Modality;
 pub use property_version::{PROPERTY_MAX_VERSIONS, PropertyVersion, VersionChain};
+pub use slot_facts::{MemberRow, SlotFact, SlotIndex, normalize_value, parse_session_datetime};
 pub use state_projection::{ProjectionRow, ProjectionState, Value, resolve_vec, timeline_vec};
