@@ -1,0 +1,39 @@
+{
+  "kind": "retrieval-pipeline-micro",
+  "schema_version": 1,
+  "method": {
+    "percentile": "nearest-rank",
+    "unit": "us",
+    "warmup": 3,
+    "runs": 1000,
+    "candidates_per_channel": 1000
+  },
+  "pipeline": {
+    "fuse": {
+      "p50_us": 1391.666,
+      "p95_us": 1472.509
+    },
+    "rerank_head": {
+      "p50_us": 1.816,
+      "p95_us": 2.048
+    },
+    "expansion": {
+      "p50_us": 886.783,
+      "p95_us": 938.327
+    },
+    "total": {
+      "p50_us": 2282.02,
+      "p95_us": 2406.688
+    }
+  },
+  "note": "纯函数 FUSION 切片微基准；与 M0 全链 HTTP 不可比，为 M5+ 全链门的 Rust 锚点",
+  "env": {
+    "host": "user-System-Product-Name",
+    "cpu_model": "unknown",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "os": "Linux 7.0.0-48-generic",
+    "commit": "1f4c0a1",
+    "captured_at": "2026-12-25T18:29:07+00:00",
+    "instance": "rust-pure-pipeline"
+  }
+}
