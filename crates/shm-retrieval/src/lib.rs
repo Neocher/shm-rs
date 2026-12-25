@@ -1,12 +1,17 @@
 //! SHM-RS M4 检索叶子 crate（TASK-20261224-17/18）。
 //!
 //! 纯函数模块（零 IO、零时钟、零外部依赖）：FUSION 三路融合 + 固定尺度归一（17）、
-//! rerank 头 15 + 受控扩展通道（18）。预算/降级/时序衰减留 M4 后续任务。
+//! rerank 头 15 + 受控扩展通道（18）。预算/降级（19）；时序衰减留 M4 后续任务。
 
+pub mod budget;
 pub mod expansion;
 pub mod fusion;
 pub mod rerank;
 
+pub use budget::{
+    Clock, DEFAULT_RETRIEVE_BUDGET_S, ManualClock, RetrievalResponse, RetrievalStage, Strategy,
+    retrieve_with_budget,
+};
 pub use expansion::{
     BOOST_ATTRIBUTE, BOOST_ENTITY, DEFAULT_MAX_APPEND, EXPANSION_ORDER, ExpansionCandidate,
     ExpansionChannel, ExpansionChannelFn, expand_controlled, expansion_score,
