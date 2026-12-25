@@ -14,6 +14,8 @@ pub enum ModelError {
     IdMismatch(&'static str),
     /// 模态字符串不在五值闭域（`modality_rules.py::MODALITIES`）。
     InvalidModality(String),
+    /// 会话时间锚无法解析/未知月名（`slot_facts.py::parse_session_datetime` 显式失败）。
+    InvalidSessionDatetime(String),
 }
 
 // TRUSTED: Display for ModelError 是标准 trait 实现，用 `write!`/`format_args!` 写格式化
@@ -38,6 +40,9 @@ impl fmt::Display for ModelError {
             }
             ModelError::InvalidModality(s) => {
                 write!(f, "invalid modality: {s}")
+            }
+            ModelError::InvalidSessionDatetime(s) => {
+                write!(f, "unparseable session datetime: {s}")
             }
         }
     }
