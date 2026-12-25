@@ -1,0 +1,7 @@
+[package]
+name = "shm-store"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+shm-model = { path = "../shm-model" }
