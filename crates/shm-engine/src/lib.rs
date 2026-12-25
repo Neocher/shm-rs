@@ -6,6 +6,7 @@
 
 pub mod conflict;
 pub mod defense;
+pub mod dream;
 pub mod error;
 pub mod hebbian;
 pub mod pipeline;
@@ -19,6 +20,10 @@ pub use conflict::{
     resolve_merge,
 };
 pub use defense::{DefenseBlock, DefenseChecker, DefensePrecheckStep, DefenseVerdict};
+pub use dream::{
+    DREAM_ORDER, DreamSchedulerConfig, DreamStep, SchedulerState, TriggerMode, check_and_trigger,
+    finish, trigger_explicit,
+};
 pub use error::PipelineError;
 pub use hebbian::{
     HebbianConfig, HebbianError, compute_connection_strength, hebbian_update, prune_connections,
