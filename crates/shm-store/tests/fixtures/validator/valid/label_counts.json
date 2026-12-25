@@ -1,0 +1,6 @@
+{
+  "node_labels": { "EntityNode": 60, "EpisodeNode": 40 },
+  "edge_labels": { "MENTIONS": 5 },
+  "node_total": 100,
+  "hyperedge_count": 0
+}

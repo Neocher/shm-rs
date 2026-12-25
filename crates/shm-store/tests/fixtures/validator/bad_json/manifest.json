@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "runtime_ref": { "node_count": 100 },
+  "fixtures": { "label_counts": "label_counts.json", "sample_fixtures": "sample_fixtures.json" }
+}

@@ -1,0 +1,14 @@
+{
+  "_meta": {
+    "built_at": 0,
+    "edge_total": 10,
+    "community_total": 5
+  },
+  "community_total_actual": 5,
+  "sample": [
+    {
+      "member_count": 1
+    }
+  ],
+  "sample_size": 1
+}

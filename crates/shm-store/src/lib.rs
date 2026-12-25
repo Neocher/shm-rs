@@ -16,6 +16,7 @@ pub mod query;
 pub mod raw;
 pub mod store;
 pub mod tx;
+pub mod validator;
 pub mod writer;
 
 pub use error::{IndexError, QueueError, StoreError, TxError};
@@ -26,4 +27,5 @@ pub use query::{EdgeRef, IndexId, NodeRef, PropValue, Props, Query, QueryResult,
 pub use raw::{JsonlReader, RawEdge, RawLabelCount, RawNode, RawReader, SnapshotReader};
 pub use store::{Store, StoreStats};
 pub use tx::Transaction;
+pub use validator::{CheckOutcome, ValidationReport, Validator};
 pub use writer::{SingleWriter, WriteOp};

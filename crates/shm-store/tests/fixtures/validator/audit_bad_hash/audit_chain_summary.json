@@ -1,0 +1,7 @@
+{
+  "block_count": 10,
+  "first_hash": "xyz",
+  "last_hash": "9230c37c495d6cc57644dc820590c4b6cdc1faadb4bfa847964092389ae5264a",
+  "hash_algorithm": "blake3",
+  "hash_formula": "blake3(prev + ops + stats + timestamp)"
+}
