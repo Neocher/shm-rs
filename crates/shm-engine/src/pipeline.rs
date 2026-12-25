@@ -20,6 +20,12 @@ pub struct WriteContext {
     pub episode_id: String,
     pub tau_initial: f64,
     pub filtered: bool,
+    /// 入站原文（τ 注册 / SSM / 防御步读取）。
+    pub content: String,
+    /// 来源标识（防御步读取）。
+    pub source: String,
+    /// 强制提升（SSM 门控绕过）。
+    pub force_promote: bool,
 }
 
 /// 管线最终结果。
@@ -29,6 +35,10 @@ pub enum PipelineOutcome {
     Filtered,
     RpeFiltered,
     RejectedCredential,
+    /// 防御 block / 超时 fail-closed → 403 语义。
+    BlockedByDefense {
+        reason: String,
+    },
     Error(String),
 }
 
@@ -76,6 +86,9 @@ impl WritePipeline {
             episode_id: format!("ep:{}", req.source),
             tau_initial: 0.0,
             filtered: false,
+            content: req.content.clone(),
+            source: req.source.clone(),
+            force_promote: req.force_promote,
         };
         for (id, step) in &self.steps {
             if !step.enabled() {
@@ -89,6 +102,9 @@ impl WritePipeline {
                 }
                 Err(PipelineError::WriteQueueBusy) => {
                     return Ok(PipelineOutcome::Error("write queue busy".to_string()));
+                }
+                Err(PipelineError::BlockedByDefense { reason }) => {
+                    return Ok(PipelineOutcome::BlockedByDefense { reason });
                 }
                 Err(e) => return Err(e),
             }

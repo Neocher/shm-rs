@@ -210,3 +210,66 @@ impl PipelineStep for WriteQueueStep {
         Ok(StepOutcome::Continue)
     }
 }
+
+/// 双门控 A：τ 注册（确定性，无 ML）。
+///
+/// `importance = min(1.0, content_len/1000)` → `ctx.tau_initial`。
+pub struct TauRegisterStep;
+
+impl TauRegisterStep {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for TauRegisterStep {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PipelineStep for TauRegisterStep {
+    fn id(&self) -> WriteStepId {
+        WriteStepId::TauRegister
+    }
+    fn run(&self, ctx: &mut WriteContext) -> Result<StepOutcome, PipelineError> {
+        let importance = (ctx.content.len() as f64 / 1000.0).min(1.0);
+        ctx.tau_initial = importance;
+        Ok(StepOutcome::Continue)
+    }
+}
+
+/// 可替换 SSM 分类器（默认确定性 keep；真实 ML 权重留后续）。
+pub trait SsmClassifier {
+    /// `force_promote` 由调用方先行判定（绕过）；此处仅决定「keep 与否」。
+    fn should_keep(&self, content_len: usize, force_promote: bool) -> bool;
+}
+
+/// 双门控 B：SSM 门控（`force_promote` 绕过；否则 `classifier.should_keep`；false → `ShortCircuit{"filtered"}`）。
+pub struct SsmGateStep {
+    classifier: Box<dyn SsmClassifier>,
+}
+
+impl SsmGateStep {
+    pub fn new(classifier: Box<dyn SsmClassifier>) -> Self {
+        Self { classifier }
+    }
+}
+
+impl PipelineStep for SsmGateStep {
+    fn id(&self) -> WriteStepId {
+        WriteStepId::SsmGate
+    }
+    fn run(&self, ctx: &mut WriteContext) -> Result<StepOutcome, PipelineError> {
+        if ctx.force_promote
+            || self
+                .classifier
+                .should_keep(ctx.content.len(), ctx.force_promote)
+        {
+            Ok(StepOutcome::Continue)
+        } else {
+            ctx.filtered = true;
+            Ok(StepOutcome::ShortCircuit { reason: "filtered" })
+        }
+    }
+}
