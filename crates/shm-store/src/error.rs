@@ -11,6 +11,8 @@ pub enum StoreError {
     Model(ModelError),
     /// 目标节点/边不存在。
     NotFound(String),
+    /// 未知 label（label 字符串无法映射到 `NodeLabel`/`EdgeLabel`，显式报错不静默丢）。
+    UnknownLabel(String),
     /// 其它存储错误（backend 专用）。
     Other(String),
 }
@@ -49,6 +51,7 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Model(e) => write!(f, "model invariant: {e}"),
             StoreError::NotFound(s) => write!(f, "not found: {s}"),
+            StoreError::UnknownLabel(s) => write!(f, "unknown label: {s}"),
             StoreError::Other(s) => write!(f, "store error: {s}"),
         }
     }
