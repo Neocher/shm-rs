@@ -58,12 +58,18 @@ pub struct FusedItem {
 pub enum FusionError {
     /// 输入分数非有限（NaN / ±Inf）。
     NonFinite,
+    /// 权重非法（和 ≠ 1.0 或含非有限值）。
+    InvalidWeights(String),
+    /// 分数非法（bm25 负分，BM25 恒 ≥ 0）。
+    InvalidScore,
 }
 
 /// 来源位掩码位。
 pub const SRC_VECTOR: u8 = 0b001;
 pub const SRC_BM25: u8 = 0b010;
 pub const SRC_ENTITY: u8 = 0b100;
+/// 扩展通道来源位（`expansion.rs` 合并回 `FusedItem` 时置位）。
+pub const SRC_EXPANSION: u8 = 0b1000;
 
 fn mask_of(channel: Channel) -> u8 {
     match channel {
@@ -74,15 +80,20 @@ fn mask_of(channel: Channel) -> u8 {
 }
 
 /// 固定尺度归一：bm25 → `s/(s+1)`；vector/entity → `clamp(s,0,1)`。
-/// NaN/Inf → `Err(NonFinite)`，不静默。
+/// NaN/Inf → `Err(NonFinite)`；bm25 负分 → `Err(InvalidScore)`（BM25 恒 ≥ 0）。
 pub fn normalize(channel: Channel, s: f64) -> Result<f64, FusionError> {
     if !s.is_finite() {
         return Err(FusionError::NonFinite);
     }
-    Ok(match channel {
-        Channel::Bm25 => s / (s + 1.0),
-        Channel::Vector | Channel::Entity => s.clamp(0.0, 1.0),
-    })
+    match channel {
+        Channel::Bm25 => {
+            if s < 0.0 {
+                return Err(FusionError::InvalidScore);
+            }
+            Ok(s / (s + 1.0))
+        }
+        Channel::Vector | Channel::Entity => Ok(s.clamp(0.0, 1.0)),
+    }
 }
 
 /// 三路融合 + 确定性排序。
@@ -95,6 +106,18 @@ pub fn fuse(
     entity: &[Candidate],
     weights: &FusionWeights,
 ) -> Result<Vec<FusedItem>, FusionError> {
+    // 入口校验：权重和 == 1.0（容差 1e-9）且全有限。
+    if !weights.vector.is_finite() || !weights.bm25.is_finite() || !weights.entity.is_finite() {
+        return Err(FusionError::InvalidWeights(
+            "weight is non-finite".to_string(),
+        ));
+    }
+    let sum = weights.vector + weights.bm25 + weights.entity;
+    if (sum - 1.0).abs() > 1e-9 {
+        return Err(FusionError::InvalidWeights(format!(
+            "weights sum {sum} != 1.0"
+        )));
+    }
     let mut acc: BTreeMap<String, (f64, u8)> = BTreeMap::new();
     for (channel, candidates, weight) in [
         (Channel::Vector, vector, weights.vector),

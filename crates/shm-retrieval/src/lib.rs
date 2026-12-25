@@ -1,11 +1,18 @@
-//! SHM-RS M4 检索叶子 crate（TASK-20261224-17）。
+//! SHM-RS M4 检索叶子 crate（TASK-20261224-17/18）。
 //!
-//! 只落 FUSION 三路融合 + 固定尺度归一 这一小块纯函数（零 IO、零时钟、零外部依赖）。
-//! 扩展/预算/降级/rerank/时序衰减留 M4 后续任务。
+//! 纯函数模块（零 IO、零时钟、零外部依赖）：FUSION 三路融合 + 固定尺度归一（17）、
+//! rerank 头 15 + 受控扩展通道（18）。预算/降级/时序衰减留 M4 后续任务。
 
+pub mod expansion;
 pub mod fusion;
+pub mod rerank;
 
-pub use fusion::{
-    Candidate, Channel, FusedItem, FusionError, FusionWeights, SRC_BM25, SRC_ENTITY, SRC_VECTOR,
-    fuse, normalize,
+pub use expansion::{
+    BOOST_ATTRIBUTE, BOOST_ENTITY, DEFAULT_MAX_APPEND, EXPANSION_ORDER, ExpansionCandidate,
+    ExpansionChannel, ExpansionChannelFn, expand_controlled, expansion_score,
 };
+pub use fusion::{
+    Candidate, Channel, FusedItem, FusionError, FusionWeights, SRC_BM25, SRC_ENTITY, SRC_EXPANSION,
+    SRC_VECTOR, fuse, normalize,
+};
+pub use rerank::{IdentityReranker, RERANK_INPUT_K, Reranker, rerank_head};

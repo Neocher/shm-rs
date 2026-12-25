@@ -299,3 +299,65 @@ fn d16_weight_permutation_invariance() {
         "全通道归一 0.5、权重和 1 → 融合分 0.5"
     );
 }
+// ── D 组（18 回写）：17 fusion.rs 缺口修复（孔明已批） ─────────────
+
+#[test]
+fn d20_fuse_rejects_weights_not_summing_to_one() {
+    let w = FusionWeights {
+        vector: 0.35,
+        bm25: 0.40,
+        entity: 0.30,
+    };
+    assert!(matches!(
+        fuse(&[cand("a", 1.0)], &[], &[], &w),
+        Err(FusionError::InvalidWeights(_))
+    ));
+}
+
+#[test]
+fn d21_fuse_rejects_nonfinite_weights() {
+    for w in [
+        FusionWeights {
+            vector: f64::NAN,
+            bm25: 0.40,
+            entity: 0.25,
+        },
+        FusionWeights {
+            vector: f64::INFINITY,
+            bm25: 0.40,
+            entity: 0.25,
+        },
+    ] {
+        assert!(matches!(
+            fuse(&[cand("a", 1.0)], &[], &[], &w),
+            Err(FusionError::InvalidWeights(_))
+        ));
+    }
+}
+
+#[test]
+fn d22_fuse_accepts_valid_weights() {
+    let w = FusionWeights::default();
+    assert!(fuse(&[cand("a", 1.0)], &[], &[], &w).is_ok());
+}
+
+#[test]
+fn d23_normalize_bm25_rejects_negative() {
+    assert_eq!(
+        normalize(Channel::Bm25, -0.5),
+        Err(FusionError::InvalidScore)
+    );
+}
+
+#[test]
+fn d24_normalize_bm25_rejects_nonfinite() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(normalize(Channel::Bm25, bad), Err(FusionError::NonFinite));
+    }
+}
+
+#[test]
+fn d25_normalize_boundary_unaffected() {
+    assert_eq!(normalize(Channel::Bm25, 0.0), Ok(0.0));
+    assert_eq!(normalize(Channel::Vector, 1.3), Ok(1.0));
+}
