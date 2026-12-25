@@ -7,6 +7,7 @@
 pub mod conflict;
 pub mod defense;
 pub mod dream;
+pub mod dream_steps;
 pub mod error;
 pub mod hebbian;
 pub mod pipeline;
@@ -23,6 +24,15 @@ pub use defense::{DefenseBlock, DefenseChecker, DefensePrecheckStep, DefenseVerd
 pub use dream::{
     DREAM_ORDER, DreamSchedulerConfig, DreamStep, SchedulerState, TriggerMode, check_and_trigger,
     finish, trigger_explicit,
+};
+pub use dream_steps::{
+    AuditBlock, AuditOp, AuditStage, AuditStats, CharNgramJaccard, ClusterStage, Community,
+    CommunityDetector, ConnectedComponentsDetector, DreamCtx, DreamError, DreamPipeline,
+    DreamReport, DreamSink, DreamStage, FallbackDetector, Fnv1aHasher, GatherStage, Hasher,
+    MemberNode, NoopOntologyEvolver, OntologyEvolver, OntologyStage, OpType, PersistReport,
+    PersistStage, PruneResult, PruneStage, ResolveStage, Similarity, SynthesizeStage, Synthesizer,
+    TemplateSynthesizer, append_block, cluster, extract_keywords, gather, persist, prune, resolve,
+    serialize_ops, truncate_500,
 };
 pub use error::PipelineError;
 pub use hebbian::{
