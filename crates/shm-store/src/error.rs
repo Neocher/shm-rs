@@ -46,6 +46,8 @@ pub enum IndexError {
     DimensionMismatch { expected: usize, got: usize },
     /// 未找到。
     NotFound(String),
+    /// 向量非法（非有限分量 / 零范数），带 id + 原因。
+    InvalidVector(String),
 }
 
 impl fmt::Display for StoreError {
@@ -86,6 +88,7 @@ impl fmt::Display for IndexError {
                 write!(f, "dimension mismatch: expected {expected}, got {got}")
             }
             IndexError::NotFound(s) => write!(f, "index not found: {s}"),
+            IndexError::InvalidVector(s) => write!(f, "invalid vector: {s}"),
         }
     }
 }
