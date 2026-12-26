@@ -215,7 +215,10 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
         None => return unprocessable("query field required"),
     };
     let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-    let result = ctx.retrieval.search_vector(query, limit);
+    let result = match ctx.retrieval.search_vector(query, limit) {
+        Ok(r) => r,
+        Err(_) => return unavailable("vector search unavailable"),
+    };
     let results = serialize_results(&result.results);
     HttpResponse::json(
         200,

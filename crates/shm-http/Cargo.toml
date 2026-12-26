@@ -7,3 +7,4 @@ edition = "2024"
 serde_json = "1"
 shm-engine = { path = "../shm-engine" }
 shm-retrieval = { path = "../shm-retrieval" }
+shm-store = { path = "../shm-store" }
