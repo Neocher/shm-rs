@@ -42,6 +42,7 @@ case "$cmd" in
   test)
     cargo test --manifest-path "$MANIFEST"
     python3 -m unittest discover -s sdk
+    python3 -m unittest discover -s scripts
     ;;
   verify)
     echo "== pdd-kit tool verus ready"
