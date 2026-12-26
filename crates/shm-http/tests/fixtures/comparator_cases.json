@@ -1,0 +1,93 @@
+[
+  {
+    "name": "status_match",
+    "dimension": "status",
+    "expect_match": true,
+    "expected": { "status": 200, "body": {} },
+    "actual": { "status": 200, "body": {} }
+  },
+  {
+    "name": "status_mismatch",
+    "dimension": "status",
+    "expect_match": false,
+    "expected": { "status": 200, "body": {} },
+    "actual": { "status": 503, "body": {} }
+  },
+  {
+    "name": "error_shape_match",
+    "dimension": "error_shape",
+    "expect_match": true,
+    "expected": { "status": 422, "body": { "error": "bad input" } },
+    "actual": { "status": 422, "body": { "error": "a different message" } }
+  },
+  {
+    "name": "error_shape_mismatch",
+    "dimension": "error_shape",
+    "expect_match": false,
+    "expected": { "status": 422, "body": { "error": "x" } },
+    "actual": { "status": 422, "body": { "detail": "x" } }
+  },
+  {
+    "name": "field_set_match",
+    "dimension": "field_set",
+    "expect_match": true,
+    "expected": { "status": 200, "body": { "results": [], "strategy": "auto" } },
+    "actual": { "status": 200, "body": { "results": [], "strategy": "auto" } }
+  },
+  {
+    "name": "field_set_missing_key",
+    "dimension": "field_set",
+    "expect_match": false,
+    "expected": { "status": 200, "body": { "results": [], "strategy": "auto" } },
+    "actual": { "status": 200, "body": { "results": [] } }
+  },
+  {
+    "name": "topk_ids_match",
+    "dimension": "topk_ids",
+    "expect_match": true,
+    "expected": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 }, { "node_id": "b", "score": 0.5 } ] } },
+    "actual": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 }, { "node_id": "b", "score": 0.5 } ] } }
+  },
+  {
+    "name": "topk_ids_order_mismatch",
+    "dimension": "topk_ids",
+    "expect_match": false,
+    "expected": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 }, { "node_id": "b", "score": 0.5 } ] } },
+    "actual": { "status": 200, "body": { "results": [ { "node_id": "b", "score": 0.5 }, { "node_id": "a", "score": 0.9 } ] } }
+  },
+  {
+    "name": "topk_ids_extra_id",
+    "dimension": "topk_ids",
+    "expect_match": false,
+    "expected": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 } ] } },
+    "actual": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 }, { "node_id": "b", "score": 0.5 } ] } }
+  },
+  {
+    "name": "score_within_tolerance",
+    "dimension": "score",
+    "expect_match": true,
+    "expected": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 } ] } },
+    "actual": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9000001 } ] } }
+  },
+  {
+    "name": "score_beyond_tolerance",
+    "dimension": "score",
+    "expect_match": false,
+    "expected": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 } ] } },
+    "actual": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.90001 } ] } }
+  },
+  {
+    "name": "exclude_field_still_match",
+    "dimension": "field_set",
+    "expect_match": true,
+    "expected": { "status": 200, "body": { "results": [], "latency_ms": 10 } },
+    "actual": { "status": 200, "body": { "results": [] } }
+  },
+  {
+    "name": "tie_break_reorder_match",
+    "dimension": "topk_ids",
+    "expect_match": true,
+    "expected": { "status": 200, "body": { "results": [ { "node_id": "b", "score": 0.9 }, { "node_id": "a", "score": 0.9 } ] } },
+    "actual": { "status": 200, "body": { "results": [ { "node_id": "a", "score": 0.9 }, { "node_id": "b", "score": 0.9 } ] } }
+  }
+]
