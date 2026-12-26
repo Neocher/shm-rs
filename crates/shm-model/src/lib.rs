@@ -10,6 +10,7 @@
 #[cfg(verus_only)]
 mod verus_specs;
 
+pub mod classify;
 pub mod community;
 pub mod conflict;
 pub mod entity;
@@ -24,6 +25,7 @@ pub mod property_version;
 pub mod slot_facts;
 pub mod state_projection;
 
+pub use classify::classify;
 pub use community::{Community, retain_largest_community_per_episode};
 pub use conflict::Conflict;
 pub use entity::Entity;
