@@ -4,11 +4,15 @@
 //! 4 个模块：`source_trust`（source_type 闭域 + direct 降级）、`quarantine`
 //! （隔离状态）、`protected`（保护标志判定 + 三条保护不变量）、`approval`
 //! （候选审批态机）。IO 接线（governance ↔ store/engine）留 M6 后续。
+//!
+//! 27 增 `audit`（BLAKE3 审计链校验纯核心）+ `stream`（流式读取 IO，与纯核心分离）。
 
 pub mod approval;
+pub mod audit;
 pub mod protected;
 pub mod quarantine;
 pub mod source_trust;
+pub mod stream;
 
 /// 治理层错误（闭域/非法输入显式 Err，无静默收敛）。
 #[derive(Debug, Clone, PartialEq, Eq)]
