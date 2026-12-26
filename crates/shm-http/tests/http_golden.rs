@@ -574,3 +574,30 @@ fn body_size_before_auth() {
     );
     assert_eq!(resp.status, 413);
 }
+// ── PM#2: 顺序敏感 — 401 先于 404（Auth 先于 Router）─────────────────────────
+#[test]
+fn auth_before_router() {
+    let (_c, clock) = default_clock();
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+    // 无 token 打未知路径 → 401（而非 404）
+    let resp = handle(HttpRequest::new("GET", "/nope"), &cfg, &ctx);
+    assert_eq!(resp.status, 401);
+    assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+}
+
+// ── PM#2 建议1: /query 白名单词边界反例（`MATCHED` 不匹配 `MATCH`）────────────
+#[test]
+fn query_word_boundary_matched_400() {
+    let (_c, clock) = default_clock();
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+    let req = post("/query", "{\"query\":\"MATCHED (n) RETURN n\"}")
+        .header("Authorization", "Bearer secret");
+    let resp = handle(req, &cfg, &ctx);
+    assert_eq!(resp.status, 400);
+    assert_eq!(
+        resp.body,
+        "{\"detail\":\"Only read-only MATCH queries are allowed\"}"
+    );
+}
