@@ -6,17 +6,26 @@
 //! 中间件顺序：BodySize → Auth → RateLimit → Router（4xx/5xx 短路）。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::rc::Rc;
 
 use shm_engine::PipelineOutcome;
 use shm_retrieval::FusedItem;
+use shm_store::IndexError;
 
+pub mod embed;
 pub mod handlers;
 pub mod middleware;
 pub mod request;
 pub mod response;
 pub mod router;
+pub mod vector_search;
 pub mod whitelist;
+
+pub use embed::{Embed, EmbedError, FixedEmbedder};
+pub use vector_search::{
+    FlatVectorRetrievalBackend, LoadError, load_fixed_embedder, load_flat_index,
+};
 
 pub use middleware::{
     AuthConfig, BodySizeLimit, Clock, FixedClock, RateLimitConfig, RateLimiter, TokenInfo,
@@ -33,8 +42,28 @@ pub trait StoreBackend {
 /// 检索占位（retrieve/search/query；真实 embedding/store 接 M7/M8）。
 pub trait RetrievalBackend {
     fn retrieve(&self, query: &str) -> RetrieveResult;
-    fn search_vector(&self, query: &str, limit: usize) -> VectorResult;
+    fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError>;
 }
+
+/// vector search 错误（embed 失败 / 索引错误 → HTTP 503）。
+#[derive(Debug)]
+pub enum SearchError {
+    /// query 向量来源失败（未知 key 等）。
+    Embed(EmbedError),
+    /// 索引错误（维度不匹配 / 非有限向量）。
+    Index(IndexError),
+}
+
+impl fmt::Display for SearchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SearchError::Embed(e) => write!(f, "embed: {e}"),
+            SearchError::Index(e) => write!(f, "index: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SearchError {}
 
 /// 写入占位（真实 12 步管线接 M7/M8）。
 pub trait WriterBackend {
@@ -81,11 +110,11 @@ impl RetrievalBackend for InMemoryRetrievalBackend {
         }
     }
 
-    fn search_vector(&self, _query: &str, _limit: usize) -> VectorResult {
-        VectorResult {
+    fn search_vector(&self, _query: &str, _limit: usize) -> Result<VectorResult, SearchError> {
+        Ok(VectorResult {
             results: Vec::new(),
             faiss_id: 0,
-        }
+        })
     }
 }
 
@@ -182,7 +211,7 @@ pub fn handle(req: HttpRequest, cfg: &HttpConfig, ctx: &AppContext) -> HttpRespo
 pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
-        retrieval: Box::new(InMemoryRetrievalBackend),
+        retrieval: Box::new(FlatVectorRetrievalBackend::empty(512)),
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(
             RateLimitConfig {

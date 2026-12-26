@@ -304,6 +304,7 @@ dependencies = [
  "serde_json",
  "shm-engine",
  "shm-retrieval",
+ "shm-store",
 ]
 
 [[package]]
