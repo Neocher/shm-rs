@@ -1,0 +1,196 @@
+//! SHM-RS M7 HTTP :8000 兼容层（纯函数 handler，不绑 socket、无异步运行时）。
+//!
+//! 实现 golden `http_contracts.json` 冻结的 12 个契约端点（字段/状态码/错误体全绿）。
+//! 真实 :8000 socket 传输层留 M7/M8 接线（`handle(req, cfg, ctx)` 是唯一入口）。
+//!
+//! 中间件顺序：BodySize → Auth → RateLimit → Router（4xx/5xx 短路）。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use shm_engine::PipelineOutcome;
+use shm_retrieval::FusedItem;
+
+pub mod handlers;
+pub mod middleware;
+pub mod request;
+pub mod response;
+pub mod router;
+pub mod whitelist;
+
+pub use middleware::{
+    AuthConfig, BodySizeLimit, Clock, FixedClock, RateLimitConfig, RateLimiter, TokenInfo,
+};
+pub use request::HttpRequest;
+pub use response::HttpResponse;
+pub use whitelist::{QueryBlock, validate_readonly_query};
+
+/// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
+pub trait StoreBackend {
+    fn node_exists(&self, id: &str) -> bool;
+}
+
+/// 检索占位（retrieve/search/query；真实 embedding/store 接 M7/M8）。
+pub trait RetrievalBackend {
+    fn retrieve(&self, query: &str) -> RetrieveResult;
+    fn search_vector(&self, query: &str, limit: usize) -> VectorResult;
+}
+
+/// 写入占位（真实 12 步管线接 M7/M8）。
+pub trait WriterBackend {
+    fn run_pipeline(&self, content: &str, source: &str, force_promote: bool) -> PipelineOutcome;
+}
+
+/// retrieve 结果（`results` 复用 shm-retrieval `FusedItem` 类型）。
+#[derive(Debug, Clone)]
+pub struct RetrieveResult {
+    pub results: Vec<FusedItem>,
+    pub degraded: bool,
+    pub strategy: String,
+}
+
+/// vector search 结果。
+#[derive(Debug, Clone)]
+pub struct VectorResult {
+    pub results: Vec<FusedItem>,
+    pub faiss_id: u64,
+}
+
+/// 节点占位 store（`known` 集合内的 id 视为存在）。
+#[derive(Debug, Default)]
+pub struct InMemoryStoreBackend {
+    pub known: BTreeSet<String>,
+}
+
+impl StoreBackend for InMemoryStoreBackend {
+    fn node_exists(&self, id: &str) -> bool {
+        self.known.contains(id)
+    }
+}
+
+/// 检索占位（`results:[]`、`degraded:false`、`strategy:"auto"`、`faiss_id:0`）。
+#[derive(Debug, Default)]
+pub struct InMemoryRetrievalBackend;
+
+impl RetrievalBackend for InMemoryRetrievalBackend {
+    fn retrieve(&self, _query: &str) -> RetrieveResult {
+        RetrieveResult {
+            results: Vec::new(),
+            degraded: false,
+            strategy: "auto".to_string(),
+        }
+    }
+
+    fn search_vector(&self, _query: &str, _limit: usize) -> VectorResult {
+        VectorResult {
+            results: Vec::new(),
+            faiss_id: 0,
+        }
+    }
+}
+
+/// 写入占位：`force_promote` → `Created`，否则注入的 `outcome`（默认 `Filtered`）。
+/// 可注入 `BlockedByDefense{reason}` / `Error(...)` 触发 403/503。
+#[derive(Debug)]
+pub struct InMemoryWriterBackend {
+    pub outcome: PipelineOutcome,
+}
+
+impl Default for InMemoryWriterBackend {
+    fn default() -> Self {
+        Self {
+            outcome: PipelineOutcome::Filtered,
+        }
+    }
+}
+
+impl WriterBackend for InMemoryWriterBackend {
+    fn run_pipeline(&self, _content: &str, _source: &str, force_promote: bool) -> PipelineOutcome {
+        if force_promote {
+            PipelineOutcome::Created
+        } else {
+            self.outcome.clone()
+        }
+    }
+}
+
+/// 应用上下文（占位 backend + 注入时钟）。
+pub struct AppContext {
+    pub store: Box<dyn StoreBackend>,
+    pub retrieval: Box<dyn RetrievalBackend>,
+    pub writer: Box<dyn WriterBackend>,
+    pub rate_limiter: RateLimiter,
+}
+
+impl AppContext {
+    /// 当前时间（秒，来自注入时钟）。
+    pub fn now(&self) -> u64 {
+        self.rate_limiter.now()
+    }
+}
+
+/// HTTP 配置（认证 / 限流 / 大小限制）。
+pub struct HttpConfig {
+    pub auth: AuthConfig,
+    pub rate_limit: RateLimitConfig,
+    pub body_size: BodySizeLimit,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            auth: AuthConfig {
+                tokens: BTreeMap::new(),
+                skip_paths: vec![
+                    "/health".to_string(),
+                    "/metrics".to_string(),
+                    "/api/health".to_string(),
+                    "/api/version".to_string(),
+                ],
+                dev_mode: false,
+            },
+            rate_limit: RateLimitConfig {
+                window: 60,
+                max: 100,
+                retry_after: 60,
+            },
+            body_size: BodySizeLimit::default(),
+        }
+    }
+}
+
+/// 纯函数入口：BodySize → Auth → RateLimit → Router。
+pub fn handle(req: HttpRequest, cfg: &HttpConfig, ctx: &AppContext) -> HttpResponse {
+    // 1. BodySize（始终执行；413 先于 401）
+    if let Some(resp) = middleware::body_size_error(&req, &cfg.body_size) {
+        return resp;
+    }
+    // 2. Auth + RateLimit（dev_mode / skip_paths → 跳过两者；401 先于 429）
+    if !middleware::skip_auth(&req, &cfg.auth) {
+        if let Some(resp) = middleware::auth_error(&req, &cfg.auth) {
+            return resp;
+        }
+        if let Some(resp) = middleware::rate_limit_error(&req.client_ip, &ctx.rate_limiter) {
+            return resp;
+        }
+    }
+    // 3. Router
+    router::dispatch(&req, ctx)
+}
+
+/// 便捷构造：单一 admin token + 默认配置 + 空后端 + 注入时钟。
+pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
+    AppContext {
+        store: Box::new(InMemoryStoreBackend::default()),
+        retrieval: Box::new(InMemoryRetrievalBackend),
+        writer: Box::new(InMemoryWriterBackend::default()),
+        rate_limiter: RateLimiter::new(
+            RateLimitConfig {
+                window: 60,
+                max: 100,
+                retry_after: 60,
+            },
+            clock,
+        ),
+    }
+}
