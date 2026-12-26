@@ -216,6 +216,27 @@ fn search_default_top_k() {
     assert_eq!(probe.searches.borrow()[0].top_k, 10, "缺 top_k → 默认 10");
 }
 
+#[test]
+fn search_ignores_limit() {
+    // drift-07：A2A /memory/search 请求字段是 top_k 非 limit。
+    // 请求体带 limit:5 → a2a 只读 top_k，limit 被忽略 → top_k 取默认 10。
+    let probe = Rc::new(Probe {
+        retrieves: RefCell::new(vec![]),
+        searches: RefCell::new(vec![]),
+    });
+    let r = handle(
+        post("/memory/search", r#"{"query":"q","limit":5}"#),
+        &A2aConfig::default(),
+        probe.as_ref(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        probe.searches.borrow()[0].top_k,
+        10,
+        "limit 被忽略，top_k 取默认 10"
+    );
+}
+
 // ── 6. 认证（D2：401 用 {"detail"} 整句英文） ────────────────────────
 
 #[test]

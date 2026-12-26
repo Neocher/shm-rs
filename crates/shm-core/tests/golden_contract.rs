@@ -221,14 +221,67 @@ fn surface_entry_counts() {
 
 #[test]
 fn drift_frozen() {
+    // 升级为强断言：防静默删/重命名/解冻/改 surface/清空 desc。
     let drift = as_array(load("drift.json"), "drift.json");
-    assert!(!drift.is_empty(), "drift.json 为空");
-    for d in drift {
-        assert_eq!(
-            d.get("frozen").and_then(Value::as_bool),
-            Some(true),
-            "drift 条目未冻结: {}",
-            d.get("id").and_then(Value::as_str).unwrap_or("<no-id>")
+
+    // §4 #1：条目数恰为 10。
+    assert_eq!(drift.len(), 10, "drift.json 条目数必须为 10");
+
+    // §4 #2：ID 集合与顺序 drift-01..10。
+    let ids: Vec<&str> = drift
+        .iter()
+        .map(|d| d["id"].as_str().unwrap_or_else(|| panic!("drift 缺 id")))
+        .collect();
+    let expected: Vec<String> = (1..=10).map(|i| format!("drift-{i:02}")).collect();
+    let expected_refs: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
+    assert_eq!(ids, expected_refs, "drift ID 集合/顺序被改");
+
+    for d in &drift {
+        let id = d["id"].as_str().unwrap_or("<no-id>");
+        // §4 #3：frozen==true。
+        assert_eq!(d["frozen"].as_bool(), Some(true), "drift 条目未冻结: {id}");
+        // §4 #4：surface ∈ {sdk,cli,a2a,mcp_v1}。
+        let surface = d["surface"]
+            .as_str()
+            .unwrap_or_else(|| panic!("drift 缺 surface: {id}"));
+        assert!(
+            ["sdk", "cli", "a2a", "mcp_v1"].contains(&surface),
+            "{id} 未知 surface: {surface}"
+        );
+        // §4 #5：desc 非空。
+        assert!(
+            !d["desc"].as_str().unwrap_or("").is_empty(),
+            "{id} desc 为空"
         );
     }
+}
+
+#[test]
+fn drift_hyperedges_not_in_contracts() {
+    // drift-03 documented-only：API /hyperedges 要 member_ids(min2)+type，
+    // 不在 12 契约实现范围。可证伪：若有人把 /hyperedges 加进契约实现即红。
+    let contracts = as_array(load("http_contracts.json"), "http_contracts.json");
+    let paths: Vec<&str> = contracts
+        .iter()
+        .map(|c| c["path"].as_str().unwrap_or_else(|| panic!("契约缺 path")))
+        .collect();
+    assert!(
+        !paths.contains(&"/hyperedges"),
+        "12 契约里不应有 /hyperedges（drift-03 API 侧不在实现范围）"
+    );
+}
+
+#[test]
+fn drift_stats_not_in_contracts() {
+    // drift-10 documented-only：API 无独立 /stats 端点。
+    // 可证伪：若有人把 /stats 加进 12 契约实现即红。
+    let contracts = as_array(load("http_contracts.json"), "http_contracts.json");
+    let paths: Vec<&str> = contracts
+        .iter()
+        .map(|c| c["path"].as_str().unwrap_or_else(|| panic!("契约缺 path")))
+        .collect();
+    assert!(
+        !paths.contains(&"/stats"),
+        "12 契约里不应有 /stats（drift-10 API 侧不在实现范围）"
+    );
 }

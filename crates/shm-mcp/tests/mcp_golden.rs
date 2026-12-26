@@ -343,3 +343,17 @@ fn initialize_default_protocol_version() {
     let r = call(&s, "initialize", None);
     assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
 }
+
+// ---------- drift-08 内容层 documented-only ----------
+
+#[test]
+fn echo_v1_v2_same_placeholder() {
+    // drift-08：v1/v2 返回 JSON 键不一致的「内容层」未实现（documented-only）。
+    // 真调 ToolBackend::call 锁现状：EchoBackend v1/v2 返回同一占位 `[{tool}] {args}`。
+    use shm_mcp::{EchoBackend, ToolBackend};
+    let args = json!({"query": "q"});
+    let v1 = EchoBackend::v1().call("pipeline_retrieve", &args);
+    let v2 = EchoBackend::v2().call("pipeline_retrieve", &args);
+    assert_eq!(v1, v2, "v1/v2 内容层未区分（documented-only）");
+    assert_eq!(v1, "[pipeline_retrieve] {\"query\":\"q\"}");
+}
