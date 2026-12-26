@@ -204,6 +204,37 @@ fn normal_vector_control_ok() {
     );
 }
 
+#[test]
+fn max_max_vector_normalizes_to_unit_diagonal() {
+    // 抓到「norm as f32 饱和为 +inf → 静默零向量」：[f32::MAX, f32::MAX] 的真实 L2 范数
+    // ≈4.81e38 > f32::MAX≈3.40e38，`norm as f32` 饱和为 inf，x/inf==0 静默产 [0,0]，
+    // 之后 cos==0 被所有 search 永久剔除。正确行为：f64 范数直接除法，归一化为
+    // [0.70710677, 0.70710677]，自 cos≈1.0（非空、非 0）。
+    let mut idx = FlatVectorIndex::new(2);
+    assert!(idx.insert("big".to_string(), &[f32::MAX, f32::MAX]).is_ok());
+    // 自身检索：归一化后应为 [0.70710677, 0.70710677]，自 cos≈1.0。
+    let res = idx.search(&[f32::MAX, f32::MAX], 1).unwrap();
+    assert_eq!(
+        ids(&res),
+        vec!["big"],
+        "[f32::MAX,f32::MAX] 归一化不应产零向量（否则被 s>0 剔除为空）"
+    );
+    assert!(
+        (res[0].1 - 1.0).abs() < 1e-6,
+        "自 cos 应≈1.0，got {}",
+        res[0].1
+    );
+    // 直接断言归一化方向 ≈ [0.70710677, 0.70710677]：以 [0.70710677, 0.70710677] 作 query
+    // 应命中同一向量且 cos≈1.0。
+    let probe = idx.search(&[0.70710677, 0.70710677], 1).unwrap();
+    assert_eq!(ids(&probe), vec!["big"]);
+    assert!(
+        (probe[0].1 - 1.0).abs() < 1e-6,
+        "归一化结果应≈[0.70710677,0.70710677]，cos≈1.0，got {}",
+        probe[0].1
+    );
+}
+
 // ─────────────────────────── B 组：top-k 与确定性 tie-break ───────────────────────────
 
 #[test]

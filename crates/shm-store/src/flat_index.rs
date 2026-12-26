@@ -56,11 +56,9 @@ impl FlatVectorIndex {
         if !norm.is_finite() || norm == 0.0 {
             return Err(IndexError::InvalidVector(format!("{id}: zero norm")));
         }
-        let norm = norm as f32;
-        Ok(vec
-            .iter()
-            .map(|&x| ((x as f64) / (norm as f64)) as f32)
-            .collect())
+        // 直接用 f64 范数做除法：不 cast 回 f32——范数可能 > f32::MAX（如 [f32::MAX,
+        // f32::MAX] 的真实 L2 范数 ≈4.81e38），cast 会饱和为 +inf，x/inf==0 静默产零向量。
+        Ok(vec.iter().map(|&x| ((x as f64) / norm) as f32).collect())
     }
 }
 
