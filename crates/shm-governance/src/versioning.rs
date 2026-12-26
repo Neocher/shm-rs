@@ -153,13 +153,19 @@ impl VersionRegistry {
     }
 }
 
+/// 与 28 `round4` 同口径：`(x * 10000.0).round() / 10000.0`。
+fn round4(x: f64) -> f64 {
+    (x * 10000.0).round() / 10000.0
+}
+
 /// 门控裁决 → 稳定字符串（`Accept` / `Reject:<reason>` / `Rollback:<net>:<reason>`）。
-/// `net` 用 28 已 round4 的值（`{:?}` 最短往返表示），`reason` 用 `GateReason` Display。
+/// `net` 先 round4 再 `{:?}`（最短往返表示），避免外部构造未 round4 net 导致哈希漂移；
+/// `reason` 用 `GateReason` Display。
 fn verdict_str(v: &GuardDecision) -> String {
     match v {
         GuardDecision::Accept => "Accept".to_string(),
         GuardDecision::Reject { reason } => format!("Reject:{reason}"),
-        GuardDecision::Rollback { net, reason } => format!("Rollback:{net:?}:{reason}"),
+        GuardDecision::Rollback { net, reason } => format!("Rollback:{:?}:{reason}", round4(*net)),
     }
 }
 
@@ -339,10 +345,13 @@ pub fn rollback_to(
         }),
         Some(target) => {
             let mut new_registry = registry.clone();
-            for v in &chain {
-                if let Some(entry) = new_registry.versions.get_mut(&v.param_hash) {
-                    entry.active = entry.param_hash == target.param_hash;
-                }
+            // 唯一 active 不变量：整库反激活、仅目标版本 active。
+            // 用 `param_hash` 而非 `version` 作 identity：免疫 D4「回滚后再 supersede」
+            // 产生的孤儿版本号碰撞；`lineage(hash)` 只是定位 target 的前缀链，反激活
+            // 必须覆盖整个 registry（含 successor 侧更新版本），否则中间 hash 会留两个
+            // active（破坏唯一 active）。
+            for entry in new_registry.versions.values_mut() {
+                entry.active = entry.param_hash == target.param_hash;
             }
             Ok(new_registry)
         }

@@ -16,6 +16,11 @@ fn build_plan_adjacent_and_unknown() {
 
     let err = build_plan(99, 1).unwrap_err();
     assert_eq!(err, GovernanceError::UnknownSchemaVersion(99));
+
+    // 非相邻但均为已知版本（1→3）→ 只支持相邻，复用 UnknownSchemaVersion(to)。
+    // 锁住该行为（design 未为非相邻分配专属变体）。
+    let err = build_plan(1, 3).unwrap_err();
+    assert_eq!(err, GovernanceError::UnknownSchemaVersion(3));
 }
 
 // ── 12. is_reversible ───────────────────────────────────────────────────────

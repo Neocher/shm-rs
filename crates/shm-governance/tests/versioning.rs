@@ -180,6 +180,53 @@ fn rollback_idempotent() {
     assert_eq!(rolled_again, rolled);
 }
 
+// ── 7b. rollback 用中间 hash 仍唯一 active（B1 回归）─────────────────────────
+#[test]
+fn rollback_middle_hash_unique_active() {
+    let (reg, h1, h2, h3) = chain3();
+
+    // 用中间 hash h2 回滚到 v1：h2 的 successor 侧（v3）也必须 historical，
+    // 否则 v1 与 v3 同时 active，破坏「唯一 active」不变量。
+    let rolled = rollback_to(&reg, &h2, 1).unwrap();
+
+    let active: Vec<String> = rolled
+        .versions()
+        .iter()
+        .filter(|(_, v)| v.active())
+        .map(|(h, _)| h.clone())
+        .collect();
+    assert_eq!(active, vec![h1.clone()]);
+    assert_eq!(active_version(&rolled).map(|v| v.version()), Some(1));
+    assert!(!rolled.versions().get(&h2).unwrap().active());
+    assert!(!rolled.versions().get(&h3).unwrap().active());
+}
+
+// ── 7c. verdict net 先 round4 再进哈希（未 round4 的外部构造不漂移）───────────
+#[test]
+fn rollback_verdict_net_round4_hash_stable() {
+    let reason = GateReason::CiIncludesZero;
+    let (_, a) = create(
+        params(1),
+        evidence(42),
+        GuardDecision::Rollback {
+            net: 0.15,
+            reason: reason.clone(),
+        },
+        100.0,
+    );
+    let (_, b) = create(
+        params(1),
+        evidence(42),
+        GuardDecision::Rollback {
+            net: 0.15000000000000002,
+            reason,
+        },
+        100.0,
+    );
+    // 外部构造的未 round4 net 与 round4 后同串 → 同 param_hash
+    assert_eq!(a.param_hash(), b.param_hash());
+}
+
 // ── 8. rollback 失败 ────────────────────────────────────────────────────────
 #[test]
 fn rollback_unknown_or_out_of_lineage_err() {
