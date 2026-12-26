@@ -6,9 +6,11 @@
 //! （候选审批态机）。IO 接线（governance ↔ store/engine）留 M6 后续。
 //!
 //! 27 增 `audit`（BLAKE3 审计链校验纯核心）+ `stream`（流式读取 IO，与纯核心分离）。
+//! 28 增 `evolution_guard`（bootstrap CI 门 + 0.15 回滚阈值，手写 MT19937）。
 
 pub mod approval;
 pub mod audit;
+pub mod evolution_guard;
 pub mod protected;
 pub mod quarantine;
 pub mod source_trust;
