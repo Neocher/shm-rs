@@ -119,19 +119,21 @@ def backup_checksum(backup_path):
     return None
 
 
-def build_rollback_point(active_service, backup_path):
+def build_rollback_point(active_service, backup_path, release_cycle=0):
     return {
         "active_service": active_service if active_service else None,
         "backup_path": str(Path(backup_path).resolve()) if backup_path else None,
         "data_checksum": backup_checksum(backup_path),
         "recorded_at": None,
+        "release_cycle": release_cycle,
     }
 
 
 def build_report(checks, all_pass, args, root: Path):
     status = "planned" if all_pass else "blocked"
     if all_pass:
-        rp = build_rollback_point(args.active_service, args.backup_path)
+        rp = build_rollback_point(args.active_service, args.backup_path,
+                                  args.release_cycle)
         reason = "前置全过；编排完成（未翻流量，真实 flip 见 docs/CUTOVER.md）" \
             if args.apply else "前置全过，可执行 --apply"
     else:
@@ -174,6 +176,8 @@ def main(argv=None) -> int:
     p.add_argument("--root", default=None, help="仓库根目录（默认脚本上两级）")
     p.add_argument("--backup-path", default=None, help="G3 校验的备份目录")
     p.add_argument("--active-service", default=None, help="G3 记录的原活动服务单元标识")
+    p.add_argument("--release-cycle", type=int, default=0,
+                   help="发布周期（逻辑整数计数，默认 0）")
     args = p.parse_args(argv)
 
     root = Path(args.root).resolve() if args.root else default_root()
@@ -215,7 +219,8 @@ def main(argv=None) -> int:
         return 2
 
     ops_dir = root / "ops"
-    rp = build_rollback_point(args.active_service, args.backup_path)
+    rp = build_rollback_point(args.active_service, args.backup_path,
+                              args.release_cycle)
     rollback_point_file = ops_dir / "cutover_rollback_point.json"
     plan_file = ops_dir / "cutover_plan.json"
     report_file = ops_dir / "cutover_report.json"

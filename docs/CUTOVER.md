@@ -57,3 +57,41 @@ python3 scripts/rollback.py   # 幂等：重复跑 exit 0 且状态不变
 | 2 | BLOCKED（前置不满足，未切、未写） |
 | 3 | 运行时错误（文件缺失 / JSON 损坏 / 意外异常） |
 | 1 | `--apply` 中途失败（rollback_point 已落，可回退） |
+
+## 回滚保留（一个发布周期）+ 超窗清理 + 演练
+
+`release_cycle` 为**逻辑整数计数**（非日历时间，保确定性）。operator 每次发布推进时，
+`cutover.py --apply` 用 `--release-cycle N` 记录切主发生在哪个周期（默认 0）。
+
+**保留检查**（回滚点是否在窗口内）：
+
+```bash
+python3 scripts/check_retention.py --current-cycle N
+```
+
+- `in_window`（exit 0）：`C <= N < C + window`（`window` 见 `ops/rollback_config.json`，
+  默认 1 → 仅 `N == C`），可直接回滚。
+- `expired`（exit 2）：`N >= C + window`，超窗。回滚技术上仍可，但须 operator 确认。
+- `missing`（exit 3）：无 `rollback_point` 或旧点无 `release_cycle` 字段（36 及更早的点）。
+
+**超窗清理**（须 `--force` 人工确认，否则拒绝）：
+
+```bash
+python3 scripts/cleanup_rollback.py            # 无 --force → exit 2，拒绝
+python3 scripts/cleanup_rollback.py --force    # 只删运行期产物
+```
+
+只删运行期产物（`ops/cutover_report.json` / `ops/cutover_rollback_point.json` /
+`ops/cutover_plan.json` / `drill_report.json`），**不删**只读配置
+（`ops/rollback_config.json`、`ops/shadow_*.json`）。
+
+**回滚演练**（在 tmp root 上复用 `rollback.py` 逻辑，不碰生产）：
+
+```bash
+python3 scripts/rollback_drill.py --root <tmp>            # dry-run 只读校验，零写入
+python3 scripts/rollback_drill.py --apply --root <tmp>    # 演练还原 + 写 drill_report.json
+```
+
+演练只做本地可判定检查（备份存在 + checksum 匹配 + 状态置 `rolled_back`）；
+**真实 Python 主服务健康由 operator 确认**（见上文回滚步骤的 systemd 手工步骤），
+脚本不触网、不碰生产 `data/`、不碰 systemctl、不伪造「已切回」。
