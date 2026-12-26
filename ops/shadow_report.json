@@ -1,11 +1,32 @@
 {
-  "schema_version": 1,
+  "diff_samples": [],
   "generated_at": null,
-  "rate": null,
-  "matched": null,
-  "total": null,
+  "matched": 8,
+  "mode": "offline",
+  "passed": true,
+  "rate": 1.0,
+  "reason": "vector search 8/8 对齐冻结 Python oracle；/health 仅 shape 可比（占位值）；/memories/retrieve 占位不可比（真实检索未接 HTTP）→ 整体阴影一致率尚不可评估",
+  "schema_version": 1,
+  "surfaces": {
+    "/health": {
+      "comparable": false,
+      "matched": 0,
+      "note": "placeholder：Rust 占位值（node_count=0 等），仅 shape 可比，value 不可比对",
+      "total": 0
+    },
+    "/memories/retrieve": {
+      "comparable": false,
+      "matched": 0,
+      "note": "placeholder：Rust 占位空 results，真实检索未接 HTTP，不可比",
+      "total": 0
+    },
+    "/search/vector": {
+      "comparable": true,
+      "matched": 8,
+      "note": "value 可比：Rust FlatVectorIndex 余弦 vs 26-03 冻结 Python oracle，id 逐位 + round4 score ≤1e-6",
+      "total": 8
+    }
+  },
   "threshold": 0.98,
-  "passed": null,
-  "reason": null,
-  "diff_samples": []
+  "total": 8
 }

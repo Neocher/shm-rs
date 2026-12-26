@@ -1,24 +1,45 @@
 #!/usr/bin/env python3
 """SHM-RS M8 一致率门入口（stdlib-only）。
 
-默认 offline：shell out hermetic Rust 门（透传退出码），不碰网络。
---live <base>：探测 Rust 只读服务；未就绪 → 打印 BLOCKED 且 exit 2。
+默认 offline：两步 shell out hermetic Rust 门（`shadow_report` + `shadow_consistency`），
+退出码 = 两步 `subprocess.call` 的 OR（任一非零即非零）；只读 `ops/shadow_report.json`
+的 `passed` 打印一行汇总，不另算阈值、不引入第二套阈值。
 
-真实双读对拍待 M8 前置（Rust 只读服务 + 真实向量后端）就绪后实现；
-本脚本当前不产出一致率数字，也不伪造。
+--live <base>：探测 Rust 只读服务；未就绪 → 打印 BLOCKED 且 exit 2（真实服务未就绪，
+不误报数字）。真实双读对拍待 M8 前置（Rust 只读服务 + 真实向量后端）就绪后实现。
 """
 
 import argparse
+import json
 import subprocess
 import sys
 
 BLOCKED_MSG = "BLOCKED: rust read service not available (M8 前置未就绪)"
+REPORT_PATH = "ops/shadow_report.json"
 
 
 def run_offline() -> int:
-    """hermetic 门：shell out cargo test，透传退出码；零网络（不 import socket/urllib）。"""
-    cmd = ["cargo", "test", "-p", "shm-http", "--test", "shadow_consistency"]
-    return subprocess.call(cmd)
+    """hermetic 门：两步 cargo test，退出码 OR；零网络（不 import socket/urllib）。"""
+    steps = [
+        ["cargo", "test", "-p", "shm-http", "--test", "shadow_report"],
+        ["cargo", "test", "-p", "shm-http", "--test", "shadow_consistency"],
+    ]
+    rc = 0
+    for cmd in steps:
+        rc |= subprocess.call(cmd)
+    # 读报告 passed 打印一行汇总（只透传，不据此重算阈值）。
+    try:
+        with open(REPORT_PATH, "r", encoding="utf-8") as f:
+            report = json.load(f)
+        print(
+            "shadow_report summary: "
+            f"passed={report.get('passed')} "
+            f"rate={report.get('rate')} "
+            f"matched={report.get('matched')}/{report.get('total')}"
+        )
+    except (OSError, ValueError) as exc:
+        print(f"shadow_report 读取失败（退出码已由 cargo test 决定）: {exc}")
+    return rc
 
 
 def probe_live(_base: str) -> bool:
