@@ -203,6 +203,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shm-governance"
+version = "0.1.0"
+
+[[package]]
 name = "shm-model"
 version = "0.1.0"
 dependencies = [
