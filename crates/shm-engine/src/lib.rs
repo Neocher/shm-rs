@@ -12,6 +12,7 @@ pub mod error;
 pub mod hebbian;
 pub mod pipeline;
 pub mod response;
+pub mod schema_evolver;
 pub mod step;
 pub mod supersession;
 pub mod tau;
