@@ -9,6 +9,7 @@
 mod json;
 
 pub mod error;
+pub mod flat_index;
 pub mod importer;
 pub mod index;
 pub mod label;
@@ -22,6 +23,7 @@ pub mod validator;
 pub mod writer;
 
 pub use error::{IndexError, QueueError, StoreError, TxError};
+pub use flat_index::FlatVectorIndex;
 pub use importer::{ImportedGraph, Importer};
 pub use index::VectorIndex;
 pub use label::{EdgeLabel, NodeLabel};
