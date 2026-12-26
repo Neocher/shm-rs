@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "generated_at": null,
+  "rate": null,
+  "matched": null,
+  "total": null,
+  "threshold": 0.98,
+  "passed": null,
+  "reason": null,
+  "diff_samples": []
+}

@@ -1,0 +1,8 @@
+{
+  "surfaces": ["/health", "/memories/retrieve", "/search/vector"],
+  "top_k": 10,
+  "seed": 42,
+  "tolerance": 1e-6,
+  "threshold": 0.98,
+  "exclude_fields": ["latency_ms", "created_at", "episode_id", "session_id"]
+}
