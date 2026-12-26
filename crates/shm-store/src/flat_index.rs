@@ -36,20 +36,31 @@ impl FlatVectorIndex {
 
     /// 归一并校验：非有限分量 / 零范数 → 显式 `Err`。
     fn normalize(id: &str, vec: &[f32]) -> Result<Vec<f32>, IndexError> {
-        let mut norm = 0.0f32;
+        // 逐个分量先断言有限：NaN/±inf 显式 Err，不静默剔除、不 clamp 兜底。
         for &x in vec {
             if !x.is_finite() {
                 return Err(IndexError::InvalidVector(format!(
                     "{id}: non-finite component"
                 )));
             }
-            norm += x * x;
         }
-        let norm = norm.sqrt();
-        if norm == 0.0 {
+        // 范数用 f64 累加：f32 平方可能溢出为 +inf（如 [f32::MAX, 0] → f32 下
+        // norm=inf，x/inf == 0 会静默产出零向量）；f64 累加杜绝溢出，正确归一化。
+        let mut norm_sq = 0.0f64;
+        for &x in vec {
+            let x = x as f64;
+            norm_sq += x * x;
+        }
+        let norm = norm_sq.sqrt();
+        // 范数须有限且 > 0，否则 Err（f32 输入下 f64 范数恒有限；全零向量 norm==0）。
+        if !norm.is_finite() || norm == 0.0 {
             return Err(IndexError::InvalidVector(format!("{id}: zero norm")));
         }
-        Ok(vec.iter().map(|&x| x / norm).collect())
+        let norm = norm as f32;
+        Ok(vec
+            .iter()
+            .map(|&x| ((x as f64) / (norm as f64)) as f32)
+            .collect())
     }
 }
 

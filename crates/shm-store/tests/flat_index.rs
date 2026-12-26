@@ -59,6 +59,8 @@ fn f32_rounding_clamped_to_one() {
     let idx = build(2, &[("v", &[2.0, 3.0])]);
     let res = idx.search(&[2.0, 3.0], 1).unwrap();
     assert_eq!(res.len(), 1);
+    // clamp 守卫：合法输入下 f32 舍入可使 cosine 略 >1（此处 [2,3] 自 cos 在 f32 下
+    // = 1.0000001…），normalize 后的 `search` 必须 clamp 到 1.0，score 不得越出 (0,1]。
     assert!(
         res[0].1 <= 1.0 && res[0].1 > 0.0,
         "clamp 后 score 应在 (0,1]，got {}",
@@ -146,10 +148,60 @@ fn insert_non_finite_or_zero_norm_is_err() {
         Err(IndexError::InvalidVector(_))
     ));
     assert!(matches!(
-        idx.insert("c".to_string(), &[0.0, 0.0]),
+        idx.insert("c".to_string(), &[f32::NEG_INFINITY, 0.0]),
+        Err(IndexError::InvalidVector(_))
+    ));
+    assert!(matches!(
+        idx.insert("d".to_string(), &[0.0, 0.0]),
         Err(IndexError::InvalidVector(_))
     ));
     assert_eq!(idx.size(), 0, "非法插入不得污染索引");
+}
+
+#[test]
+fn norm_overflow_not_silently_zeroed() {
+    // 抓到「f32 范数平方溢出 → 静默零向量」：[f32::MAX, 0] 在 f32 下 norm=inf、
+    // x/inf==0 会静默产出零向量；f64 累加后应正确归一化为 [1,0]（cos 与 [1,0] 恒为 1.0），
+    // 非 Err、非静默零向量。
+    let mut idx = FlatVectorIndex::new(2);
+    assert!(
+        idx.insert("big".to_string(), &[f32::MAX, 0.0]).is_ok(),
+        "[f32::MAX, 0] 是有限非零向量，应正常插入（f64 累加不溢出）"
+    );
+    // 归一化后应为 [1,0]：query [1,0] 应命中 score≈1.0（若被静默变 [0,0]，cos==0 被剔除为空）。
+    let res = idx.search(&[1.0, 0.0], 1).unwrap();
+    assert_eq!(
+        ids(&res),
+        vec!["big"],
+        "归一化结果应为 [1,0] 方向，非零向量"
+    );
+    assert!(
+        (res[0].1 - 1.0).abs() < 1e-6,
+        "cos 应≈1.0，got {}",
+        res[0].1
+    );
+    // search 侧同样：超大 query 应正确归一化（非 Err、非静默零）。
+    let q = idx.search(&[f32::MAX, 0.0], 1).unwrap();
+    assert_eq!(ids(&q), vec!["big"]);
+    assert!(
+        (q[0].1 - 1.0).abs() < 1e-6,
+        "query cos 应≈1.0，got {}",
+        q[0].1
+    );
+}
+
+#[test]
+fn normal_vector_control_ok() {
+    // 对照：正常有限非零向量 insert + search 仍 Ok（确保新校验不误伤合法输入）。
+    let mut idx = FlatVectorIndex::new(2);
+    assert!(idx.insert("n".to_string(), &[3.0, 4.0]).is_ok());
+    let res = idx.search(&[3.0, 4.0], 1).unwrap();
+    assert_eq!(ids(&res), vec!["n"]);
+    assert!(
+        (res[0].1 - 1.0).abs() < 1e-6,
+        "相同向量 cos 应≈1.0，got {}",
+        res[0].1
+    );
 }
 
 // ─────────────────────────── B 组：top-k 与确定性 tie-break ───────────────────────────
