@@ -426,7 +426,7 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         include_audit,
     };
     let result = ctx.retrieval.retrieve(&rreq);
-    let results = serialize_results(&result.results);
+    let results = serialize_retrieve_items(&result.results, ctx.store.as_ref());
     HttpResponse::json(
         200,
         format!(
@@ -467,7 +467,7 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
         Ok(r) => r,
         Err(_) => return unavailable("vector search unavailable"),
     };
-    let results = serialize_results(&result.results);
+    let results = serialize_vector_items(&result.results, ctx.store.as_ref());
     HttpResponse::json(
         200,
         format!(
@@ -1505,20 +1505,79 @@ pub fn dream_notify(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse 
     HttpResponse::json(200, "{\"status\":\"ok\",\"error\":null}")
 }
 
-/// `FusedItem` 列表 → JSON 数组（占位返回恒空；字段形状供 M7/M8 接线）。
-fn serialize_results(items: &[FusedItem]) -> String {
+/// 单条 legacy 结果项 JSON（`{node_id,score,sources,multi}`，R8W-4 之前既有形状）。
+fn legacy_item_json(it: &FusedItem) -> String {
+    format!(
+        "{{\"node_id\":\"{}\",\"score\":{},\"sources\":{},\"multi\":{}}}",
+        json_escape(&it.node_id),
+        it.score,
+        it.sources,
+        it.multi
+    )
+}
+
+/// `FusedItem` 列表 → legacy JSON 数组（`{node_id,score,sources,multi}`）。
+///
+/// 逐字节保留 R8W-4 之前 `serialize_results` 的实现；`summary=None` 单条回退复用
+/// [`legacy_item_json`]（既有 golden/单测零回归）。
+pub fn serialize_results_legacy(items: &[FusedItem]) -> String {
     let mut out = String::from("[");
     for (i, it) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"node_id\":\"{}\",\"score\":{},\"sources\":{},\"multi\":{}}}",
-            json_escape(&it.node_id),
-            it.score,
-            it.sources,
-            it.multi
-        ));
+        out.push_str(&legacy_item_json(it));
+    }
+    out.push(']');
+    out
+}
+
+/// retrieve 结果项 → enriched 11 字段 JSON 数组（R8W-4）。
+///
+/// 字段顺序 `node_id,content,score,tau_value,source,hyperedge_id,community_id,
+/// created_at,retrieval_level,risk_level,modality`；`node_summary=None` 该项回退 legacy。
+fn serialize_retrieve_items(items: &[FusedItem], store: &dyn crate::StoreBackend) -> String {
+    let mut out = String::from("[");
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match store.node_summary(&it.node_id) {
+            Some(s) => out.push_str(&format!(
+                "{{\"node_id\":\"{}\",\"content\":\"{}\",\"score\":{},\"tau_value\":{},\"source\":\"{}\",\"hyperedge_id\":null,\"community_id\":null,\"created_at\":{},\"retrieval_level\":\"l1_faiss\",\"risk_level\":\"none\",\"modality\":null}}",
+                json_escape(&it.node_id),
+                json_escape(&s.content),
+                it.score,
+                s.tau_value,
+                json_escape(&s.source),
+                s.created_at
+            )),
+            None => out.push_str(&legacy_item_json(it)),
+        }
+    }
+    out.push(']');
+    out
+}
+
+/// search_vector 结果项 → enriched 4 字段 JSON 数组（R8W-4）。
+///
+/// 键集恰 `{node_id,content,faiss_id,score}`（`faiss_id` 恒 0，D-faiss；无 sources/multi）；
+/// `node_summary=None` 该项回退 legacy。
+fn serialize_vector_items(items: &[FusedItem], store: &dyn crate::StoreBackend) -> String {
+    let mut out = String::from("[");
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match store.node_summary(&it.node_id) {
+            Some(s) => out.push_str(&format!(
+                "{{\"node_id\":\"{}\",\"content\":\"{}\",\"faiss_id\":0,\"score\":{}}}",
+                json_escape(&it.node_id),
+                json_escape(&s.content),
+                it.score
+            )),
+            None => out.push_str(&legacy_item_json(it)),
+        }
     }
     out.push(']');
     out

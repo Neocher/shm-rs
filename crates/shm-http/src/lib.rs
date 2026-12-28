@@ -192,6 +192,18 @@ pub struct EpisodeRead {
     pub error: Option<String>,
 }
 
+/// 检索结果项富化所需的节点元数据（R8W-4）。
+///
+/// 字段来源 = OverGraph `EpisodeNode` props（对齐 `episode_from_props` 缺省口径）。
+/// 不含 `hyperedge_id/community_id/risk_level/modality`（enriched 序列化器内硬编码）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeSummary {
+    pub content: String,
+    pub source: String,
+    pub created_at: f64,
+    pub tau_value: f64,
+}
+
 /// 溯源操作（`GET /memories/audit/{node_id}` 的 `operations[]` 元素）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditOperation {
@@ -279,6 +291,14 @@ pub trait StoreBackend {
     ///
     /// 外层 `None` = 后端不支持 → 503；`Some(None)` = 缺失 → 404；`Some(Some(e))` = 命中。
     fn get_episode(&self, _id: &str) -> Option<Option<EpisodeRead>> {
+        None
+    }
+
+    /// 检索结果项富化摘要（R8W-4）。
+    ///
+    /// `None` = 后端不支持（占位/内存后端）或节点缺失/读失败 → handler 该项回退 legacy
+    /// 形状 `{node_id,score,sources,multi}`（既有 golden/单测零回归）。
+    fn node_summary(&self, _id: &str) -> Option<NodeSummary> {
         None
     }
 
