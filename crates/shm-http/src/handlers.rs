@@ -1,13 +1,21 @@
 //! 12 个冻结契约端点的 handler（纯函数，占位 backend，字段对齐 golden）。
 
 use serde_json::Value;
-use shm_engine::{ErrorBody, PipelineOutcome, WriteResponse, WriteStatus};
+use shm_engine::{ErrorBody, PipelineOutcome, TauConfig, WriteResponse, WriteStatus};
+use shm_model::{SourceType, resolve_source_type};
 use shm_retrieval::FusedItem;
 
 use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
 use crate::whitelist::{QueryBlock, validate_readonly_query};
+use crate::{WriteInput, WriteResult};
+
+/// 批量 episodes 上限（P3：超限 → 422 `too many episodes (max 100)`）。
+const BATCH_MAX: usize = 100;
+
+/// 缺省 `source_type`（P5：`declared` 缺省 `"direct"`，对齐 Python `EpisodeCreate`）。
+const DEFAULT_SOURCE_TYPE: SourceType = SourceType::Direct;
 
 /// 请求体 JSON 解析失败 → 422（`{"detail":...}` 形状）。
 fn parse_json(req: &HttpRequest) -> Result<Value, HttpResponse> {
@@ -32,126 +40,65 @@ fn not_found(msg: &str) -> HttpResponse {
     HttpResponse::json(404, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
 }
 
-/// 写入 outcome → 200/403/503 响应（复用 16 的 WriteResponse/ErrorBody）。
-fn write_outcome(
-    outcome: &PipelineOutcome,
-    episode_id: &str,
-    content: &str,
-    source: &str,
-    now: f64,
-) -> HttpResponse {
-    match outcome {
-        PipelineOutcome::BlockedByDefense { reason } => HttpResponse::json(
-            403,
-            ErrorBody::Error {
-                value: "blocked_by_defense".to_string(),
-                reason: Some(reason.clone()),
-            }
-            .to_json(),
-        ),
-        PipelineOutcome::Error(s) => unavailable(s),
-        other => {
-            let (status, error) = match other {
-                PipelineOutcome::Created => (WriteStatus::Created, None),
-                PipelineOutcome::Filtered => (WriteStatus::Filtered, None),
-                PipelineOutcome::RpeFiltered => (WriteStatus::RpeFiltered, None),
-                PipelineOutcome::RejectedCredential => (
-                    WriteStatus::RejectedCredential,
-                    Some("Content rejected: credential-like pattern detected".to_string()),
-                ),
-                _ => (WriteStatus::Error, None),
-            };
-            let wr = WriteResponse {
-                episode_id: episode_id.to_string(),
-                content: truncate(content, 200),
-                tau_initial: 1.0,
-                tau_decay_seconds: 3600.0,
-                created_at: now,
-                source: source.to_string(),
-                status,
-                error,
-            };
-            HttpResponse::json(200, wr.to_json())
-        }
+/// 缺省 `tau_decay_seconds`（`TauConfig::default()` / `defaults.yaml` = 1800，修 3600 漂移）。
+fn default_tau_decay_seconds() -> f64 {
+    TauConfig::default().tau_decay_seconds
+}
+
+/// 请求体 `source_type` → `SourceType`（缺省 `direct`；未知值 → `Other`）。
+fn declared_source_type(body: &Value) -> SourceType {
+    match body.get("source_type").and_then(|v| v.as_str()) {
+        Some("direct") => SourceType::Direct,
+        Some("tool") => SourceType::Tool,
+        Some("inferred") => SourceType::Inferred,
+        Some("user") => SourceType::User,
+        Some(_) => SourceType::Other,
+        None => DEFAULT_SOURCE_TYPE,
     }
+}
+
+/// 解析写入请求体 → `WriteInput`；`content` 缺失或非 str → `None`（调用方映射 422）。
+///
+/// 其它字段缺省：`source="unknown"`、`source_type=direct`、`visibility="private"`、
+/// `namespace/metadata=None`、`force_promote=false`（design §2.1）。
+fn parse_write_input(body: &Value, now: f64) -> Option<WriteInput> {
+    let content = body.get("content").and_then(|v| v.as_str())?.to_string();
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let force_promote = body
+        .get("force_promote")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // P5：`shm-model::resolve_source_type`（不内联）；declared 缺省 direct。
+    let source_type = resolve_source_type(declared_source_type(body), &source);
+    Some(WriteInput {
+        content,
+        source,
+        force_promote,
+        source_type,
+        namespace: body
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        visibility: body
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .unwrap_or("private")
+            .to_string(),
+        metadata: body
+            .get("metadata")
+            .filter(|v| !v.is_null())
+            .map(|v| v.to_string()),
+        created_at: now,
+    })
 }
 
 /// 截断到 `n` 字符（Python 端 content 截断 200 的占位复刻）。
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
-}
-
-/// POST /memories/episodes
-pub fn write_episodes(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
-    let body = match parse_json(req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let content = match body.get("content").and_then(|v| v.as_str()) {
-        Some(c) => c.to_string(),
-        None => return unprocessable("content field required"),
-    };
-    let source = body
-        .get("source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let force_promote = body
-        .get("force_promote")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let outcome = ctx.writer.run_pipeline(&content, &source, force_promote);
-    let episode_id = format!("ep_{}", ctx.now());
-    write_outcome(&outcome, &episode_id, &content, &source, ctx.now() as f64)
-}
-
-/// POST /memories/sensory
-pub fn write_sensory(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
-    let body = match parse_json(req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let content = match body.get("content").and_then(|v| v.as_str()) {
-        Some(c) => c.to_string(),
-        None => return unprocessable("content field required"),
-    };
-    let source = body
-        .get("source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let force_promote = body
-        .get("force_promote")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let outcome = ctx.writer.run_pipeline(&content, &source, force_promote);
-    let episode_id = format!("ep_{}", ctx.now());
-    match outcome {
-        PipelineOutcome::BlockedByDefense { reason } => HttpResponse::json(
-            403,
-            ErrorBody::Error {
-                value: "blocked_by_defense".to_string(),
-                reason: Some(reason),
-            }
-            .to_json(),
-        ),
-        PipelineOutcome::Error(s) => unavailable(&s),
-        other => {
-            let (status, error) = write_status_error(&other);
-            let body = format!(
-                "{{\"episode_id\":\"{}\",\"content\":\"{}\",\"source\":\"{}\",\"status\":\"{}\",\"error\":{}}}",
-                json_escape(&episode_id),
-                json_escape(&truncate(&content, 200)),
-                json_escape(&source),
-                status.as_str(),
-                error
-                    .as_ref()
-                    .map(|e| format!("\"{}\"", json_escape(e)))
-                    .unwrap_or_else(|| "null".to_string())
-            );
-            HttpResponse::json(200, body)
-        }
-    }
 }
 
 /// outcome → (WriteStatus, error)，仅 2xx 类（BlockedByDefense/Error 已在上游短路）。
@@ -168,17 +115,165 @@ fn write_status_error(outcome: &PipelineOutcome) -> (WriteStatus, Option<String>
     }
 }
 
-/// POST /memories/episodes/batch
-pub fn write_batch(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+/// `BlockedByDefense` → 403（`{"error":"blocked_by_defense","reason":...}`）；
+/// `Error` → 503（`{"detail":...}`）；其余 `None`（走 200 响应）。
+fn blocked_or_unavailable(outcome: &PipelineOutcome) -> Option<HttpResponse> {
+    match outcome {
+        PipelineOutcome::BlockedByDefense { reason } => Some(HttpResponse::json(
+            403,
+            ErrorBody::Error {
+                value: "blocked_by_defense".to_string(),
+                reason: Some(reason.clone()),
+            }
+            .to_json(),
+        )),
+        PipelineOutcome::Error(s) => Some(unavailable(s)),
+        _ => None,
+    }
+}
+
+/// `WriteResult` + 输入 → 200 `WriteResponse`（8 字段；`tau_decay_seconds` = 1800）。
+fn write_response(result: &WriteResult, input: &WriteInput) -> WriteResponse {
+    let (status, error) = write_status_error(&result.outcome);
+    WriteResponse {
+        episode_id: result.episode_id.clone(),
+        content: truncate(&input.content, 200),
+        tau_initial: result.tau_initial,
+        tau_decay_seconds: default_tau_decay_seconds(),
+        created_at: input.created_at,
+        source: input.source.clone(),
+        status,
+        error,
+    }
+}
+
+/// 写入结果 → HTTP 响应（403 / 503 / 200 WriteResponse）。
+fn write_outcome(result: &WriteResult, input: &WriteInput) -> HttpResponse {
+    if let Some(resp) = blocked_or_unavailable(&result.outcome) {
+        return resp;
+    }
+    HttpResponse::json(200, write_response(result, input).to_json())
+}
+
+/// POST /memories/episodes
+pub fn write_episodes(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let body = match parse_json(req) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if body.get("episodes").is_none() {
-        return unprocessable("episodes field required");
+    let input = match parse_write_input(&body, ctx.now() as f64) {
+        Some(i) => i,
+        None => return unprocessable("content field required"),
+    };
+    let result = ctx.writer.run_pipeline(&input);
+    write_outcome(&result, &input)
+}
+
+/// POST /memories/sensory（响应 5 字段：`episode_id/content/source/status/error`，无 tau_*）。
+pub fn write_sensory(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let input = match parse_write_input(&body, ctx.now() as f64) {
+        Some(i) => i,
+        None => return unprocessable("content field required"),
+    };
+    let result = ctx.writer.run_pipeline(&input);
+    if let Some(resp) = blocked_or_unavailable(&result.outcome) {
+        return resp;
     }
-    // 占位：不接真实批量管线，空结果（golden 只锁字段形状）。
-    HttpResponse::json(200, "{\"created\":0,\"results\":[],\"errors\":[]}")
+    let (status, error) = write_status_error(&result.outcome);
+    let body = format!(
+        "{{\"episode_id\":\"{}\",\"content\":\"{}\",\"source\":\"{}\",\"status\":\"{}\",\"error\":{}}}",
+        json_escape(&result.episode_id),
+        json_escape(&truncate(&input.content, 200)),
+        json_escape(&input.source),
+        status.as_str(),
+        error
+            .as_ref()
+            .map(|e| format!("\"{}\"", json_escape(e)))
+            .unwrap_or_else(|| "null".to_string())
+    );
+    HttpResponse::json(200, body)
+}
+
+/// batch 单项错误：`{"index":N,"error":<两形状之一>}`（P4）。
+fn batch_error(index: usize, body: &ErrorBody) -> String {
+    format!("{{\"index\":{},\"error\":{}}}", index, body.to_json())
+}
+
+/// POST /memories/episodes/batch
+///
+/// P3：上限 100（超限 422）；P4：`results` 全 `WriteResponse`、`errors` 每项
+/// `{"index":N,"error":{...}}`；部分失败继续（不 fail-fast），整体 200。
+pub fn write_batch(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let episodes = match body.get("episodes").and_then(|v| v.as_array()) {
+        Some(arr) => arr,
+        None => return unprocessable("episodes field required"),
+    };
+    if episodes.len() > BATCH_MAX {
+        return unprocessable(&format!("too many episodes (max {BATCH_MAX})"));
+    }
+    let now = ctx.now() as f64;
+    let mut created = 0usize;
+    let mut results: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (index, item) in episodes.iter().enumerate() {
+        let input = match parse_write_input(item, now) {
+            Some(i) => i,
+            None => {
+                errors.push(batch_error(
+                    index,
+                    &ErrorBody::Detail {
+                        value: "content field required".to_string(),
+                        status: 422,
+                    },
+                ));
+                continue;
+            }
+        };
+        let result = ctx.writer.run_pipeline(&input);
+        match &result.outcome {
+            PipelineOutcome::BlockedByDefense { reason } => {
+                errors.push(batch_error(
+                    index,
+                    &ErrorBody::Error {
+                        value: "blocked_by_defense".to_string(),
+                        reason: Some(reason.clone()),
+                    },
+                ));
+            }
+            PipelineOutcome::Error(s) => {
+                errors.push(batch_error(
+                    index,
+                    &ErrorBody::Detail {
+                        value: s.clone(),
+                        status: 503,
+                    },
+                ));
+            }
+            other => {
+                if matches!(other, PipelineOutcome::Created) {
+                    created += 1;
+                }
+                results.push(write_response(&result, &input).to_json());
+            }
+        }
+    }
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"created\":{},\"results\":[{}],\"errors\":[{}]}}",
+            created,
+            results.join(","),
+            errors.join(",")
+        ),
+    )
 }
 
 /// POST /memories/retrieve

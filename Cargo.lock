@@ -443,8 +443,10 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "shm-engine",
+ "shm-model",
  "shm-retrieval",
  "shm-store",
+ "shm-store-overgraph",
 ]
 
 [[package]]
