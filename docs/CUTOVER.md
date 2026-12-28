@@ -45,7 +45,8 @@
      systemctl --user stop shm-server.service
      systemctl --user start shm-rs-server.service
      ```
-   - 确认 Rust 服务健康（真实端点冒烟、日志无致命错误）。
+   - 确认 Rust 服务健康（真实端点冒烟、日志无致命错误）：用 `python3 scripts/smoke_check.py --json`（见下方「冒烟检查」一节；退出码 0 才算通过）。
+   - **真机演练 runbook 见 `docs/R8-DRILL.md`**（切 → 冒烟 → 回滚 → 再切，仅 operator 在宿主机手工执行）。
 
 4. **观察窗口**：保持回滚点可用一个发布周期，期间可随时执行第 5 步回滚。
 
@@ -67,6 +68,42 @@ python3 scripts/rollback.py   # 幂等：重复跑 exit 0 且状态不变
   systemctl --user start shm-server.service   # 恢复原活动服务单元
   # 校验数据目录备份已回填、端点健康
   ```
+
+## 冒烟检查（smoke_check.py）
+
+独立冒烟脚本 `scripts/smoke_check.py`（stdlib only；仅 loopback；只读）：
+
+```bash
+python3 scripts/smoke_check.py --base-url http://127.0.0.1:8000 --json
+```
+
+- 自动检查：`/health` 200 且为 JSON 且「默认 18 个点号路径键」全在（默认键从 `golden/health.json`
+  的 `keys` 派生、去掉 `record_if_present` 的 `community_metrics.*`；现网无该字段不判失败）；
+  `/api/health`、`/api/version` 均 200。
+- MCP 4 工具 / Hermes memory：本仓无可运行 MCP 端点、无 Hermes 读探活端点 → 缺省 `manual`
+  （**不假报通过、也不判失败**）；由 operator 用 `--mcp-cmd` / `--hermes-cmd` 注入只读探活命令
+  （exit 0 = `passed`，非 0 = `failed` → exit 1）。
+- 参数：
+  - `--base-url URL`：默认 `http://127.0.0.1:8000`；非 loopback 直接拒绝（exit 2）。
+  - `--require-key KEY`：额外要求 `/health` 含该点号路径键（可重复，叠加默认键）。
+  - `--no-require-default`：关闭默认 18 键，只查显式 `--require-key`。
+  - `--mcp-cmd CMD` / `--hermes-cmd CMD`：operator 注入的只读探活 shell 命令（带超时）。
+  - `--timeout SEC`：单次 HTTP 超时秒（默认 5）。
+  - `--json`：机器可读结果打到 stdout（确定性：`generated_at: null`、无时间戳）。
+
+退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 全部自动检查通过（manual 不判失败） |
+| 1 | 任一自动检查失败（`/health` 缺键/非 200/非 JSON、`/api/*` 非 200），或注入命令非 0 |
+| 2 | 拒绝（非 loopback `--base-url`、`--timeout` 非法等参数错误） |
+| 3 | 运行时错误（非传输异常，例如 golden 不可读） |
+
+`manual` 语义：`mcp`/`hermes` 输出 `manual` 表示「**未自动验证**」——既不是 `passed` 也不是
+`failed`；只有注入命令非 0 才置 `failed` 并 exit 1。
+
+**真机演练 runbook 见 `docs/R8-DRILL.md`**（逐步命令、退出码期望、失败处置与观察窗口；仅文档，由 operator 在宿主机手工执行，禁止自动化执行）。
 
 ## 退出码（cutover.py）
 
