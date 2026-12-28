@@ -211,11 +211,11 @@ fn blocked_by_defense_403() {
     let (_c, clock) = default_clock();
     let cfg = admin_cfg();
     let mut ctx = make_ctx(clock, default_rl());
-    ctx.writer = Box::new(InMemoryWriterBackend {
-        outcome: PipelineOutcome::BlockedByDefense {
+    ctx.writer = Box::new(InMemoryWriterBackend::new(
+        PipelineOutcome::BlockedByDefense {
             reason: "x".to_string(),
         },
-    });
+    ));
     let req =
         post("/memories/episodes", "{\"content\":\"hi\"}").header("Authorization", "Bearer secret");
     let resp = handle(req, &cfg, &ctx);
@@ -232,9 +232,9 @@ fn write_queue_busy_503() {
     let (_c, clock) = default_clock();
     let cfg = admin_cfg();
     let mut ctx = make_ctx(clock, default_rl());
-    ctx.writer = Box::new(InMemoryWriterBackend {
-        outcome: PipelineOutcome::Error("write queue busy".to_string()),
-    });
+    ctx.writer = Box::new(InMemoryWriterBackend::new(PipelineOutcome::Error(
+        "write queue busy".to_string(),
+    )));
     let req =
         post("/memories/episodes", "{\"content\":\"hi\"}").header("Authorization", "Bearer secret");
     let resp = handle(req, &cfg, &ctx);
@@ -511,9 +511,9 @@ fn status_code_matrix_covers_all() {
     );
     // 503 (注入 Error)
     let mut c503 = make_ctx(clock.clone(), default_rl());
-    c503.writer = Box::new(InMemoryWriterBackend {
-        outcome: PipelineOutcome::Error("down".into()),
-    });
+    c503.writer = Box::new(InMemoryWriterBackend::new(PipelineOutcome::Error(
+        "down".into(),
+    )));
     codes.insert(
         handle(
             post("/memories/episodes", "{\"content\":\"x\"}")

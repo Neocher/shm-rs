@@ -3,16 +3,45 @@
 use crate::ids::EpisodeId;
 
 /// 来源类型信任梯度（SDD §2.3；05 细化）。未知值 `#[serde(other)]` 兜底。
+///
+/// 对齐 Python `api/models.py::SourceType`（direct / tool / inferred）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SourceType {
     #[serde(rename = "direct")]
     Direct,
+    #[serde(rename = "tool")]
+    Tool,
     #[serde(rename = "inferred")]
     Inferred,
     #[serde(rename = "user")]
     User,
     #[serde(other)]
     Other,
+}
+
+impl SourceType {
+    /// 规范串（落库 props / JSON 序列化用；与 serde rename 一致）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceType::Direct => "direct",
+            SourceType::Tool => "tool",
+            SourceType::Inferred => "inferred",
+            SourceType::User => "user",
+            SourceType::Other => "other",
+        }
+    }
+}
+
+/// 来源类型防洗白（Python 真值 `api/models.py:45-55::resolve_source_type`）。
+///
+/// 规则：只有 `source == "user"` 才能落 `direct`；非 user 来源若声明 `direct` 则强制
+/// 降级 `inferred`；`tool` / `inferred` / `user` 等其余声明原样放行。
+pub fn resolve_source_type(declared: SourceType, source: &str) -> SourceType {
+    if declared == SourceType::Direct && source != "user" {
+        SourceType::Inferred
+    } else {
+        declared
+    }
 }
 
 /// fact_track 分类（`core` 稳定事实 / `active` 事件性随 τ 衰减；默认 `active`）。

@@ -29,7 +29,7 @@ pub use classify::classify;
 pub use community::{Community, retain_largest_community_per_episode};
 pub use conflict::Conflict;
 pub use entity::Entity;
-pub use episode::{Episode, FactTrack, SourceType, TauShape};
+pub use episode::{Episode, FactTrack, SourceType, TauShape, resolve_source_type};
 pub use error::ModelError;
 pub use fact::{AtomicFact, SupersessionOutcome, apply_supersession};
 pub use hyperedge::{Hyperedge, HyperedgeType};

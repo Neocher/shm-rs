@@ -8,8 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use shm_engine::PipelineOutcome;
+use shm_model::SourceType;
 use shm_retrieval::FusedItem;
 use shm_store::IndexError;
 
@@ -22,6 +24,7 @@ pub mod router;
 pub mod vector_search;
 pub mod version;
 pub mod whitelist;
+pub mod writer;
 
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
@@ -38,6 +41,7 @@ pub use request::HttpRequest;
 pub use response::HttpResponse;
 pub use version::{VERSION, VERSION_NAME};
 pub use whitelist::{QueryBlock, validate_readonly_query};
+pub use writer::{OverGraphWriterBackend, WriterOptions};
 
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
 pub trait StoreBackend {
@@ -70,9 +74,35 @@ impl fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 
-/// 写入占位（真实 12 步管线接 M7/M8）。
+/// 写请求输入（handler → writer；含落库 props 所需字段）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteInput {
+    pub content: String,
+    pub source: String,
+    pub force_promote: bool,
+    /// 解析后的来源类型（`shm_model::resolve_source_type` 结果；落库 props 用）。
+    pub source_type: SourceType,
+    /// 命名空间（缺省 `None` → props 落 `Null`）。
+    pub namespace: Option<String>,
+    /// 可见性（缺省 `"private"`，对齐 Python 默认）。
+    pub visibility: String,
+    /// metadata 原始 JSON 文本（缺省 `None` → props 落 `Null`）。
+    pub metadata: Option<String>,
+    /// 请求时间（`ctx.now()` 秒）。
+    pub created_at: f64,
+}
+
+/// 写管线结果（handler 据此组装完整响应，不再硬编码 tau/ep_id）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteResult {
+    pub outcome: PipelineOutcome,
+    pub episode_id: String,
+    pub tau_initial: f64,
+}
+
+/// 写入后端（测试可注入占位；真实实现见 [`OverGraphWriterBackend`]）。
 pub trait WriterBackend {
-    fn run_pipeline(&self, content: &str, source: &str, force_promote: bool) -> PipelineOutcome;
+    fn run_pipeline(&self, input: &WriteInput) -> WriteResult;
 }
 
 /// retrieve 结果（`results` 复用 shm-retrieval `FusedItem` 类型）。
@@ -125,25 +155,43 @@ impl RetrievalBackend for InMemoryRetrievalBackend {
 
 /// 写入占位：`force_promote` → `Created`，否则注入的 `outcome`（默认 `Filtered`）。
 /// 可注入 `BlockedByDefense{reason}` / `Error(...)` 触发 403/503。
+///
+/// `episode_id` 确定性单调（`ep:{source}:{seq}`）；`tau_initial` 与管线 `TauRegisterStep`
+/// 同公式（`min(1.0, content_len/1000)`）。
 #[derive(Debug)]
 pub struct InMemoryWriterBackend {
     pub outcome: PipelineOutcome,
+    counter: AtomicU64,
 }
 
-impl Default for InMemoryWriterBackend {
-    fn default() -> Self {
+impl InMemoryWriterBackend {
+    /// 指定默认 outcome（`force_promote` 仍会覆盖为 `Created`）。
+    pub fn new(outcome: PipelineOutcome) -> Self {
         Self {
-            outcome: PipelineOutcome::Filtered,
+            outcome,
+            counter: AtomicU64::new(0),
         }
     }
 }
 
+impl Default for InMemoryWriterBackend {
+    fn default() -> Self {
+        Self::new(PipelineOutcome::Filtered)
+    }
+}
+
 impl WriterBackend for InMemoryWriterBackend {
-    fn run_pipeline(&self, _content: &str, _source: &str, force_promote: bool) -> PipelineOutcome {
-        if force_promote {
+    fn run_pipeline(&self, input: &WriteInput) -> WriteResult {
+        let outcome = if input.force_promote {
             PipelineOutcome::Created
         } else {
             self.outcome.clone()
+        };
+        let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        WriteResult {
+            outcome,
+            episode_id: format!("ep:{}:{}", input.source, seq),
+            tau_initial: (input.content.len() as f64 / 1000.0).min(1.0),
         }
     }
 }
