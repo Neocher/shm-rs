@@ -22,7 +22,10 @@ pub mod router;
 pub mod vector_search;
 pub mod whitelist;
 
-pub use embed::{Embed, EmbedError, FixedEmbedder};
+pub use embed::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
+    EmbedError, FixedEmbedder, HttpEmbed,
+};
 pub use vector_search::{
     FlatVectorRetrievalBackend, LoadError, load_fixed_embedder, load_flat_index,
 };
