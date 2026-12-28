@@ -207,6 +207,54 @@ pub fn process_env() -> BTreeMap<String, String> {
         .collect()
 }
 
+// ------------------------------------------------------------------ DEV_MODE / 鉴权 token（R3）
+
+/// 裸 `DEV_MODE` 解析：`trim().to_ascii_lowercase() == "true"`，缺省 `false`。
+///
+/// 逐字对齐 Python `gateway/auth.py::is_dev_mode()`（`os.environ.get("DEV_MODE","false").lower()=="true"`）；
+/// 不吃 YAML 配置键（design §2 / P4）。
+pub fn dev_mode_enabled(raw: Option<&str>) -> bool {
+    // 与 `s.trim().to_ascii_lowercase() == "true"` 等价（仅 ASCII 大小写折叠）。
+    raw.map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// 解析 `SHM_AUTH_TOKENS`（`tok=admin,tok2=readonly`，逗号分隔；空/畸形条目跳过）。
+///
+/// R3 用注入式 token 源（零 `$HOME` 依赖）；`~/.shm/auth.tokens` 文件 + SHA-256 校验 defer R7/R8。
+pub fn parse_auth_tokens(raw: &str) -> BTreeMap<String, shm_http::TokenInfo> {
+    let mut out = BTreeMap::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((token, scope)) = entry.split_once('=') else {
+            continue;
+        };
+        let token = token.trim();
+        let scope = scope.trim();
+        if !token.is_empty() && !scope.is_empty() {
+            out.insert(
+                token.to_string(),
+                shm_http::TokenInfo {
+                    scope: scope.to_string(),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// 收集 `SHM_` 前缀 env，并附带裸 `DEV_MODE`（非 `SHM_` 前缀，照 Python 真值）。
+pub fn process_env_with_dev_mode() -> BTreeMap<String, String> {
+    let mut env = process_env();
+    if let Ok(raw) = std::env::var("DEV_MODE") {
+        env.insert("DEV_MODE".to_string(), raw);
+    }
+    env
+}
+
 // ------------------------------------------------------------------ env overrides
 
 /// 类型推断（逐字对齐 Python `_coerce_value`；永不失败，落 Str 兜底）。

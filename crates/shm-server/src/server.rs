@@ -1,13 +1,15 @@
 //! 最小监听闭环：`std::net::TcpListener`（零 HTTP-server 依赖）。
 //!
-//! R3-11 只做「bind → accept 循环 → 信号/flag 退出」；`/health`、路由分发与 flush DB 归 12/13。
-//! 连入连接在 11 阶段直接 503 + 关闭（不落空壳路由）。
+//! R3-12：连入连接走 `parse_request → shm_http::handle → write_response`（中间件链复用
+//! `shm_http::handle`：BodySize → Auth → RateLimit → 67 路由表）；解析错误回 400/413/501 后关连接。
+//! 响应恒 `Connection: close`。`/health` 真实内容与 flush DB 归 13。
 
-use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use shm_http::{AppContext, HttpConfig};
 
 /// 轮询间隔（非阻塞 accept + sleep）。
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -51,12 +53,21 @@ impl Server {
         self.shutdown.load(Ordering::SeqCst) || crate::signal::shutdown_requested()
     }
 
-    /// 接受循环：直到本地 flag 或 signal flag 置位后返回 `Ok(())`（listener 随 `Server` 释放关闭）。
+    /// 接受循环（env 配置）：`DEV_MODE` / `SHM_AUTH_TOKENS` 经 [`crate::http::build_http_config`] 注入。
+    ///
+    /// 直到本地 flag 或 signal flag 置位后返回 `Ok(())`（listener 随 `Server` 释放关闭）。
     pub fn serve(&self) -> std::io::Result<()> {
+        let env = crate::config::process_env_with_dev_mode();
+        self.serve_with(crate::http::build_http_config(&env))
+    }
+
+    /// 接受循环（注入配置，测试 hermetic 用）：`parse → handle → write`，单线程顺序处理。
+    pub fn serve_with(&self, cfg: HttpConfig) -> std::io::Result<()> {
+        let ctx = crate::http::build_context(&cfg);
         while !self.is_shutting_down() {
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
-                    answer_unavailable(stream);
+                    handle_connection(stream, &cfg, &ctx);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -69,12 +80,13 @@ impl Server {
     }
 }
 
-/// R3-11 占位应答：一律 503（路由归 12）。
-fn answer_unavailable(mut stream: TcpStream) {
+/// 单连接处理：解析失败 → 400/413/501 响应；成功 → `shm_http::handle`（中间件链 + 路由表）。
+fn handle_connection(stream: TcpStream, cfg: &HttpConfig, ctx: &AppContext) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.write_all(
-        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: close\r\n\r\n503 Service Unavailable",
-    );
-    let _ = stream.flush();
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+    let resp = match crate::http::parse_request(&stream, cfg.body_size.max_body) {
+        Ok(req) => shm_http::handle(req, cfg, ctx),
+        Err(err) => err.response(),
+    };
+    let _ = crate::http::write_response(&stream, &resp);
 }
