@@ -25,8 +25,8 @@ use shm_store_overgraph::OverGraphStore;
 
 use crate::sidecar::audit::AuditBackend;
 use crate::{
-    CommunityNode, EntityRelations, EpisodeRead, HealthStats, RelNeighbor, SessionMemory,
-    StoreBackend, VisualNode,
+    CommunityNode, EntityRelations, EpisodeRead, HealthStats, NodeSummary, RelNeighbor,
+    SessionMemory, StoreBackend, VisualNode,
 };
 
 /// `get_community_nodes` 限页上限（防 CommunityNode 全量进内存）。
@@ -92,6 +92,17 @@ fn episode_from_props(key: &str, props: &Props) -> EpisodeRead {
         source: prop_str(props, "source").unwrap_or("unknown").to_string(),
         status: "created".to_string(),
         error: None,
+    }
+}
+
+/// `EpisodeNode` props → [`NodeSummary`]（R8W-4；复用 `episode_from_props` 缺省口径：
+/// content "" / source "unknown" / created_at 0.0 / tau_value 0.0）。
+fn summary_from_props(_key: &str, props: &Props) -> NodeSummary {
+    NodeSummary {
+        content: prop_str(props, "content").unwrap_or("").to_string(),
+        source: prop_str(props, "source").unwrap_or("unknown").to_string(),
+        created_at: prop_f64(props, "created_at").unwrap_or(0.0),
+        tau_value: prop_f64(props, "tau_value").unwrap_or(0.0),
     }
 }
 
@@ -243,6 +254,23 @@ impl StoreBackend for OverGraphStoreBackend {
                     .map(|(_, p)| episode_from_props(id, &p)),
             ),
             Ok(_) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    /// 检索结果项富化摘要（R8W-4）：`GetNode{EpisodeNode}` 读 props；
+    /// 节点缺失（空 rows）/ store 错误（含已关闭）→ `None`（该项回退 legacy，不 5xx）。
+    fn node_summary(&self, id: &str) -> Option<NodeSummary> {
+        let mut store = self.store.borrow_mut();
+        match store.execute(&Query::GetNode {
+            label: NodeLabel::EpisodeNode,
+            key: id.to_string(),
+        }) {
+            Ok(QueryResult::Nodes(rows)) => rows
+                .into_iter()
+                .next()
+                .map(|(_, p)| summary_from_props(id, &p)),
+            Ok(_) => None,
             Err(_) => None,
         }
     }
