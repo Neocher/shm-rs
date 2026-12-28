@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 SCHEMA_VERSION = 1
 DEFAULT_ACTIVE_SERVICE = "shm-server.service"
 DEFAULT_NEW_SERVICE = "shm-rs-server.service"
+DEFAULT_EMBED_SERVICE = "shm-embed.service"
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 FLIP_REPORT_NAME = "flip_report.json"
 SMOKE_GET_PATHS = ("/health", "/api/health", "/api/version")

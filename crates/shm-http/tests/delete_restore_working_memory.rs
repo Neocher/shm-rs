@@ -14,9 +14,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
 use shm_http::{
-    AppContext, Clock, FixedClock, HttpConfig, HttpRequest, InMemoryRetrievalBackend,
-    InMemoryStoreBackend, InMemoryWriterBackend, OverGraphWriterBackend, RateLimitConfig,
-    RateLimiter, TokenInfo, WorkingMemory, WriterBackend, WriterOptions, handle,
+    AppContext, Clock, EMBED_DIM, Embed, EmbedError, FixedClock, HttpConfig, HttpRequest,
+    InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend, OverGraphWriterBackend,
+    RateLimitConfig, RateLimiter, TokenInfo, WorkingMemory, WriterBackend, WriterOptions, handle,
 };
 use shm_store::{
     EdgeLabel, EdgeRef, NodeLabel, NodeRef, PropValue, Props, Query, QueryResult, Store, StoreError,
@@ -123,10 +123,25 @@ fn assert_detail_only(v: &Value) {
 
 // ── 存储辅助 ────────────────────────────────────────────────────────────────
 
+/// 常量向量 embed（R8W-2 P3：restore 必须 re-embed，未注入 embed 会 fail-closed 503）。
+struct ConstEmbed;
+
+impl Embed for ConstEmbed {
+    fn embed(&self, _key: &str) -> Result<Vec<f32>, EmbedError> {
+        Ok(vec![0.0f32; EMBED_DIM])
+    }
+}
+
 fn open_backend(name: &str) -> (OverGraphWriterBackend, Rc<RefCell<OverGraphStore>>, PathBuf) {
     let dir = fresh_dir(name);
     let store = OverGraphStore::open(&dir).expect("open tmp OverGraphStore");
-    let writer = OverGraphWriterBackend::with_options(store, WriterOptions::default());
+    let writer = OverGraphWriterBackend::with_options(
+        store,
+        WriterOptions {
+            embed: Some(Rc::new(ConstEmbed)),
+            ..WriterOptions::default()
+        },
+    );
     let handle_store = writer.store();
     (writer, handle_store, dir)
 }

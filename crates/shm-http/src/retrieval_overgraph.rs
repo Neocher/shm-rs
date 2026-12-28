@@ -49,20 +49,39 @@ fn map_store_error(e: StoreError) -> SearchError {
 pub struct OverGraphVectorCandidateSource {
     store: Rc<RefCell<OverGraphStore>>,
     embed: Rc<dyn Embed>,
+    /// 最近一次 `vector()` 的上游失败原因（`None` = 通道可用）；与 backend 共享。
+    last_vector_error: Rc<RefCell<Option<String>>>,
 }
 
 impl OverGraphVectorCandidateSource {
     /// 由共享 store 句柄 + 查询向量来源构造。
     pub fn new(store: Rc<RefCell<OverGraphStore>>, embed: Rc<dyn Embed>) -> Self {
-        Self { store, embed }
+        Self::with_error_cell(store, embed, Rc::new(RefCell::new(None)))
+    }
+
+    /// 注入共享错误 cell（backend 读同信号，`vector_unavailable()` 反映最近一次查询）。
+    pub fn with_error_cell(
+        store: Rc<RefCell<OverGraphStore>>,
+        embed: Rc<dyn Embed>,
+        last_vector_error: Rc<RefCell<Option<String>>>,
+    ) -> Self {
+        Self {
+            store,
+            embed,
+            last_vector_error,
+        }
     }
 }
 
 impl CandidateSource for OverGraphVectorCandidateSource {
     fn vector(&self, query: &str) -> Vec<Candidate> {
+        *self.last_vector_error.borrow_mut() = None;
         let v = match self.embed.embed(query) {
             Ok(v) => v,
-            Err(_) => return Vec::new(),
+            Err(e) => {
+                *self.last_vector_error.borrow_mut() = Some(e.to_string());
+                return Vec::new();
+            }
         };
         match self
             .store
@@ -76,7 +95,10 @@ impl CandidateSource for OverGraphVectorCandidateSource {
                     score: score as f64,
                 })
                 .collect(),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                *self.last_vector_error.borrow_mut() = Some(e.to_string());
+                Vec::new()
+            }
         }
     }
 
@@ -87,6 +109,10 @@ impl CandidateSource for OverGraphVectorCandidateSource {
     fn entity(&self, _query: &str) -> Vec<Candidate> {
         Vec::new()
     }
+
+    fn vector_unavailable(&self) -> bool {
+        self.last_vector_error.borrow().is_some()
+    }
 }
 
 /// 真实检索后端：FUSION（vector 通道走 OverGraph）+ 向量搜索直通。
@@ -94,6 +120,8 @@ pub struct OverGraphRetrievalBackend {
     fusion: FusionRetrievalBackend,
     store: Rc<RefCell<OverGraphStore>>,
     embed: Rc<dyn Embed>,
+    /// 与候选源共享的「最近一次 vector 通道不可用」信号。
+    last_vector_error: Rc<RefCell<Option<String>>>,
 }
 
 impl OverGraphRetrievalBackend {
@@ -109,16 +137,24 @@ impl OverGraphRetrievalBackend {
         clock: Rc<dyn BudgetClock>,
     ) -> Self {
         let embed: Rc<dyn Embed> = Rc::from(embed);
-        let source = Box::new(OverGraphVectorCandidateSource::new(
+        let last_vector_error = Rc::new(RefCell::new(None));
+        let source = Box::new(OverGraphVectorCandidateSource::with_error_cell(
             Rc::clone(&store),
             Rc::clone(&embed),
+            Rc::clone(&last_vector_error),
         ));
         let fusion = FusionRetrievalBackend::new(source, clock);
         Self {
             fusion,
             store,
             embed,
+            last_vector_error,
         }
+    }
+
+    /// 最近一次 `retrieve`/`vector` 的向量通道上游失败原因（`None` = 可用）。
+    pub fn last_vector_error(&self) -> Option<String> {
+        self.last_vector_error.borrow_mut().take()
     }
 }
 

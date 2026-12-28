@@ -27,6 +27,7 @@ from pathlib import Path
 
 from flip_common import (
     DEFAULT_ACTIVE_SERVICE,
+    DEFAULT_EMBED_SERVICE,
     DEFAULT_NEW_SERVICE,
     RealSystemctlRunner,
     run_detail,
@@ -73,6 +74,10 @@ def main(argv=None, runner=None) -> int:
                    help="原服务单元（回滚后要 start，默认 shm-server.service）")
     p.add_argument("--new-service", default=DEFAULT_NEW_SERVICE,
                    help="新服务单元（回滚要 stop，默认 shm-rs-server.service）")
+    p.add_argument("--embed-service", default=DEFAULT_EMBED_SERVICE,
+                   help="embed sidecar 单元（默认 shm-embed.service；仅 --manage-embed 时停）")
+    p.add_argument("--manage-embed", action="store_true",
+                   help="回滚时一并 stop embed sidecar（默认 false，不动 sidecar）")
     p.add_argument("--apply", action="store_true",
                    help="真正执行 systemctl stop new + start old（默认 dry-run 零副作用）")
     p.add_argument("--json", action="store_true", help="机器可读结果打到 stdout")
@@ -87,10 +92,15 @@ def main(argv=None, runner=None) -> int:
     if not new:
         return _refuse(args, "拒绝：--new-service 不能为空")
 
+    embed = None
+    if getattr(args, "manage_embed", False):
+        embed = (getattr(args, "embed_service", "") or "").strip() or "shm-embed.service"
     plan = [
         systemctl_line("stop", new),
         systemctl_line("start", active),
     ]
+    if embed:
+        plan.append(systemctl_line("stop", embed))
 
     if not args.apply:
         payload = {
@@ -139,6 +149,11 @@ def main(argv=None, runner=None) -> int:
         }
         _emit(args, payload)
         return 3
+
+    if embed:
+        rc, out, err = runner.run("stop", embed)
+        # stop embed 失败不判回滚失败（sidecar 可残留、无害），只记 detail。
+        steps.append(step("stop_embed", rc == 0, run_detail(rc, out, err)))
 
     payload = {
         "schema_version": 1,

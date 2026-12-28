@@ -335,3 +335,88 @@ fn process_env_only_collects_shm_prefixed() {
     let env = process_env();
     assert!(env.keys().all(|k| k.starts_with("SHM_")));
 }
+
+// ------------------------------------------------------------------ R8W-2：parse_embed_endpoint
+
+#[test]
+fn parse_embed_endpoint_strips_http_scheme() {
+    // 断言 #1：剥 http:// → host:port。用非默认 host:port（否则回落默认值与剥前缀
+    // 结果相同，断言不可证伪）。
+    assert_eq!(
+        shm_server::config::parse_embed_endpoint(Some("http://10.0.0.5:19001")),
+        "10.0.0.5:19001"
+    );
+    assert_eq!(
+        shm_server::config::parse_embed_endpoint(Some("HTTP://embed.internal:19002")),
+        "embed.internal:19002"
+    );
+}
+
+#[test]
+fn parse_embed_endpoint_https_or_other_scheme_falls_back() {
+    // 断言 #2：https:// 或其它 scheme → 回落默认（sidecar 是明文 HTTP）。
+    let default = shm_http::DEFAULT_EMBED_ENDPOINT;
+    for raw in [
+        "https://x:1",
+        "https://127.0.0.1:18091",
+        "ftp://127.0.0.1:1",
+    ] {
+        assert_eq!(
+            shm_server::config::parse_embed_endpoint(Some(raw)),
+            default,
+            "raw={raw}"
+        );
+    }
+}
+
+#[test]
+fn parse_embed_endpoint_none_or_blank_returns_default() {
+    // 断言 #3：None / 空 / 空白 → 默认。
+    let default = shm_http::DEFAULT_EMBED_ENDPOINT;
+    assert_eq!(shm_server::config::parse_embed_endpoint(None), default);
+    assert_eq!(shm_server::config::parse_embed_endpoint(Some("")), default);
+    assert_eq!(
+        shm_server::config::parse_embed_endpoint(Some("   ")),
+        default
+    );
+}
+
+#[test]
+fn parse_embed_endpoint_host_without_port_appends_default_port() {
+    // 断言 #4：裸 host 无冒号 → 补 :18091。
+    assert_eq!(
+        shm_server::config::parse_embed_endpoint(Some("127.0.0.1")),
+        "127.0.0.1:18091"
+    );
+    assert_eq!(
+        shm_server::config::parse_embed_endpoint(Some("localhost")),
+        "localhost:18091"
+    );
+}
+
+#[test]
+fn parse_embed_endpoint_invalid_inputs_never_panic_and_fall_back() {
+    // 表驱动 + 无 panic：非法输入（空白 / 空 host / 坏端口 / 非 ASCII 前缀 / 路径）→ 默认。
+    let default = shm_http::DEFAULT_EMBED_ENDPOINT;
+    let cases = [
+        "a b:1",
+        "http://",
+        "http:///x",
+        ":18091",
+        "host:99999",
+        "host:0",
+        "host:abc",
+        "::1:18091",
+        "http://host:18091/path",
+        "üüüüüüü",
+        "ühttp://x:1",
+        "http://ü",
+    ];
+    for raw in cases {
+        assert_eq!(
+            shm_server::config::parse_embed_endpoint(Some(raw)),
+            default,
+            "raw={raw:?}"
+        );
+    }
+}
