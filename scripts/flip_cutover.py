@@ -46,6 +46,7 @@ from flip_common import (
     step,
     systemctl_line,
     validate_loopback_url,
+    wait_http_ready,
     write_flip_report,
 )
 
@@ -188,6 +189,15 @@ def _dry_run_plan(args, active, new, source, backup_dir):
     plan.extend([
         "stop old: " + systemctl_line("stop", active),
         "start new: " + systemctl_line("start", new),
+    ])
+    if args.smoke_wait_seconds > 0:
+        plan.append(
+            "wait ready: GET " + " ".join(SMOKE_GET_PATHS)
+            + f" (retry conn/5xx, max {args.smoke_wait_seconds}s, interval 0.5s)"
+        )
+    else:
+        plan.append("wait ready: disabled (--smoke-wait-seconds 0)")
+    plan.extend([
         "smoke: " + ", ".join("GET " + args.base_url.rstrip("/") + p for p in SMOKE_GET_PATHS),
     ])
     if args.smoke_require_key:
@@ -258,7 +268,8 @@ def _refuse(args, reason: str) -> int:
     return 2
 
 
-def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeout=60.0) -> int:
+def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeout=60.0,
+         wait_sleep_fn=None, wait_now_fn=None) -> int:
     p = argparse.ArgumentParser(
         prog="flip_cutover.py",
         description="SHM-RS R8 前向切流编排（备份→stop old→start new→冒烟→失败自动回滚；默认 dry-run）",
@@ -280,6 +291,9 @@ def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeo
     p.add_argument("--smoke-require-key", action="append", default=[], metavar="KEY",
                    help="要求 /health JSON 顶层含该键（可重复）")
     p.add_argument("--smoke-timeout", type=float, default=5.0, help="HTTP 冒烟超时秒（默认 5）")
+    p.add_argument("--smoke-wait-seconds", type=float, default=30.0,
+                   help="start new 后等待就绪上限秒（等 SMOKE_GET_PATHS 全 200；仅连接错误/5xx 重试；"
+                        "默认 30；0 = 关闭等待）")
     p.add_argument("--smoke-cmd-timeout", type=float, default=None,
                    help="--smoke-cmd 超时秒（默认 60）")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL,
@@ -359,6 +373,23 @@ def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeo
     if rc != 0:
         rollback, rb_ok = perform_rollback(runner, active, new, embed)
         return finish("rolled_back" if rb_ok else "failed", 1 if rb_ok else 3)
+
+    # 3b) wait ready（仅真实 HttpSmokeChecker 且 --smoke-wait-seconds > 0；FakeSmoke 注入跳过）
+    if args.smoke_wait_seconds > 0 and isinstance(smoke, HttpSmokeChecker):
+        wait_kwargs = {}
+        if wait_sleep_fn is not None:
+            wait_kwargs["sleep_fn"] = wait_sleep_fn
+        if wait_now_fn is not None:
+            wait_kwargs["now_fn"] = wait_now_fn
+        ready, wait_detail = wait_http_ready(
+            smoke.base_url, SMOKE_GET_PATHS,
+            timeout=args.smoke_wait_seconds, interval=0.5,
+            **wait_kwargs,
+        )
+        steps.append(step("wait_ready", ready, wait_detail))
+        if not ready:
+            rollback, rb_ok = perform_rollback(runner, active, new, embed)
+            return finish("rolled_back" if rb_ok else "failed", 1 if rb_ok else 3)
 
     # 4) 冒烟（失败 → 回滚：成功 exit 1 / 失败 exit 3）
     smoke_ok, smoke_summary, smoke_detail = evaluate_smoke(

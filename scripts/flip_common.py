@@ -10,6 +10,7 @@ stdlib only；无时钟、无随机（generated_at 恒 null）。
 """
 import json
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -126,16 +127,7 @@ class HttpSmokeChecker(SmokeChecker):
         return True, "ok"
 
     def _get(self, path: str):
-        url = self.base_url + path
-        try:
-            with urllib.request.urlopen(url, timeout=self.timeout) as resp:
-                status = getattr(resp, "status", None) or resp.getcode()
-                body = resp.read().decode("utf-8", "replace")
-                return status, body, ""
-        except urllib.error.HTTPError as e:
-            return e.code, "", f"HTTP {e.code}"
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            return 0, "", str(e)
+        return http_get(self.base_url, path, self.timeout)
 
     def check(self, required_keys=()) -> dict:
         details = []
@@ -160,6 +152,58 @@ class HttpSmokeChecker(SmokeChecker):
                 health = False
                 details.append(f"GET {path}: {err or ('HTTP ' + str(status))}")
         return {"health": health, "mcp_hermes": "manual", "detail": "; ".join(details)}
+
+
+def http_get(base_url: str, path: str, timeout: float = 5.0):
+    """单发 GET（stdlib urllib）；返回 (status, body, err) 三态。
+
+    - 2xx/3xx/4xx：status 为实际 HTTP 码（4xx/3xx 由 HTTPError 返回 ``e.code``，err="HTTP <code>"）。
+    - 连接拒绝 / 超时 / URLError / OSError / ValueError：``(0, "", str(e))``。
+    """
+    url = base_url.rstrip("/") + path
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            body = resp.read().decode("utf-8", "replace")
+            return status, body, ""
+    except urllib.error.HTTPError as e:
+        return e.code, "", f"HTTP {e.code}"
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return 0, "", str(e)
+
+
+def wait_http_ready(base_url: str, paths=SMOKE_GET_PATHS, timeout: float = 30.0,
+                    interval: float = 0.5, sleep_fn=time.sleep, now_fn=time.monotonic):
+    """等待 base_url 上所有 paths 返回 HTTP 200（flip_cutover 的 wait_ready 步骤）。
+
+    返回 ``(ready: bool, detail: str)``。
+    - status == 200 → 该 path 就绪（后续不再探测它）。
+    - status == 0（连接拒绝/超时/URLError/OSError/ValueError）→ 重试（尚未 bind）。
+    - status >= 500 → 重试（服务已起但未就绪）。
+    - 其余（1xx/3xx/4xx，含 400/422/404）→ 确定性失败，立即返回，不 sleep、不重试。
+    - deadline（``now_fn() + timeout``，含已耗时）过后仍未全 200 → (False, "timeout after ...")。
+    """
+    path_list = tuple(paths) if paths else SMOKE_GET_PATHS
+    deadline = now_fn() + timeout
+    ready = set()
+    while True:
+        pending = []
+        for path in path_list:
+            if path in ready:
+                continue
+            status, _body, err = http_get(base_url, path)
+            if status == 200:
+                ready.add(path)
+                continue
+            if status == 0 or status >= 500:
+                pending.append(f"GET {path}: {err or ('HTTP ' + str(status))}")
+                continue
+            return False, f"GET {path}: HTTP {status} (deterministic failure)"
+        if len(ready) == len(path_list):
+            return True, "ready: all paths 200"
+        if now_fn() >= deadline:
+            return False, f"timeout after {timeout}s: " + "; ".join(pending)
+        sleep_fn(interval)
 
 
 # ---- 确定性报告 ----

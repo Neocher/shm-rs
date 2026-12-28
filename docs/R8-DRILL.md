@@ -6,7 +6,7 @@
 > `flip_rollback.py --apply` 均为宿主机真实操作，直接影响生产流量与 `data/`。
 >
 > 配套脚本（只编排，不替你决定是否继续）：
-> - `scripts/flip_cutover.py`（备份 → stop old → start new → 冒烟 → 失败自动回滚；默认 dry-run）
+> - `scripts/flip_cutover.py`（备份 → stop old → start new → 等待就绪 → 冒烟 → 失败自动回滚；默认 dry-run）
 > - `scripts/flip_rollback.py`（stop new → start old；幂等；默认 dry-run）
 > - `scripts/smoke_check.py`（独立冒烟：`/health` 18 键 + `/api/health` + `/api/version`；MCP/Hermes `manual`）
 > - `scripts/cutover.py` / `scripts/rollback.py` / `scripts/check_retention.py` / `scripts/cleanup_rollback.py`
@@ -41,14 +41,16 @@ systemctl --user daemon-reload
 ## 1. 阶段 1：首次切流（old → new）
 
 ```bash
-# 1.1 干跑预览（零副作用；核对将执行的备份/stop/start/冒烟/回滚命令）
+# 1.1 干跑预览（零副作用；核对将执行的备份/stop/start/等待就绪/冒烟/回滚命令）
 python3 scripts/flip_cutover.py --source <data_dir> --backup-dir <backup_dir>
 
-# 1.2 真实切流（--apply：备份 --force --clean → stop shm-server.service → start shm-rs-server.service → 冒烟）
+# 1.2 真实切流（--apply：备份 --force --clean → stop shm-server.service → start shm-rs-server.service → 等待就绪 → 冒烟）
 python3 scripts/flip_cutover.py --apply \
   --source <data_dir> --backup-dir <backup_dir> \
   --active-service shm-server.service --new-service shm-rs-server.service
 ```
+> `start new` 后自动等待 `:8000` 就绪（`/health`、`/api/health`、`/api/version` 全 200；仅连接错误/5xx 重试，默认上限 30s / interval 0.5s），就绪后再冒烟；
+> 等待超时按冒烟失败处置（自动回滚）。如需复现旧行为（不等待、立即冒烟），加 `--smoke-wait-seconds 0`。
 
 期望：
 - 1.1 exit `0`（dry-run 预览，未执行 systemctl）。
