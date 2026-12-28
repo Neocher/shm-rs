@@ -1,0 +1,549 @@
+//! TASK-20261228-12 — 67 路由表 + 中间件顺序敏感断言（design §5 断言 #1–#5、#7–#13）。
+//!
+//! hermetic：直接打 `shm_http::handle` / `router::match_route`，不 bind 端口、不读 `$HOME`。
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use shm_http::router::{ROUTES, RouteTarget, match_route};
+use shm_http::{
+    AppContext, Clock, FixedClock, HttpConfig, HttpRequest, InMemoryRetrievalBackend,
+    InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig, RateLimiter, TokenInfo, handle,
+};
+
+// ------------------------------------------------------------------ helpers
+
+fn default_rl() -> RateLimitConfig {
+    RateLimitConfig {
+        window: 60,
+        max: 100,
+        retry_after: 60,
+    }
+}
+
+fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
+    AppContext {
+        store: Box::new(InMemoryStoreBackend::default()),
+        retrieval: Box::new(InMemoryRetrievalBackend),
+        writer: Box::new(InMemoryWriterBackend::default()),
+        rate_limiter: RateLimiter::new(rl, clock),
+    }
+}
+
+fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
+    let mut store = InMemoryStoreBackend::default();
+    for id in known {
+        store.known.insert((*id).to_string());
+    }
+    AppContext {
+        store: Box::new(store),
+        retrieval: Box::new(InMemoryRetrievalBackend),
+        writer: Box::new(InMemoryWriterBackend::default()),
+        rate_limiter: RateLimiter::new(default_rl(), clock),
+    }
+}
+
+fn cfg_with_tokens(pairs: &[(&str, &str)]) -> HttpConfig {
+    let mut cfg = HttpConfig::default();
+    for (token, scope) in pairs {
+        cfg.auth.tokens.insert(
+            (*token).to_string(),
+            TokenInfo {
+                scope: (*scope).to_string(),
+            },
+        );
+    }
+    cfg
+}
+
+fn admin_cfg() -> HttpConfig {
+    cfg_with_tokens(&[("secret", "admin")])
+}
+
+fn readonly_cfg() -> HttpConfig {
+    cfg_with_tokens(&[("ro", "readonly")])
+}
+
+fn post(path: &str, body: &str) -> HttpRequest {
+    HttpRequest::new("POST", path)
+        .header("Content-Length", body.len().to_string())
+        .json(body)
+}
+
+// ------------------------------------------------------------------ #1 413 先于 401
+
+#[test]
+fn oversized_content_length_413_before_auth() {
+    let (_c, clock) = {
+        let c = Rc::new(FixedClock::new(0));
+        let d: Rc<dyn Clock> = c.clone();
+        (c, d)
+    };
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    // 无 token + 超大 Content-Length → 413（不是 401）
+    let req = HttpRequest::new("POST", "/memories/episodes")
+        .header("Content-Length", "8589934592")
+        .json("{}");
+    let resp = handle(req, &cfg, &ctx);
+    assert_eq!(resp.status, 413, "body; {}", resp.body);
+    assert!(
+        resp.body.contains("\"error\":\"request_too_large\""),
+        "{}",
+        resp.body
+    );
+
+    // 带合法 token 也 413
+    let req = HttpRequest::new("POST", "/memories/episodes")
+        .header("Content-Length", "8589934592")
+        .header("Authorization", "Bearer secret")
+        .json("{}");
+    let resp = handle(req, &cfg, &ctx);
+    assert_eq!(resp.status, 413);
+}
+
+// ------------------------------------------------------------------ #2 401 先于 Router 404/429
+
+#[test]
+fn missing_token_401_before_router() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    // 已实现路由
+    let resp = handle(post("/memories/episodes", "{}"), &cfg, &ctx);
+    assert_eq!(resp.status, 401);
+    assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+
+    // 占位路由（若 Router 先跑会 501）
+    let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
+    assert_eq!(resp.status, 401, "router must not run before auth");
+    assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+
+    // 未知路由（若 Router 先跑会 404）
+    let resp = handle(HttpRequest::new("GET", "/nope"), &cfg, &ctx);
+    assert_eq!(resp.status, 401, "auth must precede router 404");
+    assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+}
+
+// ------------------------------------------------------------------ #3 skip_paths 直达 handler
+
+#[test]
+fn skip_paths_reach_handler_without_token() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = HttpConfig::default();
+    let ctx = make_ctx(clock, default_rl());
+
+    // /health 是 skip_paths 且已实现 → 200（非 401）
+    let resp = handle(HttpRequest::new("GET", "/health"), &cfg, &ctx);
+    assert_eq!(resp.status, 200, "body; {}", resp.body);
+    assert!(resp.body.contains("\"status\":\"ok\""), "{}", resp.body);
+    assert!(resp.body.contains("\"timestamp\":0"), "{}", resp.body);
+
+    // 其余 skip_paths 直达 Router（占位 → 501，不是 401）
+    for path in ["/metrics", "/api/health", "/api/version"] {
+        let resp = handle(HttpRequest::new("GET", path), &cfg, &ctx);
+        assert_eq!(resp.status, 501, "{path}: {}", resp.body);
+        assert_eq!(resp.body, "{\"detail\":\"Not Implemented\"}", "{path}");
+    }
+
+    // 非 skip 路由仍需鉴权（证明 skip_paths 不是「全放行」）
+    let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
+    assert_eq!(resp.status, 401);
+}
+
+// ------------------------------------------------------------------ #4 dev_mode 免鉴权 + 免限流
+
+#[test]
+fn dev_mode_skips_auth_and_rate_limit() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let mut cfg = HttpConfig::default();
+    cfg.auth.dev_mode = true;
+    cfg.rate_limit = RateLimitConfig {
+        window: 60,
+        max: 2,
+        retry_after: 60,
+    };
+    let ctx = make_ctx(clock, cfg.rate_limit);
+
+    // 无 token + 非 skip 路由 → 直达 handler（200，不是 401）
+    let resp = handle(
+        post("/memories/episodes", "{\"content\":\"hi\"}"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(
+        resp.status, 200,
+        "dev_mode must reach handler; {}",
+        resp.body
+    );
+
+    // dev_mode 也跳过限流：max=2 时连打 5 次占位路由仍全是 501（无 429）
+    for i in 0..5 {
+        let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
+        assert_eq!(resp.status, 501, "call {i}: dev_mode must skip rate limit");
+    }
+}
+
+// ------------------------------------------------------------------ #5 dev_mode=false → 401
+
+#[test]
+fn dev_mode_false_returns_401_without_token() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = HttpConfig::default();
+    assert!(!cfg.auth.dev_mode, "default dev_mode must be false");
+    let ctx = make_ctx(clock, default_rl());
+
+    let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
+    assert_eq!(resp.status, 401);
+    assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+}
+
+// ------------------------------------------------------------------ #7 readonly + 写方法 → 403
+
+#[test]
+fn readonly_token_write_403_insufficient_scope() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = readonly_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    for path in ["/memories/episodes", "/memories/retrieve", "/query"] {
+        let req = post(path, "{}").header("Authorization", "Bearer ro");
+        let resp = handle(req, &cfg, &ctx);
+        assert_eq!(resp.status, 403, "{path}: {}", resp.body);
+        assert!(
+            resp.body.contains("\"error\":\"insufficient_scope\""),
+            "{path}: {}",
+            resp.body
+        );
+        assert!(
+            resp.body.contains("\"got\":\"readonly\""),
+            "{path}: {}",
+            resp.body
+        );
+    }
+}
+
+// ------------------------------------------------------------------ #8 readonly + GET → 放行
+
+#[test]
+fn readonly_token_get_is_allowed() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = readonly_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    // 占位路由 → 501（说明通过了 auth 与 scope 校验，而非 403/401）
+    let resp = handle(
+        HttpRequest::new("GET", "/communities").header("Authorization", "Bearer ro"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 501, "{}", resp.body);
+
+    // 已实现 GET → 200
+    let resp = handle(
+        HttpRequest::new("GET", "/health").header("Authorization", "Bearer ro"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 200);
+
+    // 带参 GET → 直达 handler（store 空 → handler 404 "not found"，非 403）
+    let resp = handle(
+        HttpRequest::new("GET", "/memories/audit/n-1").header("Authorization", "Bearer ro"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 404, "{}", resp.body);
+    assert!(resp.body.contains("not found"), "{}", resp.body);
+}
+
+// ------------------------------------------------------------------ #9 限流 429 + Retry-After + 窗口恢复
+
+#[test]
+fn rate_limit_429_retry_after_and_window_recovery() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = admin_cfg();
+    let rl = RateLimitConfig {
+        window: 60,
+        max: 3,
+        retry_after: 60,
+    };
+    let ctx = make_ctx(clock, rl);
+
+    let req = || HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret");
+
+    // max 次 → 放行到 Router（占位 501）
+    for i in 0..3 {
+        let resp = handle(req(), &cfg, &ctx);
+        assert_eq!(resp.status, 501, "hit {i}: {}", resp.body);
+    }
+
+    // 第 max+1 次 → 429 + Retry-After: 60
+    let resp = handle(req(), &cfg, &ctx);
+    assert_eq!(resp.status, 429, "{}", resp.body);
+    assert_eq!(resp.body, "{\"error\":\"rate_limit_exceeded\"}");
+    assert_eq!(
+        resp.get_header_ref("retry-after"),
+        Some("60"),
+        "Retry-After header missing: {:?}",
+        resp.headers
+    );
+
+    // 被拒不再计入窗口：立刻再打仍 429
+    let resp = handle(req(), &cfg, &ctx);
+    assert_eq!(resp.status, 429);
+
+    // FixedClock 推进一个窗口 → 恢复放行（仍是 501）
+    c.advance(60);
+    let resp = handle(req(), &cfg, &ctx);
+    assert_eq!(
+        resp.status, 501,
+        "window must slide after 60s: {}",
+        resp.body
+    );
+}
+
+trait HttpResponseExt {
+    fn get_header_ref(&self, name: &str) -> Option<&str>;
+}
+
+impl HttpResponseExt for shm_http::HttpResponse {
+    fn get_header_ref(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+// ------------------------------------------------------------------ #10 ROUTES == golden（67 条集合相等）
+
+#[test]
+fn routes_table_equals_golden_exactly() {
+    let golden_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/http_routes.json");
+    let text = std::fs::read_to_string(&golden_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", golden_path.display()));
+    let golden: serde_json::Value = serde_json::from_str(&text).expect("golden JSON");
+    let golden_list = golden.as_array().expect("golden must be an array");
+
+    let golden_set: BTreeSet<(String, String)> = golden_list
+        .iter()
+        .map(|entry| {
+            (
+                entry["method"].as_str().expect("method").to_string(),
+                entry["path"].as_str().expect("path").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(golden_list.len(), 67, "golden must list 67 routes");
+    assert_eq!(golden_set.len(), 67, "golden routes must be unique");
+
+    // ROUTES 恰 67 条、无重复，且集合与 golden 完全相等（无多无漏 + method/path 逐条一致）
+    assert_eq!(ROUTES.len(), 67, "ROUTES.len() must be 67");
+    let ours: BTreeSet<(String, String)> = ROUTES
+        .iter()
+        .map(|r| (r.method.to_string(), r.template.to_string()))
+        .collect();
+    assert_eq!(
+        ours.len(),
+        ROUTES.len(),
+        "ROUTES must not contain duplicates"
+    );
+
+    let missing: Vec<_> = golden_set.difference(&ours).collect();
+    let extra: Vec<_> = ours.difference(&golden_set).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "route table drift: missing_from_ROUTES={missing:?} extra_in_ROUTES={extra:?}"
+    );
+
+    // 每条路由的 params 与模板里 `{...}` 名逐一/按序一致；且每段必须是合法占位符或 literal
+    for route in ROUTES {
+        let names: Vec<&str> = route
+            .template
+            .split('/')
+            .filter_map(|seg| seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+            .collect();
+        assert_eq!(
+            route.params,
+            names.as_slice(),
+            "params mismatch for {} {}",
+            route.method,
+            route.template
+        );
+        for name in route.params {
+            assert!(!name.is_empty(), "empty param in {}", route.template);
+        }
+    }
+
+    // 12 条 Implemented / 55 条 Placeholder（design §4.1 的 12 条实现清单，锁死防漂移）
+    let implemented: BTreeSet<(String, String)> = ROUTES
+        .iter()
+        .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
+        .map(|r| (r.method.to_string(), r.template.to_string()))
+        .collect();
+    let expected_implemented: BTreeSet<(String, String)> = [
+        ("POST", "/memories/episodes"),
+        ("POST", "/memories/retrieve"),
+        ("POST", "/search/vector"),
+        ("GET", "/health"),
+        ("POST", "/memories/sensory"),
+        ("POST", "/memories/episodes/batch"),
+        ("POST", "/memories/promote"),
+        ("POST", "/query"),
+        ("POST", "/memories/dream/trigger"),
+        ("POST", "/dream/notify"),
+        ("POST", "/episodes/{episode_id}/restore"),
+        ("GET", "/memories/audit/{node_id}"),
+    ]
+    .iter()
+    .map(|(m, p)| (m.to_string(), p.to_string()))
+    .collect();
+    assert_eq!(implemented, expected_implemented, "implemented set drift");
+    assert_eq!(implemented.len(), 12);
+    assert_eq!(
+        ROUTES.len() - implemented.len(),
+        55,
+        "the other 55 routes must be Placeholder"
+    );
+}
+
+// ------------------------------------------------------------------ #11 占位路由 → 501
+
+#[test]
+fn placeholder_routes_return_501() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    for req in [
+        HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/hyperedges").header("Authorization", "Bearer secret"),
+        HttpRequest::new("POST", "/ontology/evolve").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/api/version"), // skip_paths（无 token 也直达 Router）
+    ] {
+        let path = req.path.clone();
+        let resp = handle(req, &cfg, &ctx);
+        assert_eq!(resp.status, 501, "{path}: {}", resp.body);
+        assert_eq!(resp.body, "{\"detail\":\"Not Implemented\"}", "{path}");
+    }
+}
+
+// ------------------------------------------------------------------ #12 未知路由 → 404
+
+#[test]
+fn unknown_routes_return_404() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    for req in [
+        HttpRequest::new("GET", "/nope").header("Authorization", "Bearer secret"),
+        // method 不在契约内（仅 POST 注册）
+        HttpRequest::new("GET", "/episodes/ep-1/restore").header("Authorization", "Bearer secret"),
+        // 段数不等
+        HttpRequest::new("GET", "/memories/audit/a/b").header("Authorization", "Bearer secret"),
+    ] {
+        let label = format!("{} {}", req.method, req.path);
+        let resp = handle(req, &cfg, &ctx);
+        assert_eq!(resp.status, 404, "{label}: {}", resp.body);
+        assert_eq!(resp.body, "{\"detail\":\"Not Found\"}", "{label}");
+    }
+}
+
+// ------------------------------------------------------------------ #13 带参匹配 + 参数捕获
+
+#[test]
+fn param_routes_match_and_capture() {
+    // 直接断言模板匹配与参数捕获（不依赖 handler 行为）
+    let (route, captured) = match_route("POST", "/episodes/ep-42/restore").expect("restore match");
+    assert_eq!(route.template, "/episodes/{episode_id}/restore");
+    assert_eq!(captured, vec![("episode_id", "ep-42")]);
+
+    let (route, captured) = match_route("GET", "/memories/audit/node-9").expect("audit match");
+    assert_eq!(route.template, "/memories/audit/{node_id}");
+    assert_eq!(captured, vec![("node_id", "node-9")]);
+
+    // `{param}` 单段非空、不跨段、段数不等不匹配
+    assert!(
+        match_route("POST", "/episodes//restore").is_none(),
+        "empty segment"
+    );
+    assert!(
+        match_route("POST", "/episodes/a/b/restore").is_none(),
+        "{{param}} must not cross '/'"
+    );
+    assert!(
+        match_route("POST", "/episodes/ep-42/restoreX").is_none(),
+        "literal must match exactly"
+    );
+    assert!(
+        match_route("GET", "/episodes/ep-42/restore").is_none(),
+        "method mismatch"
+    );
+    assert!(
+        match_route("GET", "/memories/audit/").is_none(),
+        "trailing empty segment"
+    );
+
+    // 端到端：参数确实传进 handler（store 里预置已知 id → 200 + 回显捕获值）
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = admin_cfg();
+    let ctx = ctx_with_known(clock, &["ep-42", "node-9"]);
+
+    let resp = handle(
+        HttpRequest::new("POST", "/episodes/ep-42/restore")
+            .header("Authorization", "Bearer secret"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(
+        resp.body.contains("\"episode_id\":\"ep-42\""),
+        "{}",
+        resp.body
+    );
+
+    let resp = handle(
+        HttpRequest::new("GET", "/memories/audit/node-9").header("Authorization", "Bearer secret"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(
+        resp.body.contains("\"node_id\":\"node-9\""),
+        "{}",
+        resp.body
+    );
+
+    // 未知参数值 → handler 404（同样证明参数被传递）
+    let resp = handle(
+        HttpRequest::new("GET", "/memories/audit/zzz").header("Authorization", "Bearer secret"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 404);
+    assert!(resp.body.contains("Node zzz not found"), "{}", resp.body);
+
+    // 空段 → 404（不匹配任何路由）
+    let resp = handle(
+        HttpRequest::new("POST", "/episodes//restore").header("Authorization", "Bearer secret"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.body, "{\"detail\":\"Not Found\"}");
+}

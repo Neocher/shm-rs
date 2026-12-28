@@ -1,11 +1,12 @@
 //! 监听闭环契约测试（port 0 随机端口，不占 8000；hermetic）。
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use shm_http::HttpConfig;
 use shm_server::Server;
 
 // ------------------------------------------------------------------ 断言 #10
@@ -32,25 +33,50 @@ fn bind_occupied_port_errors_without_panic() {
     drop(occupied);
 }
 
-// ------------------------------------------------------------------ 断言 #12
+// ------------------------------------------------------------------ 断言 #12（R3-12：真 HTTP 应答，非 503 占位）
 
 #[test]
-fn serve_answers_503_and_shutdown_closes_listener() {
+fn serve_answers_http_and_shutdown_closes_listener() {
     let server = Server::bind("127.0.0.1", 0).expect("bind");
     let addr = server.local_addr().expect("addr");
     let handle = server.shutdown_handle();
 
-    let t = thread::spawn(move || server.serve().expect("serve returns Ok"));
+    let t = thread::spawn(move || {
+        server
+            .serve_with(HttpConfig::default())
+            .expect("serve_with returns Ok")
+    });
     thread::sleep(Duration::from_millis(50));
 
-    // 连入：11 阶段直接 503
+    // 连入并发一条真实请求：走 parse → handle → write（/health 是 skip_paths → 200）
     let mut stream = TcpStream::connect(addr).expect("connect");
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write request");
     let mut buf = String::new();
     let _ = stream.read_to_string(&mut buf);
     assert!(
-        buf.starts_with("HTTP/1.1 503"),
-        "expected 503 placeholder, got {buf:?}"
+        buf.starts_with("HTTP/1.1 200 OK"),
+        "expected real /health response, got {buf:?}"
+    );
+    assert!(buf.contains("\"status\":\"ok\""), "got {buf:?}");
+    assert!(
+        buf.to_ascii_lowercase().contains("connection: close"),
+        "got {buf:?}"
+    );
+
+    // 无 token 打非 skip 路由 → 401（中间件链已接线）
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    stream
+        .write_all(b"GET /communities HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write request");
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    assert!(
+        buf.starts_with("HTTP/1.1 401 Unauthorized"),
+        "expected 401, got {buf:?}"
     );
 
     handle.store(true, Ordering::SeqCst);

@@ -480,6 +480,7 @@ name = "shm-server"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "shm-http",
 ]
 
 [[package]]
