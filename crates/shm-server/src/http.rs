@@ -377,6 +377,7 @@ pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) 
         dream,
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 

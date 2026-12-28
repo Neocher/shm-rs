@@ -40,6 +40,7 @@ fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared) -> AppContext {
         dream,
         candidates: Box::new(InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 

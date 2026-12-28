@@ -29,6 +29,7 @@ pub mod dream_run;
 pub mod dream_status;
 pub mod embed;
 pub mod handlers;
+pub mod memory_reads;
 pub mod middleware;
 pub mod ontology;
 pub mod request;
@@ -58,6 +59,10 @@ pub use vector_search::{
     load_fixed_embedder, load_flat_index,
 };
 
+pub use memory_reads::{
+    conceptual_analyze, conceptual_concepts, evidence_stats, index_rebuild, procedural_patterns,
+    session_memories,
+};
 pub use middleware::{
     AuthConfig, BodySizeLimit, Clock, FixedClock, RateLimitConfig, RateLimiter, TokenInfo,
 };
@@ -89,6 +94,57 @@ pub struct RelNeighbor {
     pub confidence: f64,
 }
 
+/// 会话记忆一行（`GET /sessions/{session_id}/memories` 的 `memories[]` 元素）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionMemory {
+    pub id: String,
+    pub content: String,
+    pub created_at: f64,
+    pub source: String,
+}
+
+/// 程序性模式（`GET /procedural/patterns` 的 `patterns[]` 元素）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProceduralPattern {
+    pub signature: String,
+    pub confidence: f64,
+    pub frequency: u64,
+}
+
+/// 概念（`GET /conceptual/concepts` 的 `concepts[]` 元素）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Concept {
+    pub concept_name: String,
+    pub abstraction_level: String,
+    pub confidence: f64,
+}
+
+/// 社区节点（`POST /conceptual/analyze` 的输入单元）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommunityNode {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub keywords: Vec<String>,
+}
+
+/// evidence `top_evidence[]` 元素（`GET /evidence/stats`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvidenceItem {
+    pub content: String,
+    pub count: u64,
+    pub boost: f64,
+    pub sources_agg: usize,
+}
+
+/// evidence 统计快照（`AppContext.evidence`；`None` = 追踪器未初始化）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvidenceStats {
+    pub total_records: usize,
+    pub total_sources: usize,
+    pub top_evidence: Vec<EvidenceItem>,
+}
+
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
 pub trait StoreBackend {
     fn node_exists(&self, id: &str) -> bool;
@@ -108,6 +164,34 @@ pub trait StoreBackend {
         _id: &str,
         _predicates: Option<Vec<String>>,
     ) -> Option<Vec<RelNeighbor>> {
+        None
+    }
+
+    /// 读会话记忆（R7-2 `GET /sessions/{session_id}/memories`）。
+    ///
+    /// `None` = 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
+    fn get_session_memories(&self, _session_id: &str, _limit: usize) -> Option<Vec<SessionMemory>> {
+        None
+    }
+
+    /// 读程序性模式（R7-2 `GET /procedural/patterns`）。
+    ///
+    /// `None` = 后端不支持 → 200 `{"patterns":[],"total":0}`（对齐 Python 回退空表，D4）。
+    fn get_procedural_patterns(&self, _min_confidence: f64) -> Option<Vec<ProceduralPattern>> {
+        None
+    }
+
+    /// 读概念（R7-2 `GET /conceptual/concepts`；`level: None` = 不过滤层）。
+    ///
+    /// `None` = 后端不支持 → 200 `{"concepts":[],"total":0}`（对齐 Python 回退 `[]`，D5）。
+    fn get_concepts(&self, _level: Option<&str>) -> Option<Vec<Concept>> {
+        None
+    }
+
+    /// 读社区节点（R7-2 `POST /conceptual/analyze`）。
+    ///
+    /// `None` = 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
+    fn get_community_nodes(&self) -> Option<Vec<CommunityNode>> {
         None
     }
 }
@@ -752,6 +836,8 @@ pub struct AppContext {
     pub candidates: Box<dyn DreamCandidateStore>,
     /// R7 本体注册表（进程内，带 11 实体 + 7 边基线；`/ontology/types|edges|stats` 与 503 组）。
     pub ontology: OntologyRegistry,
+    /// R7-2 evidence 追踪器快照（`None` = 未初始化 → `GET /evidence/stats` 返 200 disabled）。
+    pub evidence: Option<EvidenceStats>,
 }
 
 impl AppContext {
@@ -828,5 +914,6 @@ pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
         dream: DreamShared::default(),
         candidates: Box::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
+        evidence: None,
     }
 }

@@ -64,6 +64,7 @@ fn ctx_with_dream(dream: DreamShared) -> AppContext {
         dream,
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 

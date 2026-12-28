@@ -1,13 +1,14 @@
 //! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 57 条 `Implemented` 接 handler（R7-23 起 +28 条：`/ontology/*` 16、`/communities` 2、
-//! `/hyperedges` 5、`/conflicts` 5）；其余 10 条 `Placeholder`
+//! 63 条 `Implemented` 接 handler（R7-23 +28 条：`/ontology/*` 16、`/communities` 2、
+//! `/hyperedges` 5、`/conflicts` 5；R7-24 +6 条系统/记忆读路由）；其余 4 条 `Placeholder`
 //! → `501 {"detail":"Not Implemented"}`；表外未知路由 → `404 {"detail":"Not Found"}`。
 //! R8 只需替换表项的 `target`。
 
 use crate::AppContext;
 use crate::handlers;
+use crate::memory_reads;
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 
@@ -283,7 +284,7 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/sessions/{session_id}/memories",
         params: &["session_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(session_memories),
     },
     Route {
         method: "POST",
@@ -331,31 +332,31 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/evidence/stats",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(memory_reads::evidence_stats),
     },
     Route {
         method: "POST",
         template: "/index/rebuild",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(memory_reads::index_rebuild),
     },
     Route {
         method: "GET",
         template: "/procedural/patterns",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(memory_reads::procedural_patterns),
     },
     Route {
         method: "GET",
         template: "/conceptual/concepts",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(memory_reads::conceptual_concepts),
     },
     Route {
         method: "POST",
         template: "/conceptual/analyze",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(memory_reads::conceptual_analyze),
     },
     Route {
         method: "POST",
@@ -498,6 +499,14 @@ fn capture_param<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
             .find(|(n, _)| *n == name)
             .map(|(_, value)| value)
     })
+}
+
+/// 带参 handler：`GET /sessions/{session_id}/memories`（R7-24）。
+fn session_memories(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "session_id") {
+        Some(id) => memory_reads::session_memories(id, req, ctx),
+        None => not_found(),
+    }
 }
 
 /// 带参 handler：`POST /episodes/{episode_id}/restore`。

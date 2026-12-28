@@ -53,6 +53,7 @@ fn make_ctx(clock: Rc<dyn Clock>, backend: FlatVectorRetrievalBackend) -> AppCon
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 
