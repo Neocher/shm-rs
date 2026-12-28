@@ -24,7 +24,7 @@ use shm_store::{
 use shm_store_overgraph::OverGraphStore;
 
 use crate::{
-    DeleteNamespaceOutcome, MediaError, MediaKind, MultimodalInput, MultimodalResult,
+    DeleteNamespaceOutcome, Embed, MediaError, MediaKind, MultimodalInput, MultimodalResult,
     PromoteOutcome, RelationItem, RelationsOutcome, RestoreOutcome, WriteInput, WriteResult,
     WriterBackend,
 };
@@ -93,6 +93,8 @@ pub struct WriterOptions {
     pub rpe_enabled: bool,
     /// 媒体落盘目录（`None` → 携带媒体的 multimodal 请求 fail-closed 503）。
     pub media_dir: Option<PathBuf>,
+    /// 内容向量来源（R8W-2；`None` → 不写 dense_vector，既有行为零回归）。
+    pub embed: Option<Rc<dyn Embed>>,
 }
 
 impl Default for WriterOptions {
@@ -102,6 +104,7 @@ impl Default for WriterOptions {
             defense: Box::new(AllowAll),
             rpe_enabled: false,
             media_dir: None,
+            embed: None,
         }
     }
 }
@@ -114,6 +117,7 @@ pub struct OverGraphWriterBackend {
     seq: AtomicU64,
     media_dir: Option<PathBuf>,
     media_seq: AtomicU64,
+    embed: Option<Rc<dyn Embed>>,
 }
 
 impl OverGraphWriterBackend {
@@ -150,12 +154,47 @@ impl OverGraphWriterBackend {
             seq: AtomicU64::new(0),
             media_dir: opts.media_dir,
             media_seq: AtomicU64::new(0),
+            embed: opts.embed,
         }
     }
 
     /// 共享底层 store 句柄（测试读回 / 关闭 store 触发 503）。
     pub fn store(&self) -> Rc<RefCell<OverGraphStore>> {
         Rc::clone(&self.store)
+    }
+
+    /// 内容 → 向量（未注入 embed 或任一 `EmbedError` → `None`，软降级写无向量节点）。
+    fn embed_content(&self, content: &str) -> Option<Vec<f32>> {
+        self.embed.as_ref().and_then(|e| e.embed(content).ok())
+    }
+
+    /// `UpsertNode{EpisodeNode}`，带 dense 降级：`dense_vector: Some(v)` 被引擎拒（D8 非 dense 库）
+    /// → retry 一次 `None` 落库；`None` 也 Err 才冒泡（P1）。
+    fn upsert_episode_node(
+        store: &mut OverGraphStore,
+        key: String,
+        props: Props,
+        dense: Option<Vec<f32>>,
+    ) -> Result<(), StoreError> {
+        let had_dense = dense.is_some();
+        let first = store.execute(&Query::UpsertNode {
+            label: NodeLabel::EpisodeNode,
+            key: key.clone(),
+            props: props.clone(),
+            dense_vector: dense,
+        });
+        match first {
+            Ok(_) => Ok(()),
+            Err(_) if had_dense => store
+                .execute(&Query::UpsertNode {
+                    label: NodeLabel::EpisodeNode,
+                    key,
+                    props,
+                    dense_vector: None,
+                })
+                .map(|_| ()),
+            Err(e) => Err(e),
+        }
     }
 
     /// `Created` 落库：`UpsertNode{EpisodeNode}` + `flush`（props 含 namespace/visibility/
@@ -198,13 +237,9 @@ impl OverGraphWriterBackend {
             PropValue::Float(TauConfig::default().tau_decay_seconds),
         );
         props.insert("created_at".to_string(), PropValue::Float(input.created_at));
+        let dense = self.embed_content(&input.content);
         let mut store = self.store.borrow_mut();
-        store.execute(&Query::UpsertNode {
-            label: NodeLabel::EpisodeNode,
-            key: episode_id.to_string(),
-            props,
-            dense_vector: None,
-        })?;
+        Self::upsert_episode_node(&mut store, episode_id.to_string(), props, dense)?;
         let _ = store.flush()?;
         Ok(())
     }
@@ -284,6 +319,7 @@ impl WriterBackend for OverGraphWriterBackend {
 
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let new_id = format!("promote:{seq}");
+        let dense = self.embed_content(&content);
         let mut props = Props::new();
         props.insert("id".to_string(), PropValue::Str(new_id.clone()));
         props.insert("content".to_string(), PropValue::Str(content));
@@ -303,12 +339,7 @@ impl WriterBackend for OverGraphWriterBackend {
         props.insert("created_at".to_string(), PropValue::Float(created_at));
 
         let mut store = self.store.borrow_mut();
-        if let Err(e) = store.execute(&Query::UpsertNode {
-            label: NodeLabel::EpisodeNode,
-            key: new_id.clone(),
-            props,
-            dense_vector: None,
-        }) {
+        if let Err(e) = Self::upsert_episode_node(&mut store, new_id.clone(), props, dense) {
             return PromoteOutcome::Unavailable {
                 message: e.to_string(),
             };
@@ -380,6 +411,10 @@ impl WriterBackend for OverGraphWriterBackend {
 
     /// Episode 恢复（真实 unarchive）：读回 props 全文 → 置 `archived="false"` →
     /// `UpsertNode{EpisodeNode}` 回写 → `flush`。缺记录 → `NotFound`；store 错 → `Unavailable`。
+    ///
+    /// R8W-2 P3（fail-closed）：`UpsertNode` 是整条 NodeRecord 替换，写 `dense_vector:None`
+    /// 会清空既有向量（且原向量无法读回）→ **未注入 embed 或 embed 失败必须返回
+    /// `Unavailable`（HTTP 503）且不落库**，绝不写 None 抹向量。
     fn restore(&self, episode_id: &str) -> RestoreOutcome {
         let mut props = match self.read_episode_props(episode_id) {
             Ok(Some(p)) => p,
@@ -390,14 +425,20 @@ impl WriterBackend for OverGraphWriterBackend {
                 };
             }
         };
+        let content = match props.get("content") {
+            Some(PropValue::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let Some(dense) = self.embed_content(&content) else {
+            return RestoreOutcome::Unavailable {
+                message: "embed unavailable: restore requires dense vector re-embed".to_string(),
+            };
+        };
         props.insert("archived".to_string(), PropValue::Str("false".to_string()));
         let mut store = self.store.borrow_mut();
-        if let Err(e) = store.execute(&Query::UpsertNode {
-            label: NodeLabel::EpisodeNode,
-            key: episode_id.to_string(),
-            props,
-            dense_vector: None,
-        }) {
+        if let Err(e) =
+            Self::upsert_episode_node(&mut store, episode_id.to_string(), props, Some(dense))
+        {
             return RestoreOutcome::Unavailable {
                 message: e.to_string(),
             };

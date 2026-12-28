@@ -169,7 +169,9 @@ fn t6_sidecar_down_search_vector_errors_retrieve_soft_degrades() {
         res.results.is_empty(),
         "embed 失败 → vector 通道空（软降级，不 panic）"
     );
-    assert!(!res.degraded, "无预算超限 → degraded=false");
+    // R8W-2（design §3.1）：sidecar 不可用 → 向量通道空 + degraded=true（原 -01「degraded=false」
+    // 断言锁定的是未接降级信号的旧行为，随口径收窄同步更新）。
+    assert!(res.degraded, "sidecar 不可用 → 200 + degraded=true");
 
     let _ = store.borrow_mut().close();
     let _ = std::fs::remove_dir_all(&dir);

@@ -154,5 +154,48 @@ class FlipRollbackTest(unittest.TestCase):
             self.assertEqual(json.loads(out)["status"], "refused")
 
 
+    def test_r8_manage_embed_off_keeps_two_step_plan(self):
+        """断言 #14（rollback 侧）：--manage-embed 缺省 off → 计划/调用只有 stop new + start old。"""
+        runner = FakeRunner()
+        code, out = invoke(["--apply", "--json"], runner)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(runner.calls, [("stop", NEW), ("start", ACTIVE)])
+
+    def test_r9_manage_embed_on_stops_embed_last(self):
+        """on → 计划/调用序列 stop new → start old → stop embed（幂等）。"""
+        runner = FakeRunner()
+        code, out = invoke(["--apply", "--json", "--manage-embed"], runner)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            runner.calls,
+            [("stop", NEW), ("start", ACTIVE), ("stop", "shm-embed.service")],
+        )
+        payload = json.loads(out)
+        self.assertEqual([s["id"] for s in payload["steps"]], ["stop_new", "start_old", "stop_embed"])
+
+        runner2 = FakeRunner()
+        code2, out2 = invoke(["--json", "--manage-embed"], runner2)
+        self.assertEqual(code2, 0, out2)
+        self.assertEqual(
+            json.loads(out2)["plan"],
+            [
+                f"systemctl --user stop {NEW}",
+                f"systemctl --user start {ACTIVE}",
+                "systemctl --user stop shm-embed.service",
+            ],
+        )
+
+    def test_r10_manage_embed_stop_embed_failure_still_ok(self):
+        """on + stop embed 失败 → 回滚仍 exit 0（sidecar 残留无害，只记 detail）。"""
+        runner = FakeRunner(fail={("stop", "shm-embed.service")})
+        code, out = invoke(["--apply", "--json", "--manage-embed"], runner)
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "rolled_back")
+        self.assertFalse(payload["steps"][-1]["ok"])
+        self.assertEqual(payload["steps"][-1]["id"], "stop_embed")
+
+
+
 if __name__ == "__main__":
     unittest.main()

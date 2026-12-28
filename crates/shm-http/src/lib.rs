@@ -815,7 +815,8 @@ impl RetrievalBackend for FusionRetrievalBackend {
         );
         RetrieveResult {
             results: resp.results,
-            degraded: resp.degraded,
+            // P2：上游向量通道不可用（sidecar down / store 错）也是软降级信号。
+            degraded: resp.degraded || self.source.vector_unavailable(),
             strategy: resp.strategy_used.as_str().to_string(),
         }
     }

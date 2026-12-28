@@ -230,6 +230,57 @@ pub fn resolve_data_dir(env: &BTreeMap<String, String>) -> PathBuf {
     }
 }
 
+/// R8W-2：解析 `SHM_EMBED_URL` → `host:port`（sidecar 是明文 HTTP + `to_socket_addrs`）。
+///
+/// - `None` / trim 空 → 默认 `127.0.0.1:18091`；
+/// - 剥 `http://`（大小写不敏感）；`https://` 或其它 scheme → 警告 + 回落默认；
+/// - 裸 `host:port` 通过；无冒号（`host`）→ 追加 `:18091`；
+/// - 非法（空 host / 含空白 / 端口非 1..=65535）→ 警告 + 回落默认。
+///
+/// 永不 panic、永不阻断启动（embed 是软依赖，回落默认后下游仍走降级）。
+pub fn parse_embed_endpoint(raw: Option<&str>) -> String {
+    use shm_http::DEFAULT_EMBED_ENDPOINT;
+    let default = DEFAULT_EMBED_ENDPOINT.to_string();
+    let Some(raw) = raw else { return default };
+    let s = raw.trim();
+    if s.is_empty() {
+        return default;
+    }
+    // 剥 `http://`（大小写不敏感，ASCII 前缀长度一致）；`get(..7)` 防非 char boundary panic。
+    let rest = if s
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        s[7..].trim()
+    } else if s.contains("://") {
+        eprintln!(
+            "shm-server: SHM_EMBED_URL invalid scheme (plain http only): {s:?}; fallback {default}"
+        );
+        return default;
+    } else {
+        s
+    };
+    if rest.is_empty() || !rest.is_ascii() || rest.chars().any(|c| c.is_whitespace() || c == '/') {
+        eprintln!("shm-server: SHM_EMBED_URL invalid: {s:?}; fallback {default}");
+        return default;
+    }
+    if let Some((host, port)) = rest.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') || port.is_empty() {
+            eprintln!("shm-server: SHM_EMBED_URL invalid: {s:?}; fallback {default}");
+            return default;
+        }
+        match port.parse::<u16>() {
+            Ok(p) if p > 0 => format!("{host}:{p}"),
+            _ => {
+                eprintln!("shm-server: SHM_EMBED_URL invalid port: {s:?}; fallback {default}");
+                default
+            }
+        }
+    } else {
+        format!("{rest}:18091")
+    }
+}
+
 /// 解析 `SHM_AUTH_TOKENS`（`tok=admin,tok2=readonly`，逗号分隔；空/畸形条目跳过）。
 ///
 /// R3 用注入式 token 源（零 `$HOME` 依赖）；`~/.shm/auth.tokens` 文件 + SHA-256 校验 defer R7/R8。

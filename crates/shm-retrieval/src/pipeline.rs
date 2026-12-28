@@ -25,6 +25,13 @@ pub trait CandidateSource {
     fn bm25(&self, query: &str) -> Vec<Candidate>;
     /// L3 entity 通道（`StoreBackend` 无读 API → 默认空贡献，D3）。
     fn entity(&self, query: &str) -> Vec<Candidate>;
+    /// 本查询向量通道是否因上游不可用而空（软降级信号；默认 false）。
+    ///
+    /// 真实实现见 shm-http `OverGraphVectorCandidateSource`（sidecar 不可用 → true）；
+    /// 其余实现用默认值，零改动。
+    fn vector_unavailable(&self) -> bool {
+        false
+    }
 }
 
 /// 检索管线配置（融合权重 + rerank + 扩展通道 + 每通道上限）。

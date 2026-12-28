@@ -13,8 +13,11 @@ use std::time::Duration;
 
 use shm_http::{
     DreamShared, EmptyDreamDataSource, HttpEmbed, OverGraphRetrievalBackend, OverGraphStoreBackend,
+    OverGraphWriterBackend, WriterOptions,
 };
-use shm_server::config::{Config, process_env, process_env_with_dev_mode, resolve_data_dir};
+use shm_server::config::{
+    Config, parse_embed_endpoint, process_env, process_env_with_dev_mode, resolve_data_dir,
+};
 use shm_server::scheduler::{self, PipelineDreamRunner, spawn_scheduler};
 use shm_server::{Server, signal};
 use shm_store_overgraph::OverGraphStore;
@@ -53,11 +56,21 @@ fn run() -> Result<(), String> {
     // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
     let store = OverGraphStore::open_locked(&db_path)
         .map_err(|e| format!("open {}: {e}", db_path.display()))?;
-    let writer = shm_http::OverGraphWriterBackend::new(store);
+    // R8W-2：SHM_EMBED_URL → 一个无状态 HttpEmbed，clone 进 writer 与 retrieval
+    // （clone 共享；非每请求重建、非可变共享态）。
+    let embed = HttpEmbed::new(parse_embed_endpoint(
+        env.get("SHM_EMBED_URL").map(String::as_str),
+    ));
+    let writer = OverGraphWriterBackend::with_options(
+        store,
+        WriterOptions {
+            embed: Some(Rc::new(embed.clone())),
+            ..WriterOptions::default()
+        },
+    );
     let shared_store = writer.store();
     let store_backend = OverGraphStoreBackend::new(Rc::clone(&shared_store));
-    let retrieval =
-        OverGraphRetrievalBackend::new(Rc::clone(&shared_store), Box::new(HttpEmbed::default()));
+    let retrieval = OverGraphRetrievalBackend::new(Rc::clone(&shared_store), Box::new(embed));
 
     let server = Server::bind(&api.host, api.port)
         .map_err(|e| format!("bind {}:{} failed: {e}", api.host, api.port))?;

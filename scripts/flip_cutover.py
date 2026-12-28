@@ -32,6 +32,7 @@ from pathlib import Path
 from flip_common import (
     DEFAULT_ACTIVE_SERVICE,
     DEFAULT_BASE_URL,
+    DEFAULT_EMBED_SERVICE,
     DEFAULT_NEW_SERVICE,
     HttpSmokeChecker,
     LoopbackError,
@@ -111,14 +112,16 @@ def evaluate_smoke(smoke_checker, smoke_cmd, required_keys, cmd_timeout: float =
     return smoke_ok, smoke, detail
 
 
-def perform_rollback(runner, active: str, new: str):
-    """自动回滚（B 口径）：stop new → start old。
+def perform_rollback(runner, active: str, new: str, embed: str = None):
+    """自动回滚（B 口径）：stop new → start old [→ stop embed]。
 
     返回 (rollback_dict, ok)。
     - stop new 失败 → 不再 start old（避免 new 未停就起 old 双 bind）；
       rollback.executed=False（F7：回滚自身失败 → executed=false）。
     - stop new 成功但 start old 失败 → executed=False。
     - 两步都 exit 0 → executed=True, ok=True。
+    - `embed`（--manage-embed 时给）：start old 之后追加 `stop embed`；**stop embed 失败
+      不判回滚失败**（sidecar 可残留、无害），只记 detail。
     """
     rc_stop, out_s, err_s = runner.run("stop", new)
     stop_detail = run_detail(rc_stop, out_s, err_s)
@@ -136,10 +139,14 @@ def perform_rollback(runner, active: str, new: str):
             "ok": False,
             "detail": f"stop {new}: {stop_detail}; start {active} failed: {start_detail}",
         }, False
+    detail = f"stop {new}: {stop_detail}; start {active}: {start_detail}"
+    if embed:
+        rc_e, out_e, err_e = runner.run("stop", embed)
+        detail += f"; stop {embed}: {run_detail(rc_e, out_e, err_e)}"
     return {
         "executed": True,
         "ok": True,
-        "detail": f"stop {new}: {stop_detail}; start {active}: {start_detail}",
+        "detail": detail,
     }, True
 
 
@@ -174,19 +181,25 @@ def _dry_run_plan(args, active, new, source, backup_dir):
     plan = [
         "backup: backup_data.py --source " + str(source) + " --dest " + str(backup_dir)
         + " --apply --force --clean",
+    ]
+    embed = _embed_service(args)
+    if embed:
+        plan.append("start embed: " + systemctl_line("start", embed))
+    plan.extend([
         "stop old: " + systemctl_line("stop", active),
         "start new: " + systemctl_line("start", new),
         "smoke: " + ", ".join("GET " + args.base_url.rstrip("/") + p for p in SMOKE_GET_PATHS),
-    ]
+    ])
     if args.smoke_require_key:
         plan.append("smoke require keys (/health top-level): " + ", ".join(args.smoke_require_key))
     if args.smoke_cmd:
         plan.append("smoke-cmd: " + args.smoke_cmd)
     else:
         plan.append("smoke mcp_hermes: manual (无 --smoke-cmd；不假报通过)")
-    plan.append(
-        "rollback on failure: " + systemctl_line("stop", new) + " ; " + systemctl_line("start", active)
-    )
+    rollback_line = systemctl_line("stop", new) + " ; " + systemctl_line("start", active)
+    if embed:
+        rollback_line += " ; " + systemctl_line("stop", embed)
+    plan.append("rollback on failure: " + rollback_line)
     return {
         "schema_version": 1,
         "generated_at": None,
@@ -227,6 +240,15 @@ def _emit(args, payload, report_path=None):
         print(f"report: {report_path}")
 
 
+def _embed_service(args):
+    """--manage-embed 时返回 embed 服务名，否则 None（默认不改 sidecar 行为）。"""
+    if not getattr(args, "manage_embed", False):
+        return None
+    embed = getattr(args, "embed_service", "") or ""
+    embed = embed.strip() if isinstance(embed, str) else ""
+    return embed or "shm-embed.service"
+
+
 def _refuse(args, reason: str) -> int:
     payload = {"schema_version": 1, "generated_at": None, "status": "refused", "reason": reason}
     if args.json:
@@ -247,6 +269,10 @@ def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeo
                    help="原服务单元（默认 shm-server.service）")
     p.add_argument("--new-service", default=DEFAULT_NEW_SERVICE,
                    help="新服务单元（默认 shm-rs-server.service）")
+    p.add_argument("--embed-service", default=DEFAULT_EMBED_SERVICE,
+                   help="embed sidecar 单元（默认 shm-embed.service；仅 --manage-embed 时启停）")
+    p.add_argument("--manage-embed", action="store_true",
+                   help="切流时一并 start/stop embed sidecar（默认 false，不动 sidecar）")
     p.add_argument("--apply", action="store_true",
                    help="真正执行 systemctl 并写 ops/flip_report.json（默认 dry-run 零副作用）")
     p.add_argument("--smoke-cmd", default=None,
@@ -313,6 +339,14 @@ def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeo
     if bcode != 0:
         return finish("failed", 3)
 
+    # 1b) start embed（--manage-embed 时；失败 → exit 3，不 stop old）
+    embed = _embed_service(args)
+    if embed:
+        rc, out, err = runner.run("start", embed)
+        steps.append(step("start_embed", rc == 0, run_detail(rc, out, err)))
+        if rc != 0:
+            return finish("failed", 3)
+
     # 2) stop old（失败 → exit 3，不 start new）
     rc, out, err = runner.run("stop", active)
     steps.append(step("stop_old", rc == 0, run_detail(rc, out, err)))
@@ -323,7 +357,7 @@ def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeo
     rc, out, err = runner.run("start", new)
     steps.append(step("start_new", rc == 0, run_detail(rc, out, err)))
     if rc != 0:
-        rollback, rb_ok = perform_rollback(runner, active, new)
+        rollback, rb_ok = perform_rollback(runner, active, new, embed)
         return finish("rolled_back" if rb_ok else "failed", 1 if rb_ok else 3)
 
     # 4) 冒烟（失败 → 回滚：成功 exit 1 / 失败 exit 3）
@@ -332,7 +366,7 @@ def main(argv=None, runner=None, smoke=None, backup_runner=None, smoke_cmd_timeo
     )
     steps.append(step("smoke", smoke_ok, smoke_detail))
     if not smoke_ok:
-        rollback, rb_ok = perform_rollback(runner, active, new)
+        rollback, rb_ok = perform_rollback(runner, active, new, embed)
         return finish("rolled_back" if rb_ok else "failed", 1 if rb_ok else 3)
 
     # 5) 全过

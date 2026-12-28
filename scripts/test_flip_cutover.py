@@ -542,5 +542,143 @@ class FlipCutoverTest(unittest.TestCase):
         self.assertEqual(rep["new_service"], "new.svc")
 
 
+    # ---- R8W-2：--manage-embed（默认 off 零回归；on 时 start/stop embed） ----
+
+    def test_embed_off_plan_and_report_have_no_embed_steps(self):
+        """断言 #14：--manage-embed 缺省（off）→ 计划/报告无 start_embed（-27 既有行为不变）。"""
+        runner = FakeRunner()
+        code, out = self.invoke(
+            self.base_args("--json"), runner=runner, smoke=FakeSmoke(), backup_runner=make_backup_runner()
+        )
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any("embed" in line for line in json.loads(out)["plan"]))
+        self.assertNotIn("start_embed", out)
+
+        code2, _ = self.invoke(
+            self.base_args("--apply", "--json"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code2, 0)
+        rep = self.report()
+        self.assertNotIn("start_embed", [st["id"] for st in rep["steps"]])
+        self.assertNotIn(("start", "shm-embed.service"), runner.calls)
+
+    def test_embed_on_dry_run_plan_order(self):
+        """on + dry-run：计划 = backup → start embed → stop old → start new → smoke；回滚含 stop embed。"""
+        runner = FakeRunner()
+        code, out = self.invoke(
+            self.base_args("--json", "--manage-embed"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(runner.calls, [])
+        plan = json.loads(out)["plan"]
+        self.assertTrue(plan[0].startswith("backup:"))
+        self.assertEqual(plan[1], "start embed: systemctl --user start shm-embed.service")
+        self.assertEqual(plan[2], f"stop old: systemctl --user stop {ACTIVE}")
+        self.assertEqual(plan[3], f"start new: systemctl --user start {NEW}")
+        self.assertIn("stop shm-embed.service", plan[-1])
+
+    def test_embed_on_apply_start_embed_first(self):
+        """on + --apply：runner 序 = [start embed, stop old, start new]；steps 含 start_embed。"""
+        runner = FakeRunner()
+        code, out = self.invoke(
+            self.base_args("--apply", "--json", "--manage-embed"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            runner.calls,
+            [("start", "shm-embed.service"), ("stop", ACTIVE), ("start", NEW)],
+        )
+        rep = self.report()
+        self.assertEqual(
+            [s["id"] for s in rep["steps"]],
+            ["backup", "start_embed", "stop_old", "start_new", "smoke"],
+        )
+        self.assertTrue(all(s["ok"] for s in rep["steps"]))
+
+    def test_embed_on_start_embed_failure_stops_before_flip(self):
+        """on + start embed 失败 → exit 3，不 stop old/start new，steps=[backup,start_embed]。"""
+        runner = FakeRunner(fail={("start", "shm-embed.service")})
+        code, out = self.invoke(
+            self.base_args("--apply", "--json", "--manage-embed"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 3, out)
+        self.assertEqual(runner.calls, [("start", "shm-embed.service")])
+        rep = self.report()
+        self.assertEqual(rep["status"], "failed")
+        self.assertEqual([s["id"] for s in rep["steps"]], ["backup", "start_embed"])
+        self.assertFalse(rep["steps"][-1]["ok"])
+
+    def test_embed_on_rollback_stops_embed(self):
+        """断言 #15：on + start new 失败 → 回滚 stop new → start old → stop embed；executed/ok=true。"""
+        runner = FakeRunner(fail={("start", NEW)})
+        code, out = self.invoke(
+            self.base_args("--apply", "--json", "--manage-embed"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 1, out)
+        self.assertEqual(
+            runner.calls,
+            [
+                ("start", "shm-embed.service"),
+                ("stop", ACTIVE),
+                ("start", NEW),
+                ("stop", NEW),
+                ("start", ACTIVE),
+                ("stop", "shm-embed.service"),
+            ],
+        )
+        rep = self.report()
+        self.assertEqual(rep["status"], "rolled_back")
+        self.assertTrue(rep["rollback"]["executed"])
+        self.assertTrue(rep["rollback"]["ok"])
+        self.assertIn("stop shm-embed.service", rep["rollback"]["detail"])
+
+    def test_embed_on_stop_embed_failure_does_not_fail_rollback(self):
+        """on + 回滚 stop embed 失败 → 仍 rolled_back / exit 1 / executed=true（只记 detail）。"""
+        runner = FakeRunner(fail={("start", NEW), ("stop", "shm-embed.service")})
+        code, out = self.invoke(
+            self.base_args("--apply", "--json", "--manage-embed"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 1, out)
+        rep = self.report()
+        self.assertEqual(rep["status"], "rolled_back")
+        self.assertTrue(rep["rollback"]["executed"])
+        self.assertTrue(rep["rollback"]["ok"])
+        self.assertIn("stop shm-embed.service", rep["rollback"]["detail"])
+
+    def test_embed_on_custom_embed_service_name(self):
+        """on + --embed-service 透传到 systemctl 调用。"""
+        runner = FakeRunner()
+        code, out = self.invoke(
+            self.base_args("--apply", "--json", "--manage-embed", "--embed-service", "emb.svc"),
+            runner=runner,
+            smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            runner.calls,
+            [("start", "emb.svc"), ("stop", ACTIVE), ("start", NEW)],
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main()
