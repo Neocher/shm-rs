@@ -1,12 +1,10 @@
 //! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 24 条 `Implemented` 接 handler：12 契约、`/metrics`、`/api/health`、`/api/version`、
-//! `/memories/visual`、`/memories/multimodal`、`DELETE /memories/namespace/{namespace}`、
-//! `POST /batch/relations`、`working-memory` ×3、`GET /ontology/entity/{entity_id}/relations`
-//! 与 `GET /ontology/entity/{entity_id}/relations/neighbors`；其余 43 条 `Placeholder`
+//! 57 条 `Implemented` 接 handler（R7-23 起 +28 条：`/ontology/*` 16、`/communities` 2、
+//! `/hyperedges` 5、`/conflicts` 5）；其余 10 条 `Placeholder`
 //! → `501 {"detail":"Not Implemented"}`；表外未知路由 → `404 {"detail":"Not Found"}`。
-//! R4–R7 只需替换表项的 `target`。
+//! R8 只需替换表项的 `target`。
 
 use crate::AppContext;
 use crate::handlers;
@@ -39,43 +37,43 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/communities",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::communities_list),
     },
     Route {
         method: "GET",
         template: "/communities/{community_id}",
         params: &["community_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(community_get),
     },
     Route {
         method: "GET",
         template: "/conflicts",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::conflicts_list),
     },
     Route {
         method: "POST",
         template: "/conflicts/{conflict_id}/resolve",
         params: &["conflict_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(conflict_resolve),
     },
     Route {
         method: "POST",
         template: "/conflicts/resolve-all",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::conflicts_resolve_all),
     },
     Route {
         method: "POST",
         template: "/conflicts/reconcile",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::conflicts_reconcile),
     },
     Route {
         method: "GET",
         template: "/conflicts/reconcile/log",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::conflicts_reconcile_log),
     },
     Route {
         method: "POST",
@@ -123,97 +121,97 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/hyperedges",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::hyperedges_create),
     },
     Route {
         method: "GET",
         template: "/hyperedges/{hyperedge_id}",
         params: &["hyperedge_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(hyperedge_get),
     },
     Route {
         method: "GET",
         template: "/nodes/{node_id}/hyperedges",
         params: &["node_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(node_hyperedges),
     },
     Route {
         method: "GET",
         template: "/hyperedges",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::hyperedges_list),
     },
     Route {
         method: "GET",
         template: "/hyperedges/by-node/{node_id}",
         params: &["node_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(hyperedges_by_node),
     },
     Route {
         method: "POST",
         template: "/ontology/types",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_register_entity_type),
     },
     Route {
         method: "GET",
         template: "/ontology/types",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_list_entity_types),
     },
     Route {
         method: "GET",
         template: "/ontology/types/{name}",
         params: &["name"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(ontology_get_entity_type),
     },
     Route {
         method: "DELETE",
         template: "/ontology/types/{name}",
         params: &["name"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(ontology_delete_entity_type),
     },
     Route {
         method: "POST",
         template: "/ontology/edges",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_register_edge_type),
     },
     Route {
         method: "GET",
         template: "/ontology/edges",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_list_edge_types),
     },
     Route {
         method: "GET",
         template: "/ontology/edges/{name}",
         params: &["name"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(ontology_get_edge_type),
     },
     Route {
         method: "DELETE",
         template: "/ontology/edges/{name}",
         params: &["name"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(ontology_delete_edge_type),
     },
     Route {
         method: "GET",
         template: "/ontology/stats",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_stats),
     },
     Route {
         method: "POST",
         template: "/ontology/discover",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_discover),
     },
     Route {
         method: "POST",
         template: "/ontology/discover/apply",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_discover_apply),
     },
     Route {
         method: "POST",
@@ -225,31 +223,31 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/ontology/export",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_export),
     },
     Route {
         method: "POST",
         template: "/ontology/match",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_match),
     },
     Route {
         method: "POST",
         template: "/ontology/relations/extract",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_relations_extract),
     },
     Route {
         method: "POST",
         template: "/ontology/evolve",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::ontology_evolve),
     },
     Route {
         method: "GET",
         template: "/ontology/entity/{entity_id}/attributes",
         params: &["entity_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(ontology_entity_attributes),
     },
     Route {
         method: "GET",
@@ -586,6 +584,86 @@ fn working_memory_list(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 fn working_memory_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "session_id") {
         Some(sid) => handlers::delete_working_memory(sid, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /communities/{community_id}`（R7-23）。
+fn community_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "community_id") {
+        Some(id) => handlers::community_get(id, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`POST /conflicts/{conflict_id}/resolve`（R7-23）。
+fn conflict_resolve(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "conflict_id") {
+        Some(id) => handlers::conflict_resolve(id, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /hyperedges/{hyperedge_id}`（R7-23）。
+fn hyperedge_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "hyperedge_id") {
+        Some(id) => handlers::hyperedge_get(id, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /nodes/{node_id}/hyperedges`（R7-23）。
+fn node_hyperedges(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "node_id") {
+        Some(id) => handlers::node_hyperedges(id, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /hyperedges/by-node/{node_id}`（R7-23）。
+fn hyperedges_by_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "node_id") {
+        Some(id) => handlers::hyperedges_by_node(id, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /ontology/types/{name}`（R7-23）。
+fn ontology_get_entity_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "name") {
+        Some(name) => handlers::ontology_get_entity_type(name, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`DELETE /ontology/types/{name}`（R7-23）。
+fn ontology_delete_entity_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "name") {
+        Some(name) => handlers::ontology_delete_entity_type(name, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /ontology/edges/{name}`（R7-23）。
+fn ontology_get_edge_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "name") {
+        Some(name) => handlers::ontology_get_edge_type(name, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`DELETE /ontology/edges/{name}`（R7-23）。
+fn ontology_delete_edge_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "name") {
+        Some(name) => handlers::ontology_delete_edge_type(name, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /ontology/entity/{entity_id}/attributes`（R7-23）。
+fn ontology_entity_attributes(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "entity_id") {
+        Some(id) => handlers::ontology_entity_attributes(id, req, ctx),
         None => not_found(),
     }
 }

@@ -30,6 +30,7 @@ pub mod dream_status;
 pub mod embed;
 pub mod handlers;
 pub mod middleware;
+pub mod ontology;
 pub mod request;
 pub mod response;
 pub mod router;
@@ -60,6 +61,7 @@ pub use vector_search::{
 pub use middleware::{
     AuthConfig, BodySizeLimit, Clock, FixedClock, RateLimitConfig, RateLimiter, TokenInfo,
 };
+pub use ontology::{AttributeDef, EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, OntologyRegistry};
 pub use request::HttpRequest;
 pub use response::HttpResponse;
 pub use version::{VERSION, VERSION_NAME};
@@ -748,6 +750,8 @@ pub struct AppContext {
     pub dream: DreamShared,
     /// R6 梦境候选存储（显式 trigger/reset 写、`/dream/candidates*` 读/改；P1）。
     pub candidates: Box<dyn DreamCandidateStore>,
+    /// R7 本体注册表（进程内，带 11 实体 + 7 边基线；`/ontology/types|edges|stats` 与 503 组）。
+    pub ontology: OntologyRegistry,
 }
 
 impl AppContext {
@@ -823,5 +827,6 @@ pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
         working_memory: WorkingMemory::new(),
         dream: DreamShared::default(),
         candidates: Box::new(InMemoryDreamCandidateStore::default()),
+        ontology: OntologyRegistry::default(),
     }
 }

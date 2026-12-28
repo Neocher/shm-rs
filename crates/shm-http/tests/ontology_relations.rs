@@ -63,6 +63,7 @@ fn make_ctx(store: Box<dyn StoreBackend>) -> AppContext {
         working_memory: WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     }
 }
 
