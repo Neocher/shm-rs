@@ -44,6 +44,7 @@ fn ctx_with(retrieval: Box<dyn RetrievalBackend>) -> AppContext {
         rate_limiter: RateLimiter::new(default_rl(), default_clock()),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 

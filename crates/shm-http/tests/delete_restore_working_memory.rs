@@ -84,6 +84,7 @@ fn make_ctx(writer: Box<dyn WriterBackend>) -> AppContext {
         rate_limiter: RateLimiter::new(admin_cfg().rate_limit, clock()),
         working_memory: WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 

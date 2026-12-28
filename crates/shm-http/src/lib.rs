@@ -24,6 +24,7 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod dream_candidate;
 pub mod dream_run;
 pub mod dream_status;
 pub mod embed;
@@ -38,8 +39,13 @@ pub mod whitelist;
 pub mod working_memory;
 pub mod writer;
 
+pub use dream_candidate::{
+    CommunitySummary, DreamCandidateRecord, DreamCandidateStore, DreamCandidateSummary,
+    InMemoryDreamCandidateStore, MergeOp, PruneOp,
+};
 pub use dream_run::{
-    DreamDataSource, EmptyDreamDataSource, dream_id, finalize_dream_run, run_dream_pipeline,
+    DreamDataSource, DreamRun, EmptyDreamDataSource, candidate_record, dream_id,
+    finalize_dream_run, run_dream_pipeline, run_dream_pipeline_default,
 };
 pub use dream_status::{DreamShared, DreamSnapshot, DreamState};
 pub use embed::{
@@ -740,6 +746,8 @@ pub struct AppContext {
     pub working_memory: WorkingMemory,
     /// R6 dream 调度共享快照（与 shm-server 调度线程共用；`/health` 读它）。
     pub dream: DreamShared,
+    /// R6 梦境候选存储（显式 trigger/reset 写、`/dream/candidates*` 读/改；P1）。
+    pub candidates: Box<dyn DreamCandidateStore>,
 }
 
 impl AppContext {
@@ -814,5 +822,6 @@ pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
         ),
         working_memory: WorkingMemory::new(),
         dream: DreamShared::default(),
+        candidates: Box::new(InMemoryDreamCandidateStore::default()),
     }
 }
