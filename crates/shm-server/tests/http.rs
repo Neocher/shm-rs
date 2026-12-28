@@ -43,7 +43,7 @@ fn spawn_server(
     let server = Server::bind("127.0.0.1", 0).expect("bind port 0");
     let addr = server.local_addr().expect("local_addr");
     let flag = server.shutdown_handle();
-    let join = thread::spawn(move || server.serve_with(cfg).expect("serve_with returns Ok"));
+    let join = thread::spawn(move || server.serve_with(cfg, None).expect("serve_with returns Ok"));
     thread::sleep(Duration::from_millis(30));
     (addr, flag, join)
 }

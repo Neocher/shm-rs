@@ -43,7 +43,7 @@ fn serve_answers_http_and_shutdown_closes_listener() {
 
     let t = thread::spawn(move || {
         server
-            .serve_with(HttpConfig::default())
+            .serve_with(HttpConfig::default(), None)
             .expect("serve_with returns Ok")
     });
     thread::sleep(Duration::from_millis(50));
@@ -92,6 +92,6 @@ fn shutdown_before_serve_exits_immediately() {
     let server = Server::bind("127.0.0.1", 0).expect("bind");
     server.shutdown();
     let start = std::time::Instant::now();
-    server.serve().expect("serve returns Ok");
+    server.serve(None).expect("serve returns Ok");
     assert!(start.elapsed() < Duration::from_secs(1));
 }

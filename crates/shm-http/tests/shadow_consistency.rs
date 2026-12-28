@@ -245,8 +245,22 @@ fn health_matches_frozen_keys() {
         serde_json::from_str(include_str!("../../../golden/health.json")).expect("health.json");
     let required = health["keys"].as_array().expect("health.json keys");
     assert!(!required.is_empty());
+    // `record_if_present` 键（`community_metrics.*`）「有值才录，可缺省」（R3-13 P2=A）。
+    let optional: Vec<&str> = health["record_if_present"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
     for k in required {
         let path = k.as_str().expect("key 应为字符串");
+        let is_optional = optional.iter().any(|pat| match pat.strip_suffix(".*") {
+            Some(prefix) => path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1),
+            None => *pat == path,
+        });
+        if is_optional {
+            continue;
+        }
         assert!(has_dot_path(&body, path), "health 缺冻结键 {path}");
     }
     // status ∈ {ok,degraded,error}

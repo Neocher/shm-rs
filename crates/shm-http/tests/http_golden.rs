@@ -75,13 +75,31 @@ fn health_contains_all_golden_keys() {
     let golden = include_str!("../../../golden/health.json");
     let keys: Value = serde_json::from_str(golden).unwrap();
     let required = keys["keys"].as_array().unwrap();
+    // `record_if_present`（如 `community_metrics.*`）键「有值才录，可缺省」（P2=A）。
+    let optional: Vec<&str> = keys["record_if_present"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
     for k in required {
         let path = k.as_str().unwrap();
+        if optional.iter().any(|pat| is_record_if_present(pat, path)) {
+            continue;
+        }
         assert!(has_dot_path(&v, path), "missing health key: {path}");
     }
     // status ∈ {ok,degraded,error}
     let status = v["status"].as_str().unwrap();
     assert!(matches!(status, "ok" | "degraded" | "error"));
+}
+
+/// `record_if_present` 通配匹配：`community_metrics.*` 匹配任意 `community_metrics.<seg>`。
+fn is_record_if_present(pattern: &str, path: &str) -> bool {
+    match pattern.strip_suffix(".*") {
+        Some(prefix) => path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1),
+        None => pattern == path,
+    }
 }
 
 fn has_dot_path(v: &Value, path: &str) -> bool {

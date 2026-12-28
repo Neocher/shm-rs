@@ -55,16 +55,27 @@ impl Server {
 
     /// 接受循环（env 配置）：`DEV_MODE` / `SHM_AUTH_TOKENS` 经 [`crate::http::build_http_config`] 注入。
     ///
+    /// `flush`：退出前钩子（P6；R3 无 DB → 传 `None` 为 no-op；R4 接 OverGraph `flush()/sync()`）。
     /// 直到本地 flag 或 signal flag 置位后返回 `Ok(())`（listener 随 `Server` 释放关闭）。
-    pub fn serve(&self) -> std::io::Result<()> {
+    pub fn serve(&self, flush: Option<Box<dyn FnOnce()>>) -> std::io::Result<()> {
         let env = crate::config::process_env_with_dev_mode();
-        self.serve_with(crate::http::build_http_config(&env))
+        self.serve_with(crate::http::build_http_config(&env), flush)
     }
 
     /// 接受循环（注入配置，测试 hermetic 用）：`parse → handle → write`，单线程顺序处理。
-    pub fn serve_with(&self, cfg: HttpConfig) -> std::io::Result<()> {
+    ///
+    /// `flush` 在 accept 循环结束后、本函数返回前调用**恰好一次**（正常退出与 accept 出错
+    /// 两条路径都调用）。
+    pub fn serve_with(
+        &self,
+        cfg: HttpConfig,
+        flush: Option<Box<dyn FnOnce()>>,
+    ) -> std::io::Result<()> {
         let ctx = crate::http::build_context(&cfg);
-        while !self.is_shutting_down() {
+        let result = loop {
+            if self.is_shutting_down() {
+                break Ok(());
+            }
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
                     handle_connection(stream, &cfg, &ctx);
@@ -73,10 +84,13 @@ impl Server {
                     std::thread::sleep(ACCEPT_POLL_INTERVAL);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             }
+        };
+        if let Some(hook) = flush {
+            hook();
         }
-        Ok(())
+        result
     }
 }
 

@@ -22,6 +22,17 @@ impl HttpResponse {
         }
     }
 
+    /// 非 JSON 响应（显式 `content-type`，body 原样；如 `/metrics` 的 `text/plain`）。
+    pub fn text(status: u16, body: impl Into<String>, content_type: &str) -> Self {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), content_type.to_string());
+        Self {
+            status,
+            headers,
+            body: body.into(),
+        }
+    }
+
     /// 追加 header（如 `Retry-After`）。
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.insert(name.to_ascii_lowercase(), value.into());

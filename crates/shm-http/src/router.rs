@@ -1,7 +1,8 @@
 //! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 12 条 `Implemented` 接既有 handler；其余 55 条 `Placeholder` → `501 {"detail":"Not Implemented"}`；
+//! 15 条 `Implemented` 接 handler（12 契约 + `/metrics` `/api/health` `/api/version`）；其余 52 条
+//! `Placeholder` → `501 {"detail":"Not Implemented"}`；
 //! 表外未知路由 → `404 {"detail":"Not Found"}`。R4–R7 只需替换表项的 `target`。
 
 use crate::AppContext;
@@ -323,7 +324,7 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/metrics",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::metrics),
     },
     Route {
         method: "GET",
@@ -425,13 +426,13 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/api/health",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::api_health),
     },
     Route {
         method: "GET",
         template: "/api/version",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::api_version),
     },
 ];
 
