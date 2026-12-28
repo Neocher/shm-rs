@@ -449,7 +449,20 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
         Some(q) => q,
         None => return unprocessable("query field required"),
     };
-    let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+    if query.is_empty() {
+        return unprocessable("query must not be empty");
+    }
+    if query.chars().count() > 10000 {
+        return unprocessable("query exceeds max length 10000");
+    }
+    // limit：缺省/null → 10；整数须 1..=200；字符串/浮点/负数/0/>200 → 422 同文案。
+    let limit = match body.get("limit") {
+        None | Some(Value::Null) => 10,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=200).contains(&n) => n as usize,
+            _ => return unprocessable("limit must be an integer between 1 and 200"),
+        },
+    };
     let result = match ctx.retrieval.search_vector(query, limit) {
         Ok(r) => r,
         Err(_) => return unavailable("vector search unavailable"),
@@ -1048,6 +1061,12 @@ pub fn query(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
         // /query 冻结契约无 422（仅 200/400/503）；解析失败按空查询 → 400。
         Err(_) => return not_readonly_blocked(),
     };
+    // `params` 存在且非对象 → 400（golden 无 422，偏离 Python 422，见 design D5）。
+    if let Some(p) = body.get("params")
+        && !p.is_object()
+    {
+        return bad_request("params must be an object");
+    }
     let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
     match validate_readonly_query(q) {
         Ok(()) => HttpResponse::json(200, "{\"rows\":[],\"count\":0}"),

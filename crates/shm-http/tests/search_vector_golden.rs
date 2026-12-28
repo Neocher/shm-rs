@@ -240,15 +240,18 @@ fn detail_of(resp: &shm_http::HttpResponse) -> String {
 }
 
 #[test]
-fn k_zero_returns_empty_200() {
+fn k_zero_rejected_422() {
+    // 原 200 空结果断言是 -05 未做校验时的形状，R5-18 按 Python `ge=1` 收紧为 422（孔明裁定 A）。
     let (_c, clock) = default_clock();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl(), real_backend());
     let req = authed("/search/vector", "{\"query\":\"q0\",\"limit\":0}");
     let resp = handle(req, &cfg, &ctx);
-    assert_eq!(resp.status, 200);
-    let v: Value = serde_json::from_str(&resp.body).unwrap();
-    assert!(v["results"].as_array().unwrap().is_empty(), "k=0 空结果");
+    assert_eq!(resp.status, 422);
+    assert_eq!(
+        resp.body,
+        "{\"detail\":\"limit must be an integer between 1 and 200\"}"
+    );
 }
 
 #[test]
