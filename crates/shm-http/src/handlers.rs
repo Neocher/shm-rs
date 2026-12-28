@@ -1337,3 +1337,947 @@ fn serialize_results(items: &[FusedItem]) -> String {
     out.push(']');
     out
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// R7 — /ontology/*(16) + /communities(2) + /hyperedges(5) + /conflicts(5)
+//
+// A 组（9 条）：真实进程内本体注册表（`OntologyRegistry`，对齐 Python `OntologyService`）。
+// B 组（18 条）：先参数校验（422/400），后诚实 503（backend 未接线，文案对齐 design §2）。
+// B′ 组（1 条）：`GET /conflicts/reconcile/log` 恒 200 空（对齐 Python reconciler 未注入）。
+// 错误体一律 `{"detail":...}`（复用 `unprocessable/bad_request/not_found/unavailable`）。
+// ══════════════════════════════════════════════════════════════════════════════
+
+use crate::ontology::{EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, normalize_attr_type};
+
+/// 请求体必须为 JSON 对象（解析失败 / 非对象 → 422）。
+fn body_object(req: &HttpRequest) -> Result<serde_json::Map<String, Value>, HttpResponse> {
+    match parse_json(req)? {
+        Value::Object(m) => Ok(m),
+        _ => Err(unprocessable("request body must be a JSON object")),
+    }
+}
+
+/// 必填字符串字段（缺 / 非字符串 → 422）。
+fn need_str_field(map: &serde_json::Map<String, Value>, key: &str) -> Result<String, HttpResponse> {
+    match map.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err(unprocessable(&format!(
+            "{key} field required and must be a string"
+        ))),
+    }
+}
+
+/// 可选字符串字段（缺 → 默认；显式 null 或类型错 → 422）。
+fn opt_str_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    default: &str,
+) -> Result<String, HttpResponse> {
+    match map.get(key) {
+        None => Ok(default.to_string()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err(unprocessable(&format!("{key} must be a string"))),
+    }
+}
+
+/// 可空字符串字段（缺/null → None；非字符串 → 422）。
+fn opt_nullable_str_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, HttpResponse> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(unprocessable(&format!("{key} must be a string"))),
+    }
+}
+
+/// 可选布尔字段（缺 → 默认；非布尔 → 422）。
+fn opt_bool_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, HttpResponse> {
+    match map.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(unprocessable(&format!("{key} must be a boolean"))),
+    }
+}
+
+/// 可选数组字段（缺 → 空；null/非数组 → 422）。
+fn opt_array_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<Value>, HttpResponse> {
+    match map.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(a)) => Ok(a.clone()),
+        _ => Err(unprocessable(&format!("{key} must be an array"))),
+    }
+}
+
+/// 可选字符串数组字段（缺 → 空；元素非字符串/非数组 → 422）。
+fn opt_str_array_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, HttpResponse> {
+    match map.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    _ => {
+                        return Err(unprocessable(&format!("{key} items must be strings")));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(unprocessable(&format!("{key} must be an array of strings"))),
+    }
+}
+
+/// 可空字符串数组字段（缺/null → None；否则数组字符串）。
+fn opt_nullable_str_array_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, HttpResponse> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(_)) => Ok(Some(opt_str_array_field(map, key)?)),
+        _ => Err(unprocessable(&format!("{key} must be an array of strings"))),
+    }
+}
+
+/// 可空数值字段（缺/null → None；数字 → Some(f64)；其它 → 422）。
+fn opt_nullable_f64_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<f64>, HttpResponse> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => Ok(n.as_f64()),
+        _ => Err(unprocessable(&format!("{key} must be a number"))),
+    }
+}
+
+/// 可选整数区间字段（缺 → 默认；非整数/越界 → 422）。
+fn opt_int_range_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, HttpResponse> {
+    match map.get(key) {
+        None => Ok(default),
+        Some(Value::Number(n)) => {
+            let Some(v) = n.as_i64() else {
+                return Err(unprocessable(&format!("{key} must be an integer")));
+            };
+            if v < min || v > max {
+                return Err(unprocessable(&format!(
+                    "{key} must be between {min} and {max}"
+                )));
+            }
+            Ok(v)
+        }
+        _ => Err(unprocessable(&format!("{key} must be an integer"))),
+    }
+}
+
+/// query 整数参数（缺 → 默认；非整数 → 422）。
+fn query_i64(req: &HttpRequest, key: &str, default: i64) -> Result<i64, HttpResponse> {
+    match req.query_param(key) {
+        None => Ok(default),
+        Some(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| unprocessable(&format!("{key} must be an integer"))),
+    }
+}
+
+/// query 整数区间参数（默认 + 闭区间；越界 → 422）。
+fn query_int_range(
+    req: &HttpRequest,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, HttpResponse> {
+    let v = query_i64(req, key, default)?;
+    if v < min || v > max {
+        return Err(unprocessable(&format!(
+            "{key} must be between {min} and {max}"
+        )));
+    }
+    Ok(v)
+}
+
+/// query 布尔参数（FastAPI/Pydantic 同款字面值；否则 → 422）。
+fn query_bool(req: &HttpRequest, key: &str, default: bool) -> Result<bool, HttpResponse> {
+    match req.query_param(key) {
+        None => Ok(default),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" | "yes" | "t" | "y" => Ok(true),
+            "false" | "0" | "off" | "no" | "f" | "n" => Ok(false),
+            _ => Err(unprocessable(&format!("{key} must be a boolean"))),
+        },
+    }
+}
+
+/// Python 真值判定（用于 `node_id and data` / strategy 文案）。
+fn python_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None => false,
+        Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// 请求属性（保留原始 `type` 字符串以回显 register 响应，对齐 Python `req.attributes`）。
+struct RequestAttribute {
+    name: String,
+    raw_type: String,
+    required: bool,
+    indexed: bool,
+    description: String,
+    default: Value,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    enum_values: Option<Vec<String>>,
+}
+
+impl RequestAttribute {
+    /// register 响应的回显形状（Pydantic `AttributeDefModel` 全字段）。
+    fn to_echo_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("name".to_string(), Value::String(self.name.clone()));
+        m.insert("type".to_string(), Value::String(self.raw_type.clone()));
+        m.insert("required".to_string(), Value::Bool(self.required));
+        m.insert("indexed".to_string(), Value::Bool(self.indexed));
+        m.insert(
+            "description".to_string(),
+            Value::String(self.description.clone()),
+        );
+        m.insert("default".to_string(), self.default.clone());
+        m.insert("min_value".to_string(), opt_f64_json(self.min_value));
+        m.insert("max_value".to_string(), opt_f64_json(self.max_value));
+        m.insert(
+            "enum_values".to_string(),
+            match &self.enum_values {
+                Some(v) => Value::Array(v.iter().cloned().map(Value::String).collect()),
+                None => Value::Null,
+            },
+        );
+        Value::Object(m)
+    }
+
+    /// 入库形状：`type` 归一（未知枚举值 → `"string"`，对齐 `AttrType(...) else STRING`）。
+    fn to_def(&self) -> crate::ontology::AttributeDef {
+        crate::ontology::AttributeDef {
+            name: self.name.clone(),
+            ty: normalize_attr_type(&self.raw_type),
+            required: self.required,
+            indexed: self.indexed,
+            description: self.description.clone(),
+            default: self.default.clone(),
+            min_value: self.min_value,
+            max_value: self.max_value,
+            enum_values: self.enum_values.clone(),
+        }
+    }
+}
+
+fn opt_f64_json(v: Option<f64>) -> Value {
+    match v {
+        Some(x) => serde_json::Number::from_f64(x)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/// 解析单个属性定义（`AttributeDefModel`；缺 `name` / 类型错 → 422）。
+fn parse_attribute_req(v: &Value) -> Result<RequestAttribute, HttpResponse> {
+    let map = v
+        .as_object()
+        .ok_or_else(|| unprocessable("attributes items must be objects"))?;
+    let name = need_str_field(map, "name")?;
+    let raw_type = opt_str_field(map, "type", "string")?;
+    let required = opt_bool_field(map, "required", false)?;
+    let indexed = opt_bool_field(map, "indexed", false)?;
+    let description = opt_str_field(map, "description", "")?;
+    let default = map.get("default").cloned().unwrap_or(Value::Null);
+    let min_value = opt_nullable_f64_field(map, "min_value")?;
+    let max_value = opt_nullable_f64_field(map, "max_value")?;
+    let enum_values = opt_nullable_str_array_field(map, "enum_values")?;
+    Ok(RequestAttribute {
+        name,
+        raw_type,
+        required,
+        indexed,
+        description,
+        default,
+        min_value,
+        max_value,
+        enum_values,
+    })
+}
+
+/// `EntityTypeDef` → 响应 JSON（list/get 形状：`type` 为归一后的字符串）。
+fn entity_type_item_json(t: &EntityTypeDef) -> Value {
+    let attrs: Vec<Value> = t
+        .attributes
+        .iter()
+        .map(|a| {
+            let mut m = serde_json::Map::new();
+            m.insert("name".to_string(), Value::String(a.name.clone()));
+            m.insert("type".to_string(), Value::String(a.ty.clone()));
+            m.insert("required".to_string(), Value::Bool(a.required));
+            m.insert("indexed".to_string(), Value::Bool(a.indexed));
+            m.insert(
+                "description".to_string(),
+                Value::String(a.description.clone()),
+            );
+            m.insert("default".to_string(), Value::Null);
+            m.insert("min_value".to_string(), Value::Null);
+            m.insert("max_value".to_string(), Value::Null);
+            m.insert("enum_values".to_string(), Value::Null);
+            Value::Object(m)
+        })
+        .collect();
+    let mut m = serde_json::Map::new();
+    m.insert("name".to_string(), Value::String(t.name.clone()));
+    m.insert(
+        "description".to_string(),
+        Value::String(t.description.clone()),
+    );
+    m.insert(
+        "parent".to_string(),
+        t.parent.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    m.insert("attributes".to_string(), Value::Array(attrs));
+    Value::Object(m)
+}
+
+/// `EdgeTypeDef` → 响应 JSON（对齐 Python `EdgeTypeDefModel`：`attributes` 恒为 `[]`，
+/// 不回显请求里的 attributes —— register/list/get 均同，孔明返修裁定 B1）。
+fn edge_type_item_json(e: &EdgeTypeDef) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("name".to_string(), Value::String(e.name.clone()));
+    m.insert(
+        "description".to_string(),
+        Value::String(e.description.clone()),
+    );
+    m.insert(
+        "source_types".to_string(),
+        Value::Array(e.source_types.iter().cloned().map(Value::String).collect()),
+    );
+    m.insert(
+        "target_types".to_string(),
+        Value::Array(e.target_types.iter().cloned().map(Value::String).collect()),
+    );
+    m.insert("attributes".to_string(), Value::Array(Vec::new()));
+    m.insert("symmetry".to_string(), Value::Bool(e.symmetry));
+    Value::Object(m)
+}
+
+/// `{"deleted":bool,"name":str}`。
+fn deleted_json(deleted: bool, name: &str) -> HttpResponse {
+    let mut m = serde_json::Map::new();
+    m.insert("deleted".to_string(), Value::Bool(deleted));
+    m.insert("name".to_string(), Value::String(name.to_string()));
+    HttpResponse::json(200, Value::Object(m).to_string())
+}
+
+/// POST /ontology/types（A1）
+pub fn ontology_register_entity_type(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let name = match need_str_field(&map, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let description = match opt_str_field(&map, "description", "") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let parent = match opt_nullable_str_field(&map, "parent") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let attrs_val = match opt_array_field(&map, "attributes") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut req_attrs: Vec<RequestAttribute> = Vec::with_capacity(attrs_val.len());
+    for v in &attrs_val {
+        match parse_attribute_req(v) {
+            Ok(a) => req_attrs.push(a),
+            Err(r) => return r,
+        }
+    }
+    let def = EntityTypeDef {
+        name: name.clone(),
+        description: description.clone(),
+        parent: parent.clone(),
+        attributes: req_attrs.iter().map(RequestAttribute::to_def).collect(),
+    };
+    match ctx.ontology.register_entity_type(def) {
+        Err(msg) => bad_request(&msg),
+        Ok(()) => {
+            let mut m = serde_json::Map::new();
+            m.insert("name".to_string(), Value::String(name));
+            m.insert("description".to_string(), Value::String(description));
+            m.insert(
+                "parent".to_string(),
+                parent.map(Value::String).unwrap_or(Value::Null),
+            );
+            m.insert(
+                "attributes".to_string(),
+                Value::Array(
+                    req_attrs
+                        .iter()
+                        .map(RequestAttribute::to_echo_json)
+                        .collect(),
+                ),
+            );
+            HttpResponse::json(200, Value::Object(m).to_string())
+        }
+    }
+}
+
+/// GET /ontology/types（A2）
+pub fn ontology_list_entity_types(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let items: Vec<Value> = ctx
+        .ontology
+        .list_entity_types()
+        .iter()
+        .map(entity_type_item_json)
+        .collect();
+    let total = items.len();
+    let mut m = serde_json::Map::new();
+    m.insert("entity_types".to_string(), Value::Array(items));
+    m.insert("total".to_string(), Value::from(total));
+    HttpResponse::json(200, Value::Object(m).to_string())
+}
+
+/// GET /ontology/types/{name}（A3）
+pub fn ontology_get_entity_type(name: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.ontology.get_entity_type(name) {
+        Some(t) => HttpResponse::json(200, entity_type_item_json(&t).to_string()),
+        None => not_found(&format!("Entity type '{name}' not found")),
+    }
+}
+
+/// DELETE /ontology/types/{name}（A4）
+pub fn ontology_delete_entity_type(name: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.ontology.delete_entity_type(name) {
+        Err(msg) => bad_request(&msg),
+        Ok(deleted) => deleted_json(deleted, name),
+    }
+}
+
+/// POST /ontology/edges（A5）
+pub fn ontology_register_edge_type(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let name = match need_str_field(&map, "name") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let description = match opt_str_field(&map, "description", "") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let source_types = match opt_str_array_field(&map, "source_types") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let target_types = match opt_str_array_field(&map, "target_types") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let symmetry = match opt_bool_field(&map, "symmetry", false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let attrs_val = match opt_array_field(&map, "attributes") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut attrs: Vec<EdgeAttributeDef> = Vec::with_capacity(attrs_val.len());
+    for v in &attrs_val {
+        let a = match v.as_object() {
+            Some(m) => m,
+            None => return unprocessable("attributes items must be objects"),
+        };
+        let aname = match need_str_field(a, "name") {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let atype = match opt_str_field(a, "type", "string") {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let arequired = match opt_bool_field(a, "required", false) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let adesc = match opt_str_field(a, "description", "") {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        attrs.push(EdgeAttributeDef {
+            name: aname,
+            ty: normalize_attr_type(&atype),
+            required: arequired,
+            description: adesc,
+        });
+    }
+    let def = EdgeTypeDef {
+        name: name.clone(),
+        description: description.clone(),
+        source_types: source_types.clone(),
+        target_types: target_types.clone(),
+        attributes: attrs,
+        symmetry,
+    };
+    match ctx.ontology.register_edge_type(def) {
+        Err(msg) => bad_request(&msg),
+        Ok(()) => HttpResponse::json(
+            200,
+            edge_type_item_json(&EdgeTypeDef {
+                name,
+                description,
+                source_types,
+                target_types,
+                attributes: Vec::new(),
+                symmetry,
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// GET /ontology/edges（A6）
+pub fn ontology_list_edge_types(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let items: Vec<Value> = ctx
+        .ontology
+        .list_edge_types()
+        .iter()
+        .map(edge_type_item_json)
+        .collect();
+    let total = items.len();
+    let mut m = serde_json::Map::new();
+    m.insert("edge_types".to_string(), Value::Array(items));
+    m.insert("total".to_string(), Value::from(total));
+    HttpResponse::json(200, Value::Object(m).to_string())
+}
+
+/// GET /ontology/edges/{name}（A7）
+pub fn ontology_get_edge_type(name: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.ontology.get_edge_type(name) {
+        Some(e) => HttpResponse::json(200, edge_type_item_json(&e).to_string()),
+        None => not_found(&format!("Edge type '{name}' not found")),
+    }
+}
+
+/// DELETE /ontology/edges/{name}（A8）
+pub fn ontology_delete_edge_type(name: &str, ctx: &crate::AppContext) -> HttpResponse {
+    deleted_json(ctx.ontology.delete_edge_type(name), name)
+}
+
+/// GET /ontology/stats（A9）
+pub fn ontology_stats(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let (entity_type_count, edge_type_count) = ctx.ontology.stats();
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"entity_type_count\":{entity_type_count},\"edge_type_count\":{edge_type_count},\"baseline_loaded\":true}}"
+        ),
+    )
+}
+
+/// POST /ontology/discover（B1）
+pub fn ontology_discover(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    unavailable("Entity discovery not supported by backend")
+}
+
+/// POST /ontology/discover/apply（B2）
+pub fn ontology_discover_apply(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    unavailable("Entity discovery not supported by backend")
+}
+
+/// GET /ontology/export（B3）：`format ∉ {turtle,ttl}` → 400，否则 503。
+pub fn ontology_export(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    let format = req.query_param("format").unwrap_or("turtle");
+    let lower = format.to_ascii_lowercase();
+    if lower != "turtle" && lower != "ttl" {
+        return bad_request(&format!("Unsupported format '{format}', only turtle"));
+    }
+    unavailable("OWL export not implemented")
+}
+
+/// 校验 `other_ontology` 的结构（复刻 Python `_ontology_from_dict` 的 KeyError/TypeError/ValueError）。
+fn validate_other_ontology(other: &Value) -> Result<(), String> {
+    let obj = other
+        .as_object()
+        .ok_or_else(|| "other_ontology must be an object".to_string())?;
+    let reg = crate::ontology::OntologyRegistry::default();
+    if let Some(et) = obj.get("entity_types") {
+        let arr = et
+            .as_array()
+            .ok_or_else(|| "entity_types must be a list".to_string())?;
+        for t in arr {
+            let t_obj = t
+                .as_object()
+                .ok_or_else(|| "entity type must be a mapping".to_string())?;
+            let name = t_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "'name'".to_string())?;
+            let description = match t_obj.get("description") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err("description must be a string".to_string()),
+            };
+            let parent = match t_obj.get("parent") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err("parent must be a string".to_string()),
+            };
+            let mut attrs = Vec::new();
+            if let Some(a) = t_obj.get("attributes") {
+                let a_arr = a
+                    .as_array()
+                    .ok_or_else(|| "attributes must be a list".to_string())?;
+                for item in a_arr {
+                    let a_obj = item
+                        .as_object()
+                        .ok_or_else(|| "attribute must be a mapping".to_string())?;
+                    let aname = a_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "'name'".to_string())?;
+                    let atype = match a_obj.get("type") {
+                        None | Some(Value::Null) => "string",
+                        Some(Value::String(s)) => s.as_str(),
+                        Some(_) => return Err("attribute type must be a string".to_string()),
+                    };
+                    attrs.push(crate::ontology::AttributeDef {
+                        name: aname.to_string(),
+                        ty: normalize_attr_type(atype),
+                        required: false,
+                        indexed: false,
+                        description: String::new(),
+                        default: Value::Null,
+                        min_value: None,
+                        max_value: None,
+                        enum_values: None,
+                    });
+                }
+            }
+            reg.register_entity_type(EntityTypeDef {
+                name: name.to_string(),
+                description,
+                parent,
+                attributes: attrs,
+            })?;
+        }
+    }
+    if let Some(et) = obj.get("edge_types") {
+        let arr = et
+            .as_array()
+            .ok_or_else(|| "edge_types must be a list".to_string())?;
+        for e in arr {
+            let e_obj = e
+                .as_object()
+                .ok_or_else(|| "edge type must be a mapping".to_string())?;
+            let name = e_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "'name'".to_string())?;
+            let description = match e_obj.get("description") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err("description must be a string".to_string()),
+            };
+            let mut source_types = Vec::new();
+            if let Some(st) = e_obj.get("source_types") {
+                let arr = st
+                    .as_array()
+                    .ok_or_else(|| "source_types must be a list".to_string())?;
+                for item in arr {
+                    source_types.push(
+                        item.as_str()
+                            .ok_or_else(|| "source_types items must be strings".to_string())?
+                            .to_string(),
+                    );
+                }
+            }
+            let mut target_types = Vec::new();
+            if let Some(tt) = e_obj.get("target_types") {
+                let arr = tt
+                    .as_array()
+                    .ok_or_else(|| "target_types must be a list".to_string())?;
+                for item in arr {
+                    target_types.push(
+                        item.as_str()
+                            .ok_or_else(|| "target_types items must be strings".to_string())?
+                            .to_string(),
+                    );
+                }
+            }
+            reg.register_edge_type(EdgeTypeDef {
+                name: name.to_string(),
+                description,
+                source_types,
+                target_types,
+                attributes: Vec::new(),
+                symmetry: false,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// POST /ontology/match（B4）：`other_ontology` 坏 → 400；`max_types ∉ 1..=1000` → 422；其余 503。
+pub fn ontology_match(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let other = match map.get("other_ontology") {
+        Some(v) if v.is_object() => v.clone(),
+        _ => return unprocessable("other_ontology field required and must be an object"),
+    };
+    if let Err(r) = opt_int_range_field(&map, "max_types", 100, 1, 1000) {
+        return r;
+    }
+    if let Err(e) = validate_other_ontology(&other) {
+        return bad_request(&format!("Invalid other_ontology: {e}"));
+    }
+    unavailable("Ontology matcher not implemented")
+}
+
+/// POST /ontology/relations/extract（B5）：`text` 缺/空/非字符串 → 422；其余 503。
+pub fn ontology_relations_extract(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match map.get("text") {
+        Some(Value::String(s)) if !s.is_empty() => {}
+        _ => return unprocessable("text field required and must be a non-empty string"),
+    }
+    unavailable("Relation extractor not implemented")
+}
+
+/// POST /ontology/evolve（B6）：schema 校验后 503。
+pub fn ontology_evolve(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    if let Err(r) = opt_nullable_str_array_field(&map, "episode_ids") {
+        return r;
+    }
+    if let Err(r) = opt_nullable_str_array_field(&map, "entity_ids") {
+        return r;
+    }
+    if let Err(r) = opt_bool_field(&map, "dry_run", false) {
+        return r;
+    }
+    unavailable("Schema evolution not supported by backend")
+}
+
+/// GET /ontology/entity/{entity_id}/attributes（B7）
+pub fn ontology_entity_attributes(
+    _entity_id: &str,
+    _req: &HttpRequest,
+    _ctx: &crate::AppContext,
+) -> HttpResponse {
+    unavailable("Not supported by backend")
+}
+
+/// GET /communities（B8）：`limit 1..=500`（默认 50）、`offset ≥ 0`（默认 0）→ 校验后 503。
+pub fn communities_list(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    if let Err(r) = query_int_range(req, "limit", 50, 1, 500) {
+        return r;
+    }
+    if let Err(r) = query_int_range(req, "offset", 0, 0, i64::MAX) {
+        return r;
+    }
+    unavailable("GraphLite store not available")
+}
+
+/// GET /communities/{community_id}（B9）
+pub fn community_get(
+    _community_id: &str,
+    _req: &HttpRequest,
+    _ctx: &crate::AppContext,
+) -> HttpResponse {
+    unavailable("GraphLite store not available")
+}
+
+/// POST /hyperedges（B10）：`type` 枚举 / `member_ids` ≥ 2 / 可选字段类型校验后 503。
+pub fn hyperedges_create(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let ty = match need_str_field(&map, "type") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !matches!(ty.as_str(), "episode" | "semantic" | "temporal") {
+        return unprocessable("type must be one of: episode, semantic, temporal");
+    }
+    let member_ids = match map.get("member_ids") {
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    _ => return unprocessable("member_ids items must be strings"),
+                }
+            }
+            out
+        }
+        _ => return unprocessable("member_ids field required and must be an array"),
+    };
+    if member_ids.len() < 2 {
+        return unprocessable("Hyperedge must have at least 2 member nodes");
+    }
+    match map.get("metadata") {
+        None | Some(Value::Null) | Some(Value::Object(_)) => {}
+        _ => return unprocessable("metadata must be an object"),
+    }
+    if let Err(r) = opt_nullable_str_field(&map, "topic") {
+        return r;
+    }
+    if let Err(r) = opt_nullable_str_field(&map, "conclusion") {
+        return r;
+    }
+    if let Err(r) = opt_nullable_f64_field(&map, "start_time") {
+        return r;
+    }
+    if let Err(r) = opt_nullable_f64_field(&map, "end_time") {
+        return r;
+    }
+    unavailable("Hyperedge manager not available")
+}
+
+/// GET /hyperedges/{hyperedge_id}（B11）
+pub fn hyperedge_get(
+    _hyperedge_id: &str,
+    _req: &HttpRequest,
+    _ctx: &crate::AppContext,
+) -> HttpResponse {
+    unavailable("Hyperedge manager not available")
+}
+
+/// GET /hyperedges（B12）：`limit 1..=500`（默认 50）→ 校验后 503。
+pub fn hyperedges_list(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    if let Err(r) = query_int_range(req, "limit", 50, 1, 500) {
+        return r;
+    }
+    unavailable("Hyperedge system not available")
+}
+
+/// GET /hyperedges/by-node/{node_id}（B13）
+pub fn hyperedges_by_node(
+    _node_id: &str,
+    _req: &HttpRequest,
+    _ctx: &crate::AppContext,
+) -> HttpResponse {
+    unavailable("HyperedgeManager not available")
+}
+
+/// GET /nodes/{node_id}/hyperedges（B14）
+pub fn node_hyperedges(
+    _node_id: &str,
+    _req: &HttpRequest,
+    _ctx: &crate::AppContext,
+) -> HttpResponse {
+    unavailable("Hyperedge manager not available")
+}
+
+/// GET /conflicts（B15）：`limit 1..=500`、`include_resolved` bool → 校验后 503。
+pub fn conflicts_list(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    if let Err(r) = query_int_range(req, "limit", 50, 1, 500) {
+        return r;
+    }
+    if let Err(r) = query_bool(req, "include_resolved", false) {
+        return r;
+    }
+    unavailable("GraphLite store not available")
+}
+
+/// POST /conflicts/{conflict_id}/resolve（B16）
+pub fn conflict_resolve(
+    _conflict_id: &str,
+    _req: &HttpRequest,
+    _ctx: &crate::AppContext,
+) -> HttpResponse {
+    unavailable("GraphLite store not available")
+}
+
+/// POST /conflicts/resolve-all（B17）
+pub fn conflicts_resolve_all(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    unavailable("GraphLite store not available")
+}
+
+/// POST /conflicts/reconcile（B18）：`node_id`/`data` → 400；`strategy` 枚举 → 400；其余 503。
+pub fn conflicts_reconcile(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    let map = match body_object(req) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    if !python_truthy(map.get("node_id")) || !python_truthy(map.get("data")) {
+        return bad_request("node_id and data are required");
+    }
+    let default_strategy = Value::String("lww".to_string());
+    let strategy_val = map.get("strategy").unwrap_or(&default_strategy);
+    let ok = matches!(
+        strategy_val,
+        Value::String(s) if matches!(s.as_str(), "lww" | "merge" | "additive")
+    );
+    if !ok {
+        let shown = match strategy_val {
+            Value::String(s) => s.clone(),
+            Value::Null => "None".to_string(),
+            Value::Bool(true) => "True".to_string(),
+            Value::Bool(false) => "False".to_string(),
+            other => other.to_string(),
+        };
+        return bad_request(&format!(
+            "Unknown strategy '{shown}'. Use one of: lww, merge, additive"
+        ));
+    }
+    unavailable("Write reconciler not available")
+}
+
+/// GET /conflicts/reconcile/log（B′19）：`limit 1..=1000`（默认 50）→ 200 空五键。
+pub fn conflicts_reconcile_log(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    if let Err(r) = query_int_range(req, "limit", 50, 1, 1000) {
+        return r;
+    }
+    HttpResponse::json(
+        200,
+        "{\"reconciler_log\":[],\"reconciler_stats\":{},\"tx_manager_log\":[],\"total_reconciler\":0,\"total_tx_manager\":0}",
+    )
+}

@@ -118,10 +118,11 @@ fn auth_tokens_env_injection() {
 #[test]
 fn dev_mode_env_bypasses_auth_in_handle() {
     // DEV_MODE=TRUE → 无 token 直达 Router（占位 501 而非 401）
+    // R7-23 后 /communities 已实现，改用仍占位的 /evidence/stats 作样本。
     let cfg = build_http_config(&env_of(&[("DEV_MODE", "TRUE")]));
     let ctx = build_context(&cfg);
     let resp = shm_http::handle(
-        shm_http::HttpRequest::new("GET", "/communities"),
+        shm_http::HttpRequest::new("GET", "/evidence/stats"),
         &cfg,
         &ctx,
     );
@@ -131,7 +132,7 @@ fn dev_mode_env_bypasses_auth_in_handle() {
     let cfg = build_http_config(&BTreeMap::new());
     let ctx = build_context(&cfg);
     let resp = shm_http::handle(
-        shm_http::HttpRequest::new("GET", "/communities"),
+        shm_http::HttpRequest::new("GET", "/evidence/stats"),
         &cfg,
         &ctx,
     );
@@ -357,10 +358,10 @@ fn full_chain_over_port_zero_loopback() {
         "content-length must match body: {head:?}"
     );
 
-    // 3) admin token + 占位路由 → 501
+    // 3) admin token + 占位路由 → 501（R7-23 后 /communities 已实现，改用仍占位的 /evidence/stats）
     let resp = roundtrip(
         addr,
-        "GET /communities HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
+        "GET /evidence/stats HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
     );
     assert!(
         resp.starts_with("HTTP/1.1 501 Not Implemented\r\n"),
@@ -468,6 +469,53 @@ fn query_flows_end_to_end_to_working_memory_handler() {
         body.contains("\"content\":\"q2\"") && !body.contains("\"content\":\"q1\""),
         "limit=1 via query string must return the newest item only: {body}"
     );
+
+    flag.store(true, Ordering::SeqCst);
+    join.join().expect("server thread joins");
+}
+
+/// R7-23 全链路：4 类 query 参数（`limit`/`offset`/`format`/`include_resolved`）经
+/// `parse_request` → `handle` 到达新 handler（422 域校验 / 400 格式校验 / 503 诚实占位）。
+#[test]
+fn r7_query_params_flow_end_to_end() {
+    let mut cfg = shm_http::HttpConfig::default();
+    cfg.auth.dev_mode = true; // 免 token（本测试只验 query 通道）
+    let (addr, flag, join) = spawn_server(cfg);
+
+    let cases = [
+        ("GET /communities?limit=0 HTTP/1.1", "HTTP/1.1 422"),
+        ("GET /communities?offset=-1 HTTP/1.1", "HTTP/1.1 422"),
+        (
+            "GET /communities?limit=50&offset=0 HTTP/1.1",
+            "HTTP/1.1 503",
+        ),
+        (
+            "GET /conflicts?include_resolved=notabool HTTP/1.1",
+            "HTTP/1.1 422",
+        ),
+        (
+            "GET /conflicts?include_resolved=true HTTP/1.1",
+            "HTTP/1.1 503",
+        ),
+        ("GET /ontology/export?format=owl HTTP/1.1", "HTTP/1.1 400"),
+        (
+            "GET /ontology/export?format=turtle HTTP/1.1",
+            "HTTP/1.1 503",
+        ),
+        (
+            "GET /conflicts/reconcile/log?limit=1001 HTTP/1.1",
+            "HTTP/1.1 422",
+        ),
+        (
+            "GET /conflicts/reconcile/log?limit=50 HTTP/1.1",
+            "HTTP/1.1 200",
+        ),
+    ];
+    for (line, want) in cases {
+        let raw = format!("{line}\r\nHost: x\r\n\r\n");
+        let resp = roundtrip(addr, &raw);
+        assert!(resp.starts_with(want), "{line}: want {want}, got {resp:?}");
+    }
 
     flag.store(true, Ordering::SeqCst);
     join.join().expect("server thread joins");

@@ -199,6 +199,7 @@ fn run_real_shadow() -> ShadowReport {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     };
 
     let mut matched = 0usize;

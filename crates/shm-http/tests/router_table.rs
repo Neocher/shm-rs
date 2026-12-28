@@ -30,6 +30,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     }
 }
 
@@ -46,6 +47,7 @@ fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     }
 }
 
@@ -201,7 +203,7 @@ fn dev_mode_skips_auth_and_rate_limit() {
 
     // dev_mode 也跳过限流：max=2 时连打 5 次占位路由仍全是 501（无 429）
     for i in 0..5 {
-        let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
+        let resp = handle(HttpRequest::new("GET", "/evidence/stats"), &cfg, &ctx);
         assert_eq!(resp.status, 501, "call {i}: dev_mode must skip rate limit");
     }
 }
@@ -258,7 +260,7 @@ fn readonly_token_get_is_allowed() {
 
     // 占位路由 → 501（说明通过了 auth 与 scope 校验，而非 403/401）
     let resp = handle(
-        HttpRequest::new("GET", "/communities").header("Authorization", "Bearer ro"),
+        HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer ro"),
         &cfg,
         &ctx,
     );
@@ -296,7 +298,8 @@ fn rate_limit_429_retry_after_and_window_recovery() {
     };
     let ctx = make_ctx(clock, rl);
 
-    let req = || HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret");
+    let req =
+        || HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer secret");
 
     // max 次 → 放行到 Router（占位 501）
     for i in 0..3 {
@@ -439,16 +442,45 @@ fn routes_table_equals_golden_exactly() {
         ("DELETE", "/sessions/{session_id}/working-memory"),
         ("GET", "/ontology/entity/{entity_id}/relations"),
         ("GET", "/ontology/entity/{entity_id}/relations/neighbors"),
+        // R7-23: 28 条（ontology 16 + communities 2 + hyperedges 5 + conflicts 5）
+        ("GET", "/communities"),
+        ("GET", "/communities/{community_id}"),
+        ("GET", "/conflicts"),
+        ("POST", "/conflicts/{conflict_id}/resolve"),
+        ("POST", "/conflicts/resolve-all"),
+        ("POST", "/conflicts/reconcile"),
+        ("GET", "/conflicts/reconcile/log"),
+        ("POST", "/hyperedges"),
+        ("GET", "/hyperedges/{hyperedge_id}"),
+        ("GET", "/nodes/{node_id}/hyperedges"),
+        ("GET", "/hyperedges"),
+        ("GET", "/hyperedges/by-node/{node_id}"),
+        ("POST", "/ontology/types"),
+        ("GET", "/ontology/types"),
+        ("GET", "/ontology/types/{name}"),
+        ("DELETE", "/ontology/types/{name}"),
+        ("POST", "/ontology/edges"),
+        ("GET", "/ontology/edges"),
+        ("GET", "/ontology/edges/{name}"),
+        ("DELETE", "/ontology/edges/{name}"),
+        ("GET", "/ontology/stats"),
+        ("POST", "/ontology/discover"),
+        ("POST", "/ontology/discover/apply"),
+        ("GET", "/ontology/export"),
+        ("POST", "/ontology/match"),
+        ("POST", "/ontology/relations/extract"),
+        ("POST", "/ontology/evolve"),
+        ("GET", "/ontology/entity/{entity_id}/attributes"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 29);
+    assert_eq!(implemented.len(), 57);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        38,
-        "the other 38 routes must be Placeholder"
+        10,
+        "the other 10 routes must be Placeholder"
     );
 }
 
@@ -461,15 +493,89 @@ fn placeholder_routes_return_501() {
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
 
+    // R7-23 后仅剩 10 条占位（R7 之前用 /communities、/hyperedges、/ontology/evolve 作样本）
     for req in [
-        HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret"),
-        HttpRequest::new("GET", "/hyperedges").header("Authorization", "Bearer secret"),
-        HttpRequest::new("POST", "/ontology/evolve").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer secret"),
+        HttpRequest::new("POST", "/index/rebuild").header("Authorization", "Bearer secret"),
+        HttpRequest::new("POST", "/conceptual/analyze").header("Authorization", "Bearer secret"),
     ] {
         let path = req.path.clone();
         let resp = handle(req, &cfg, &ctx);
         assert_eq!(resp.status, 501, "{path}: {}", resp.body);
         assert_eq!(resp.body, "{\"detail\":\"Not Implemented\"}", "{path}");
+    }
+}
+
+// ------------------------------------------------------------------ R7-23 回归闸：57 条 Implemented 逐条可达
+
+#[test]
+fn r7_routes_are_dispatched_not_placeholder() {
+    let c = Rc::new(FixedClock::new(0));
+    let clock: Rc<dyn Clock> = c.clone();
+    let cfg = admin_cfg();
+    let ctx = make_ctx(clock, default_rl());
+
+    // 28 条 R7 路由 × 各一条合法请求：均不得返回 501（Placeholder）或 404（未命中）
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("POST", "/ontology/types", r#"{"name":"GateType"}"#),
+        ("GET", "/ontology/types", ""),
+        ("GET", "/ontology/types/Person", ""),
+        ("DELETE", "/ontology/types/GateMissing", ""),
+        ("POST", "/ontology/edges", r#"{"name":"GateEdge"}"#),
+        ("GET", "/ontology/edges", ""),
+        ("GET", "/ontology/edges/FOLLOWS", ""),
+        ("DELETE", "/ontology/edges/GateMissing", ""),
+        ("GET", "/ontology/stats", ""),
+        ("GET", "/communities", ""),
+        ("GET", "/communities/c-1", ""),
+        (
+            "POST",
+            "/hyperedges",
+            r#"{"type":"episode","member_ids":["a","b"]}"#,
+        ),
+        ("GET", "/hyperedges/h-1", ""),
+        ("GET", "/hyperedges", ""),
+        ("GET", "/hyperedges/by-node/n-1", ""),
+        ("GET", "/nodes/n-1/hyperedges", ""),
+        ("GET", "/conflicts", ""),
+        ("POST", "/conflicts/c-1/resolve", ""),
+        ("POST", "/conflicts/resolve-all", ""),
+        (
+            "POST",
+            "/conflicts/reconcile",
+            r#"{"node_id":"n","data":{"a":1}}"#,
+        ),
+        ("GET", "/conflicts/reconcile/log", ""),
+        ("POST", "/ontology/discover", ""),
+        ("POST", "/ontology/discover/apply", ""),
+        ("GET", "/ontology/export", ""),
+        ("POST", "/ontology/match", r#"{"other_ontology":{}}"#),
+        ("POST", "/ontology/relations/extract", r#"{"text":"hi"}"#),
+        ("POST", "/ontology/evolve", "{}"),
+        ("GET", "/ontology/entity/e-1/attributes", ""),
+    ];
+    assert_eq!(cases.len(), 28);
+    for (method, path, body) in cases {
+        let mut req = HttpRequest::new(method, path).header("Authorization", "Bearer secret");
+        if !body.is_empty() {
+            req = req.json(body);
+        }
+        let resp = handle(req, &cfg, &ctx);
+        assert_ne!(
+            resp.status, 501,
+            "{method} {path} still Placeholder: {}",
+            resp.body
+        );
+        assert_ne!(
+            resp.status, 404,
+            "{method} {path} not matched/not found: {}",
+            resp.body
+        );
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/json"),
+            "{method} {path}"
+        );
     }
 }
 

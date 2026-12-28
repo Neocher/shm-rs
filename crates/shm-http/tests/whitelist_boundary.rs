@@ -46,6 +46,7 @@ fn call(body: &Value) -> (u16, String) {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     };
     let req = HttpRequest::new("POST", "/query")
         .json(&body.to_string())

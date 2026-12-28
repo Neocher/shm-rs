@@ -106,6 +106,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     }
 }
 

@@ -35,6 +35,7 @@ fn make_ctx(clock: Rc<dyn Clock>) -> AppContext {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     }
 }
 
@@ -424,9 +425,9 @@ fn protected_route_with_wrong_token_still_401_control() {
     let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
     assert_eq!(resp.status, 401);
 
-    // 正确 token → 走 Router（占位 501，不是 401）
+    // 正确 token → 走 Router（占位 501，不是 401；R7-23 后 /communities 已实现，改用仍占位的 /evidence/stats）
     let resp = handle(
-        HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer secret"),
         &cfg,
         &ctx,
     );

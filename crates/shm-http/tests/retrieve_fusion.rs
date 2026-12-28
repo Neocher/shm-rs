@@ -45,6 +45,7 @@ fn ctx_with(retrieval: Box<dyn RetrievalBackend>) -> AppContext {
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
     }
 }
 
