@@ -20,7 +20,9 @@ use shm_retrieval::{
     ExpansionChannelFn, FusedItem, FusionWeights, IdentityReranker, Reranker, RetrievePipeline,
     run_retrieve_pipeline,
 };
-use shm_store::IndexError;
+use shm_store::{
+    EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
+};
 
 pub mod embed;
 pub mod handlers;
@@ -53,9 +55,149 @@ pub use whitelist::{QueryBlock, validate_readonly_query};
 pub use working_memory::{MemoryItem, WORKING_MEMORY_MAX, WorkingMemory};
 pub use writer::{OverGraphWriterBackend, WriterOptions};
 
+/// 实体关系槽位（`/ontology/entity/{id}/relations` 的 `{pred: {dst: slot}}` 内层值）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityRelationSlot {
+    /// 固化 REL 边 props `confidence`（缺失/非数值 → 0.0）。
+    pub confidence: f64,
+    /// 入边标记：`Some("in")` = 槽位由入边填充；出边 `None`（不写 `direction` 键）。
+    pub direction: Option<String>,
+}
+
+/// 实体关系映射 `{predicate: {dst_id: slot}}`（对齐 Python `get_entity_relations` 固化子集）。
+pub type EntityRelations = BTreeMap<String, BTreeMap<String, EntityRelationSlot>>;
+
+/// 1 跳谓词邻居（`/relations/neighbors` 的 `neighbors[]` 元素）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelNeighbor {
+    pub dst_id: String,
+    pub predicate: String,
+    pub confidence: f64,
+}
+
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
 pub trait StoreBackend {
     fn node_exists(&self, id: &str) -> bool;
+
+    /// 读实体关系（R5-03 `/relations`）：固化 REL 边子集 `{pred: {dst: slot}}`。
+    ///
+    /// `None` = 后端不支持 → handler 返 503 `{"detail":"Not supported by backend"}`（P3）。
+    fn get_entity_relations(&self, _id: &str) -> Option<EntityRelations> {
+        None
+    }
+
+    /// 读实体 1 跳谓词邻居（R5-03 `/relations/neighbors`，只出边；`predicates: None` = 不过滤）。
+    ///
+    /// `None` = 后端不支持 → 503（P3）。
+    fn get_rel_neighbors(
+        &self,
+        _id: &str,
+        _predicates: Option<Vec<String>>,
+    ) -> Option<Vec<RelNeighbor>> {
+        None
+    }
+}
+
+/// 从 `Store` 读固化 REL 边并合并成 [`EntityRelations`]（出边先、入边后：入边覆盖同
+/// `(pred, dst)` 槽位并标 `direction="in"` —— 对齐 Python `get_entity_relations`）。
+///
+/// 参考实现：本任务不把真实 OverGraph 接进 `AppContext`（P3，留 R6/R7）。节点不存在 /
+/// 读失败 → 空映射（对齐 Python `except: pass` + 空侧车 → `200 {}`，不 404）。
+pub fn read_entity_relations<S: Store>(store: &mut S, entity_id: &str) -> EntityRelations {
+    let node = NodeRef {
+        label: NodeLabel::EntityNode,
+        key: entity_id.to_string(),
+    };
+    let mut rels: EntityRelations = BTreeMap::new();
+    for edge in read_edges(
+        store,
+        &Query::GetEdges {
+            node: node.clone(),
+            label: None,
+        },
+    ) {
+        if let Some((pred, confidence)) = rel_edge_pred_confidence(&edge) {
+            rels.entry(pred).or_default().insert(
+                edge.to.key,
+                EntityRelationSlot {
+                    confidence,
+                    direction: None,
+                },
+            );
+        }
+    }
+    for edge in read_edges(store, &Query::IncomingEdges { node, label: None }) {
+        if let Some((pred, confidence)) = rel_edge_pred_confidence(&edge) {
+            // 入边：dst = 源端点（`from`），覆盖同 (pred, dst) 槽位并标 direction="in"。
+            rels.entry(pred).or_default().insert(
+                edge.from.key,
+                EntityRelationSlot {
+                    confidence,
+                    direction: Some("in".to_string()),
+                },
+            );
+        }
+    }
+    rels
+}
+
+/// 从 `Store` 读出边 REL 边并过滤成 [`RelNeighbor`]（只出边；定序 `(dst_id, predicate)` 升序）。
+///
+/// `predicates: None` 或空切片 = 不过滤（对齐 Python `if predicates and pred not in predicates`）；
+/// 非空 = 精确匹配。`confidence` 缺失 → 0.0；`predicate` 缺失/空 → 跳过。
+pub fn read_rel_neighbors<S: Store>(
+    store: &mut S,
+    entity_id: &str,
+    predicates: Option<&[String]>,
+) -> Vec<RelNeighbor> {
+    let node = NodeRef {
+        label: NodeLabel::EntityNode,
+        key: entity_id.to_string(),
+    };
+    let mut out: Vec<RelNeighbor> = Vec::new();
+    for edge in read_edges(store, &Query::GetEdges { node, label: None }) {
+        if let Some((pred, confidence)) = rel_edge_pred_confidence(&edge) {
+            if predicates.is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| p == &pred)) {
+                continue;
+            }
+            out.push(RelNeighbor {
+                dst_id: edge.to.key,
+                predicate: pred,
+                confidence,
+            });
+        }
+    }
+    // D2：Python GQL 返回序非确定；Rust 定序 `(dst_id, predicate)` 升序（对拍两侧同排序）。
+    out.sort_by(|a, b| {
+        (a.dst_id.as_str(), a.predicate.as_str()).cmp(&(b.dst_id.as_str(), b.predicate.as_str()))
+    });
+    out
+}
+
+/// 执行一条读边 query：`Edges` 原样返回；NotFound/其他错误 → 空（对齐 Python `except`）。
+fn read_edges<S: Store>(store: &mut S, query: &Query) -> Vec<EdgeRef> {
+    match store.execute(query) {
+        Ok(QueryResult::Edges(edges)) => edges,
+        _ => Vec::new(),
+    }
+}
+
+/// 固化 REL 边 → `(predicate, confidence)`：只认 `EdgeLabel::Rel(_)` 且 `props["predicate"]`
+/// 非空字符串（对齐 Python `if not pred: continue`）；`confidence` 缺失/非数值 → 0.0。
+fn rel_edge_pred_confidence(edge: &EdgeRef) -> Option<(String, f64)> {
+    if !matches!(&edge.label, EdgeLabel::Rel(_)) {
+        return None;
+    }
+    let pred = match edge.props.get("predicate") {
+        Some(PropValue::Str(s)) if !s.is_empty() => s.clone(),
+        _ => return None,
+    };
+    let confidence = match edge.props.get("confidence") {
+        Some(PropValue::Float(f)) => *f,
+        Some(PropValue::Int(i)) => *i as f64,
+        _ => 0.0,
+    };
+    Some((pred, confidence))
 }
 
 /// `POST /memories/retrieve` top_k 缺省值（SDD-001 §2.5 `top_k_fusion=30`）。

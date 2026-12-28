@@ -10,9 +10,9 @@ use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
 use crate::whitelist::{QueryBlock, validate_readonly_query};
 use crate::{
-    DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, MediaError, MediaKind, MultimodalInput,
-    PromoteOutcome, RelationItem, RelationsOutcome, RestoreOutcome, RetrieveRequest, Strategy,
-    WriteInput, WriteResult,
+    DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, EntityRelations, MediaError, MediaKind,
+    MultimodalInput, PromoteOutcome, RelNeighbor, RelationItem, RelationsOutcome, RestoreOutcome,
+    RetrieveRequest, Strategy, WriteInput, WriteResult,
 };
 
 /// 批量 episodes 上限（P3：超限 → 422 `too many episodes (max 100)`）。
@@ -1052,6 +1052,82 @@ pub fn audit(node_id: &str, ctx: &crate::AppContext) -> HttpResponse {
         json_escape(node_id)
     );
     HttpResponse::json(200, body)
+}
+
+/// GET /ontology/entity/{entity_id}/relations（R5-03）
+///
+/// 固化 REL 边子集 `{pred: {dst: {confidence, solidified:true, direction?}}}`（D1：不读侧车）；
+/// 后端不支持 → 503 `{"detail":"Not supported by backend"}`；entity 不存在 → `200 {}`（D6，不 404）。
+pub fn entity_relations(entity_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.store.get_entity_relations(entity_id) {
+        None => unavailable("Not supported by backend"),
+        Some(rels) => HttpResponse::json(200, render_entity_relations(&rels)),
+    }
+}
+
+/// GET /ontology/entity/{entity_id}/relations/neighbors（R5-03）
+///
+/// 只出边；`predicates` 逗号分隔（`"a, b"` → `["a","b"]`；缺参/`""` → 不过滤；`"a,"` →
+/// `["a",""]`）；响应 `{"entity_id":..., "neighbors":[{dst_id,predicate,confidence}]}`。
+/// 后端不支持 → 503；entity 不存在 → `200 {"entity_id":..., "neighbors":[]}`（不 404，D6）。
+pub fn entity_relations_neighbors(
+    entity_id: &str,
+    req: &HttpRequest,
+    ctx: &crate::AppContext,
+) -> HttpResponse {
+    let predicates = parse_predicates(req);
+    match ctx.store.get_rel_neighbors(entity_id, predicates) {
+        None => unavailable("Not supported by backend"),
+        Some(neighbors) => HttpResponse::json(200, render_rel_neighbors(entity_id, &neighbors)),
+    }
+}
+
+/// `predicates` 查询参数解析（对齐 Python `ontology.py:709`）：
+/// 缺参/`""` → `None`（不过滤）；否则逐段 trim（`"a,"` → `["a",""]`，空串惰性）。
+fn parse_predicates(req: &HttpRequest) -> Option<Vec<String>> {
+    req.query_param("predicates")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(',').map(|p| p.trim().to_string()).collect())
+}
+
+/// `EntityRelations` → JSON（`solidified: true` 恒发；出边槽无 `direction` 键）。
+fn render_entity_relations(rels: &EntityRelations) -> String {
+    let mut root = serde_json::Map::new();
+    for (pred, dsts) in rels {
+        let mut dmap = serde_json::Map::new();
+        for (dst, slot) in dsts {
+            let mut smap = serde_json::Map::new();
+            smap.insert("confidence".to_string(), Value::from(slot.confidence));
+            smap.insert("solidified".to_string(), Value::Bool(true));
+            if let Some(dir) = &slot.direction {
+                smap.insert("direction".to_string(), Value::String(dir.clone()));
+            }
+            dmap.insert(dst.clone(), Value::Object(smap));
+        }
+        root.insert(pred.clone(), Value::Object(dmap));
+    }
+    Value::Object(root).to_string()
+}
+
+/// neighbor 列表 → JSON（`{"entity_id":..., "neighbors":[{dst_id,predicate,confidence}]}`）。
+fn render_rel_neighbors(entity_id: &str, neighbors: &[RelNeighbor]) -> String {
+    let arr: Vec<Value> = neighbors
+        .iter()
+        .map(|n| {
+            let mut m = serde_json::Map::new();
+            m.insert("dst_id".to_string(), Value::String(n.dst_id.clone()));
+            m.insert("predicate".to_string(), Value::String(n.predicate.clone()));
+            m.insert("confidence".to_string(), Value::from(n.confidence));
+            Value::Object(m)
+        })
+        .collect();
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "entity_id".to_string(),
+        Value::String(entity_id.to_string()),
+    );
+    root.insert("neighbors".to_string(), Value::Array(arr));
+    Value::Object(root).to_string()
 }
 
 /// POST /query

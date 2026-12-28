@@ -102,6 +102,17 @@ impl Store for InMemoryStore {
                     .collect();
                 Ok(QueryResult::Edges(out))
             }
+            Query::IncomingEdges { node, label } => {
+                // 入边：只保留 `to == node` 的边（源端点 = `from`，端点方向不混入出边）。
+                let out: Vec<EdgeRef> = inner
+                    .edges
+                    .iter()
+                    .filter(|e| e.to == *node)
+                    .filter(|e| label.as_ref().is_none_or(|l| &e.label == l))
+                    .cloned()
+                    .collect();
+                Ok(QueryResult::Edges(out))
+            }
             Query::DeleteNode { label, key } => {
                 inner.nodes.remove(&(*label, key.clone()));
                 let nref = NodeRef {

@@ -303,6 +303,45 @@ impl Store for OverGraphStore {
                 }
                 Ok(QueryResult::Edges(edges))
             }
+            Query::IncomingEdges { node, label } => {
+                // R5-03（P2）：入边 = `Direction::Incoming`；`entry.node_id` 是入边**源**端点
+                // （指向被查节点的另一端）→ 映射 `EdgeRef.from`，`EdgeRef.to = node`（对齐 Python
+                // 入边 GQL `MATCH (n)-[r]->(e) WHERE e.id = $eid` 的 `dst_id = n.id`）。
+                let node_id = resolve_node_id(db, node)?;
+                let filter = label.as_ref().map(|l| vec![l.as_str()]);
+                let opts = NeighborOptions {
+                    direction: Direction::Incoming,
+                    edge_label_filter: filter,
+                    ..Default::default()
+                };
+                let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
+                let mut edges = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let edge_label = edge_label(&entry.label)?;
+                    let from_view = db
+                        .get_node(entry.node_id)
+                        .map_err(to_store_error)?
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!("neighbor node {}", entry.node_id))
+                        })?;
+                    let from_label =
+                        node_label(from_view.labels.first().map(String::as_str).unwrap_or(""))?;
+                    let edge = db
+                        .get_edge(entry.edge_id)
+                        .map_err(to_store_error)?
+                        .ok_or_else(|| StoreError::NotFound(format!("edge {}", entry.edge_id)))?;
+                    edges.push(EdgeRef {
+                        from: NodeRef {
+                            label: from_label,
+                            key: from_view.key,
+                        },
+                        to: node.clone(),
+                        label: edge_label,
+                        props: props_from_overgraph(&edge.props),
+                    });
+                }
+                Ok(QueryResult::Edges(edges))
+            }
             Query::VectorSearch { index: _, query, k } => {
                 // P6/D6：index 忽略（OverGraph 单 DB 级 dense 索引，无命名索引）；dense_query 直传。
                 // D1：ef_search 对齐 Python 64（`DENSE_EF_SEARCH`），请求构造走共享 helper。
