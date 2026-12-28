@@ -1,0 +1,6 @@
+# 本机多 worktree 共享编译缓存：每个 TASK worktree 若各自 cargo build，
+# 会各自生成 ~4G 的 target/（根盘很快被 54 个 worktree 打满）。
+# 这里统一指向 Orca 盘的一个共享目录，所有 worktree 复用同一份依赖编译产物。
+# CI 不受影响：.github/workflows/ci.yml 用 CARGO_TARGET_DIR 环境变量覆盖回 runner 本地。
+[build]
+target-dir = "/home/user/orca/shm-rs-target"

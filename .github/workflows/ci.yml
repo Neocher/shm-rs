@@ -9,6 +9,9 @@ on:
 jobs:
   rust-verify:
     runs-on: ubuntu-latest
+    env:
+      # 覆盖本机 .cargo/config.toml 里的绝对 target-dir（指向 /home/user/orca，runner 上不存在）
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
 
