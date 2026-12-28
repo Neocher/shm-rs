@@ -332,6 +332,7 @@ fn pipeline_error_aborts_without_counting() {
         0,
         0.0,
         &*ctx.candidates,
+        ctx.store.as_ref(),
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
@@ -481,7 +482,14 @@ fn finalize_ok_saves_candidate_with_matching_dream_id() {
     );
     let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
     let run = run_dream_pipeline(0.0, &EmptyDreamDataSource, &sink).expect("8 步成功");
-    let resp = finalize_dream_run(Ok(run), &ctx.dream, 0, 0.0, &*ctx.candidates);
+    let resp = finalize_dream_run(
+        Ok(run),
+        &ctx.dream,
+        0,
+        0.0,
+        &*ctx.candidates,
+        ctx.store.as_ref(),
+    );
     assert_eq!(resp.status, 200, "{}", resp.body);
     let body: Value = serde_json::from_str(&resp.body).expect("json");
     let id = body["dream_id"].as_str().expect("dream_id");

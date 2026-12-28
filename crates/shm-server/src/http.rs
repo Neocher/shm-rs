@@ -370,12 +370,38 @@ pub fn build_context(cfg: &HttpConfig) -> AppContext {
 ///
 /// `main.rs` 用 OverGraph 三后端（store/writer/retrieval，共享同一 `Rc<RefCell<OverGraphStore>>`）；
 /// 既有 `build_context_with_dream` 保持 in-memory 语义不变（T10）。
+/// R8W-3（P2）：委托 [`build_context_with_sidecars`]，候选/evidence 用内存/空默认（既有调用方零改动）。
 pub fn build_context_with_backends(
     cfg: &HttpConfig,
     store: Box<dyn StoreBackend>,
     writer: Box<dyn WriterBackend>,
     retrieval: Box<dyn RetrievalBackend>,
     dream: shm_http::DreamShared,
+) -> AppContext {
+    build_context_with_sidecars(
+        cfg,
+        store,
+        writer,
+        retrieval,
+        dream,
+        Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        None,
+    )
+}
+
+/// 构造 `AppContext` 并注入真实后端 + 文件侧车（R8W-3，P2：新增变体，不改既有签名）。
+///
+/// `candidates` = `FileDreamCandidateStore`（`{data_dir}/dream_candidates/`）；
+/// `evidence` = `EvidenceFile::load()`（`{data_dir}/evidence_tracker.json`，缺/坏 → `None`）。
+/// audit 侧车经 `OverGraphStoreBackend::with_audit` 注入（不改 `AppContext` 结构）。
+pub fn build_context_with_sidecars(
+    cfg: &HttpConfig,
+    store: Box<dyn StoreBackend>,
+    writer: Box<dyn WriterBackend>,
+    retrieval: Box<dyn RetrievalBackend>,
+    dream: shm_http::DreamShared,
+    candidates: Box<dyn shm_http::DreamCandidateStore>,
+    evidence: Option<shm_http::EvidenceStats>,
 ) -> AppContext {
     let clock: Rc<dyn Clock> = Rc::new(SystemClock);
     AppContext {
@@ -385,9 +411,9 @@ pub fn build_context_with_backends(
         rate_limiter: RateLimiter::new(cfg.rate_limit, clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream,
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates,
         ontology: shm_http::OntologyRegistry::default(),
-        evidence: None,
+        evidence,
     }
 }
 

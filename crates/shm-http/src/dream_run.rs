@@ -197,9 +197,11 @@ pub fn dream_id(now_u: u64, run_count: u64) -> String {
 }
 
 /// 一次同步 8 步执行的结果落到 `DreamShared` 并生成 200 响应：
-/// - `Ok` → `complete(now)`（计数 +1）→ 候选落 `store` → `{dream_id, status:"ok", error:null}`；
-/// - `Err` → `abort(now)`（释放 `is_running`、不计数）→ 不写候选 → `{dream_id, status:"error",
-///   error:"pipeline_failed"}`。
+/// - `Ok` → `complete(now)`（计数 +1）→ 候选落 `candidates` → 追加 1 个 governance BLAKE3
+///   审计块（`backend.audit_append`，失败 fail-open：不改响应、不截断 audit 文件）→
+///   `{dream_id, status:"ok", error:null}`；
+/// - `Err` → `abort(now)`（释放 `is_running`、不计数）→ 不写候选、不追加 audit →
+///   `{dream_id, status:"error", error:"pipeline_failed"}`。
 ///
 /// 单点收口 handler 的三态映射，便于 `Err` 分支可证伪测试（design 硬要求 1）。
 pub fn finalize_dream_run(
@@ -207,14 +209,16 @@ pub fn finalize_dream_run(
     shared: &DreamShared,
     now_u: u64,
     now: f64,
-    store: &dyn DreamCandidateStore,
+    candidates: &dyn DreamCandidateStore,
+    backend: &dyn crate::StoreBackend,
 ) -> HttpResponse {
     match result {
         Ok(run) => {
             shared.complete(now);
             let id = dream_id(now_u, shared.snapshot().run_count);
             let rec = candidate_record(id.clone(), now, &run);
-            store.save(rec);
+            candidates.save(rec);
+            append_dream_audit(&run, backend);
             HttpResponse::json(
                 200,
                 format!("{{\"dream_id\":\"{id}\",\"status\":\"ok\",\"error\":null}}"),
@@ -230,5 +234,64 @@ pub fn finalize_dream_run(
                 ),
             )
         }
+    }
+}
+
+/// dream 写路径追加审计块（修正 2）：`Ok` 分支调 `backend.audit_append`；失败 fail-open
+/// （`eprintln` 警告，不改 dream 响应、不截断 audit 文件）。
+fn append_dream_audit(run: &DreamRun, backend: &dyn crate::StoreBackend) {
+    let ops = dream_audit_ops(&run.ctx);
+    let stats = dream_audit_stats(&run.ctx);
+    if let Err(e) = backend.audit_append(&ops, &stats) {
+        eprintln!("dream audit append failed (fail-open): {e}");
+    }
+}
+
+/// `ctx.prune_ops + ctx.merge_ops` → governance `AuditOperation`（修正 2 口径）：
+/// `Delete → delete` / `Update → update`；`old_value`/`new_value` 空字符串 → `None`；`reason` 原样。
+pub fn dream_audit_ops(ctx: &DreamCtx) -> Vec<shm_governance::audit::AuditOperation> {
+    let mut out = Vec::with_capacity(ctx.prune_ops.len() + ctx.merge_ops.len());
+    for op in ctx.prune_ops.iter().chain(ctx.merge_ops.iter()) {
+        let op_type = match op.op_type {
+            OpType::Delete => shm_governance::audit::OpType::Delete,
+            OpType::Update => shm_governance::audit::OpType::Update,
+        };
+        out.push(shm_governance::audit::AuditOperation {
+            op_type,
+            node_id: op.node_id.clone(),
+            old_value: if op.old_value.is_empty() {
+                None
+            } else {
+                Some(op.old_value.clone())
+            },
+            new_value: if op.new_value.is_empty() {
+                None
+            } else {
+                Some(op.new_value.clone())
+            },
+            reason: op.reason.clone(),
+        });
+    }
+    out
+}
+
+/// audit 块 stats（修正 2 口径）：`created = ctx.created`、`updated = Update op 数`、
+/// `deleted = ctx.deleted`、`before_size = ctx.nodes.len()`、
+/// `after_size = before_size.saturating_sub(deleted)`。
+pub fn dream_audit_stats(ctx: &DreamCtx) -> shm_governance::audit::BlockStats {
+    let updated = ctx
+        .prune_ops
+        .iter()
+        .chain(ctx.merge_ops.iter())
+        .filter(|op| op.op_type == OpType::Update)
+        .count() as u64;
+    let before_size = ctx.nodes.len() as u64;
+    let deleted = ctx.deleted as u64;
+    shm_governance::audit::BlockStats {
+        created: ctx.created as u64,
+        updated,
+        deleted,
+        before_size,
+        after_size: before_size.saturating_sub(deleted),
     }
 }
