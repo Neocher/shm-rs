@@ -5,18 +5,18 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use overgraph::{
-    DEFAULT_DENSE_EF_SEARCH, DatabaseEngine, DbOptions, DenseMetric, DenseVectorConfig, Direction,
-    HnswConfig, NeighborOptions, PageRequest, VectorSearchMode, VectorSearchRequest,
+    DatabaseEngine, DbOptions, DenseMetric, DenseVectorConfig, Direction, HnswConfig,
+    NeighborOptions, PageRequest,
 };
 use shm_store::query::{EdgeRef, NodeRef, PropValue, Query, QueryResult, ReturnExpr};
 use shm_store::{Store, StoreError, StoreStats};
 
+use crate::dense::{
+    DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits, validate_dense_vector,
+};
 use crate::error::{edge_label, node_label, to_store_error};
 use crate::tx::OverGraphTx;
 use crate::value::{props_from_overgraph, props_to_overgraph};
-
-/// 密集向量维度（对齐生产 manifest `DenseVectorConfig.dimension = 512`；SDD R1 里程碑）。
-pub const DENSE_DIM: usize = 512;
 
 /// OverGraph `Store` 后端（持 `Option<DatabaseEngine>` + 可选侧车锁文件）。
 pub struct OverGraphStore {
@@ -166,18 +166,9 @@ impl Store for OverGraphStore {
                 dense_vector,
             } => {
                 // P2 硬要求：写入前校验维度 == 512 且全部分量有限，不满足显式 Err（不静默丢弃/截断）。
+                // 校验走共享 helper（`dense::validate_dense_vector`），与 `OverGraphVectorIndex::insert` 同一份。
                 if let Some(vec) = dense_vector {
-                    if vec.len() != DENSE_DIM {
-                        return Err(StoreError::Other(format!(
-                            "dense_vector dimension {} != expected {DENSE_DIM}",
-                            vec.len()
-                        )));
-                    }
-                    if !vec.iter().all(|x| x.is_finite()) {
-                        return Err(StoreError::Other(
-                            "dense_vector contains non-finite component".to_string(),
-                        ));
-                    }
+                    validate_dense_vector(vec).map_err(|e| StoreError::Other(e.to_string()))?;
                 }
                 let opts = overgraph::UpsertNodeOptions {
                     props: props_to_overgraph(props),
@@ -273,26 +264,11 @@ impl Store for OverGraphStore {
             }
             Query::VectorSearch { index: _, query, k } => {
                 // P6/D6：index 忽略（OverGraph 单 DB 级 dense 索引，无命名索引）；dense_query 直传。
-                let req = VectorSearchRequest {
-                    mode: VectorSearchMode::Dense,
-                    dense_query: Some(query.clone()),
-                    sparse_query: None,
-                    k: *k,
-                    label_filter: None,
-                    ef_search: Some(DEFAULT_DENSE_EF_SEARCH),
-                    scope: None,
-                    dense_weight: None,
-                    sparse_weight: None,
-                    fusion_mode: None,
-                };
+                // D1：ef_search 对齐 Python 64（`DENSE_EF_SEARCH`），请求构造走共享 helper。
+                let req = build_vector_search_request(query, *k, None, DENSE_EF_SEARCH)
+                    .map_err(|e| StoreError::Other(e.to_string()))?;
                 let hits = db.vector_search(&req).map_err(to_store_error)?;
-                let mut out = Vec::with_capacity(hits.len());
-                for hit in hits {
-                    if let Some(node) = db.get_node(hit.node_id).map_err(to_store_error)? {
-                        out.push((node.key, hit.score));
-                    }
-                }
-                Ok(QueryResult::VectorHits(out))
+                Ok(QueryResult::VectorHits(map_hits(db, hits)?))
             }
             Query::BareReturn { exprs } => {
                 let mut rows: Vec<BTreeMap<String, PropValue>> = Vec::new();

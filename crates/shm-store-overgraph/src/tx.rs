@@ -9,6 +9,7 @@
 use overgraph::{TxnNodeRef, UpsertEdgeOptions, UpsertNodeOptions, WriteTxn};
 use shm_store::{Query, Transaction, TxError, TxState};
 
+use crate::dense::validate_dense_vector;
 use crate::value::props_to_overgraph;
 
 /// OverGraph 写事务。
@@ -63,14 +64,9 @@ impl Transaction for OverGraphTx {
                     props,
                     dense_vector,
                 } => {
-                    // 事务内向量写：与 store 路径同口径校验（不静默丢弃）。
-                    if let Some(vec) = dense_vector
-                        && (vec.len() != crate::store::DENSE_DIM
-                            || !vec.iter().all(|x| x.is_finite()))
-                    {
-                        return Err(TxError::Commit(
-                            "invalid dense_vector (dimension != 512 or non-finite)".to_string(),
-                        ));
+                    // 事务内向量写：与 store 路径同口径校验（共享 helper，不静默丢弃）。
+                    if let Some(vec) = dense_vector {
+                        validate_dense_vector(vec).map_err(|e| TxError::Commit(e.to_string()))?;
                     }
                     let alias = format!("n{idx}");
                     txn.upsert_node_as(
