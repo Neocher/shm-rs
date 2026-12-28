@@ -145,6 +145,48 @@ pub struct EvidenceStats {
     pub top_evidence: Vec<EvidenceItem>,
 }
 
+/// 视觉记忆节点（`GET /memories/visual` 的 `visuals[]` 元素 / 详情数据源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualNode {
+    pub id: String,
+    pub caption: String,
+    pub image_path: String,
+    pub source: String,
+    pub created_at: f64,
+}
+
+/// 情节读回（`GET /memories/episodes/{episode_id}`，字段对齐 Python `EpisodeResponse`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeRead {
+    pub episode_id: String,
+    pub content: String,
+    pub tau_initial: f64,
+    pub tau_decay_seconds: f64,
+    pub created_at: f64,
+    pub source: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+/// 溯源操作（`GET /memories/audit/{node_id}` 的 `operations[]` 元素）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditOperation {
+    pub op_type: String,
+    pub node_id: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub reason: String,
+}
+
+/// 节点溯源链（`GET /memories/audit/{node_id}` 响应体）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditTrace {
+    pub node_id: String,
+    pub operations: Vec<AuditOperation>,
+    pub chain_verified: bool,
+    pub total_blocks: u64,
+}
+
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
 pub trait StoreBackend {
     fn node_exists(&self, id: &str) -> bool;
@@ -192,6 +234,35 @@ pub trait StoreBackend {
     ///
     /// `None` = 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
     fn get_community_nodes(&self) -> Option<Vec<CommunityNode>> {
+        None
+    }
+
+    /// 读视觉记忆节点（R7-25 `GET /memories/visual`）。
+    ///
+    /// `None` = 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
+    fn get_visual_nodes(&self, _limit: usize) -> Option<Vec<VisualNode>> {
+        None
+    }
+
+    /// 读单个视觉节点（R7-25 `GET /memories/visual/{visual_id}`，heatmap 亦复用）。
+    ///
+    /// 外层 `None` = 后端不支持 → 503；`Some(None)` = 缺失 → 404；`Some(Some(n))` = 命中。
+    fn get_visual_node(&self, _id: &str) -> Option<Option<VisualNode>> {
+        None
+    }
+
+    /// 读单个情节节点（R7-25 `GET /memories/episodes/{episode_id}`）。
+    ///
+    /// 外层 `None` = 后端不支持 → 503；`Some(None)` = 缺失 → 404；`Some(Some(e))` = 命中。
+    fn get_episode(&self, _id: &str) -> Option<Option<EpisodeRead>> {
+        None
+    }
+
+    /// 读节点溯源链（R7-25 `GET /memories/audit/{node_id}`）。
+    ///
+    /// `None` = 溯源链不可用 → 503 `{"detail":"Audit chain not available"}`；
+    /// `Some(trace)` → 200（未知节点 → `operations:[]`，永不 404，D-audit-404）。
+    fn get_audit_trace(&self, _node_id: &str) -> Option<AuditTrace> {
         None
     }
 }

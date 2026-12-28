@@ -12,8 +12,9 @@ use std::rc::Rc;
 
 use serde_json::Value;
 use shm_http::{
-    AppContext, Clock, FixedClock, HttpConfig, HttpRequest, HttpResponse, InMemoryRetrievalBackend,
-    InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig, RateLimiter, TokenInfo, handle,
+    AppContext, AuditOperation, AuditTrace, Clock, FixedClock, HttpConfig, HttpRequest,
+    HttpResponse, InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend,
+    RateLimitConfig, RateLimiter, StoreBackend, TokenInfo, handle,
 };
 
 mod common;
@@ -368,12 +369,32 @@ fn contract_success_field_sets_present() {
     // 注：/health 实际响应含 community_metrics（06 合入，但 http_contracts.json
     // response_fields 未收录），故用「⊇（全部冻结字段必须存在）」而非精确 ==，
     // 避免在本任务（禁改 golden）触发已知漂移假红。
+    // audit-capable fake：node_exists 命中 known-1，get_audit_trace 恒 Some
+    // （R7-25 audit 真实语义；golden response_fields 已按 Python AuditTrace 修正，仍逐条严格校验）。
+    struct AuditCapableStore;
+    impl StoreBackend for AuditCapableStore {
+        fn node_exists(&self, id: &str) -> bool {
+            id == "known-1"
+        }
+        fn get_audit_trace(&self, node_id: &str) -> Option<AuditTrace> {
+            Some(AuditTrace {
+                node_id: node_id.to_string(),
+                operations: vec![AuditOperation {
+                    op_type: "create".to_string(),
+                    node_id: node_id.to_string(),
+                    old_value: None,
+                    new_value: None,
+                    reason: "explicit".to_string(),
+                }],
+                chain_verified: true,
+                total_blocks: 1,
+            })
+        }
+    }
     let (_c, clock) = default_clock();
     let cfg = admin_cfg();
     let mut ctx = make_ctx(clock, default_rl());
-    let mut store = InMemoryStoreBackend::default();
-    store.known.insert("known-1".to_string());
-    ctx.store = Box::new(store);
+    ctx.store = Box::new(AuditCapableStore);
 
     let contracts: Value =
         serde_json::from_str(include_str!("../../../golden/http_contracts.json"))

@@ -547,9 +547,12 @@ fn six_routes_are_not_404_and_return_json() {
 }
 
 #[test]
-fn still_placeholder_episodes_route_returns_501() {
+fn episodes_get_is_implemented_default_backend_503() {
+    // R7-25：episodes/{id} 已 Implemented（无占位）；默认 store 无 episode 读后端 → 503（非 501/404）。
     let ctx = default_ctx();
     let resp = get(&ctx, "/memories/episodes/ep_x");
-    assert_eq!(resp.status, 501, "{}", resp.body);
-    assert_eq!(resp.body, "{\"detail\":\"Not Implemented\"}");
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(resp.body, "{\"detail\":\"GraphLite store not available\"}");
+    assert_ne!(resp.status, 501, "不得再是占位 501");
+    assert_ne!(resp.status, 404, "不得是 404（路由已命中）");
 }

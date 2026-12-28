@@ -426,11 +426,12 @@ fn protected_route_with_wrong_token_still_401_control() {
     let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
     assert_eq!(resp.status, 401);
 
-    // 正确 token → 走 Router（占位 501，不是 401；R7-24 后 /evidence/stats 已实现，改用仍占位的 /memories/episodes/ep_x）
+    // 正确 token → 过 auth 进 Router（R7-25 起无占位：episodes/{id} 已实现，默认 store → 503，不是 401/404）
     let resp = handle(
         HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer secret"),
         &cfg,
         &ctx,
     );
-    assert_eq!(resp.status, 501, "{}", resp.body);
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(resp.body, "{\"detail\":\"GraphLite store not available\"}");
 }

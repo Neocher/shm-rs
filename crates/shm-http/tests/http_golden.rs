@@ -7,9 +7,9 @@ use std::rc::Rc;
 use serde_json::Value;
 use shm_engine::PipelineOutcome;
 use shm_http::{
-    AppContext, BodySizeLimit, Clock, FixedClock, HttpConfig, HttpRequest,
-    InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig,
-    RateLimiter, TokenInfo, handle,
+    AppContext, AuditOperation, AuditTrace, BodySizeLimit, Clock, FixedClock, HttpConfig,
+    HttpRequest, InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend,
+    RateLimitConfig, RateLimiter, StoreBackend, TokenInfo, handle,
 };
 
 /// 默认 + admin token。
@@ -394,34 +394,91 @@ fn unknown_path_404() {
     assert_eq!(resp.body, "{\"detail\":\"Not Found\"}");
 }
 
-// ── 18. audit 成功 / 未知 id → 404 ──────────────────────────────────────────
+// ── 18. audit（R7-25：后端不可用 → 503；可用 → 200 真实形状；未知节点 → operations:[]，永不 404）──
 #[test]
 fn audit_known_and_unknown() {
+    // 默认 store 无 audit 后端 → 503
     let (_c, clock) = default_clock();
     let cfg = admin_cfg();
-    let mut ctx = make_ctx(clock, default_rl());
-    let mut store = InMemoryStoreBackend::default();
-    store.known.insert("node-1".to_string());
-    ctx.store = Box::new(store);
-
-    let ok = handle(
+    let ctx = make_ctx(clock.clone(), default_rl());
+    let unavailable_resp = handle(
         HttpRequest::new("GET", "/memories/audit/node-1").header("Authorization", "Bearer secret"),
         &cfg,
         &ctx,
     );
-    assert_eq!(ok.status, 200);
+    assert_eq!(unavailable_resp.status, 503, "{}", unavailable_resp.body);
     assert_eq!(
-        ok.body,
-        "{\"node_id\":\"node-1\",\"chain\":[],\"blocks\":[]}"
+        unavailable_resp.body,
+        "{\"detail\":\"Audit chain not available\"}"
     );
 
-    let miss = handle(
+    // fake store 支持 audit → 200 真实形状（D-audit-shape）
+    struct AuditStore;
+    impl StoreBackend for AuditStore {
+        fn node_exists(&self, _id: &str) -> bool {
+            false
+        }
+        fn get_audit_trace(&self, node_id: &str) -> Option<AuditTrace> {
+            Some(AuditTrace {
+                node_id: node_id.to_string(),
+                operations: vec![AuditOperation {
+                    op_type: "create".to_string(),
+                    node_id: node_id.to_string(),
+                    old_value: None,
+                    new_value: Some("v".to_string()),
+                    reason: "explicit".to_string(),
+                }],
+                chain_verified: true,
+                total_blocks: 2,
+            })
+        }
+    }
+    let mut ok_ctx = make_ctx(clock.clone(), default_rl());
+    ok_ctx.store = Box::new(AuditStore);
+    let ok = handle(
+        HttpRequest::new("GET", "/memories/audit/node-1").header("Authorization", "Bearer secret"),
+        &cfg,
+        &ok_ctx,
+    );
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    let body: Value = serde_json::from_str(&ok.body).expect("audit 200 JSON");
+    assert_eq!(body["node_id"], "node-1");
+    assert_eq!(body["chain_verified"], true);
+    assert_eq!(body["total_blocks"], 2);
+    assert_eq!(body["operations"].as_array().expect("ops").len(), 1);
+    assert_eq!(body["operations"][0]["op_type"], "create");
+    assert!(
+        body.get("chain").is_none() && body.get("blocks").is_none(),
+        "占位字段 chain/blocks 必须移除: {}",
+        ok.body
+    );
+
+    // 未知节点 → 200 operations:[]（永不 404，D-audit-404）
+    struct EmptyAuditStore;
+    impl StoreBackend for EmptyAuditStore {
+        fn node_exists(&self, _id: &str) -> bool {
+            false
+        }
+        fn get_audit_trace(&self, node_id: &str) -> Option<AuditTrace> {
+            Some(AuditTrace {
+                node_id: node_id.to_string(),
+                operations: vec![],
+                chain_verified: false,
+                total_blocks: 0,
+            })
+        }
+    }
+    let mut unknown_ctx = make_ctx(clock.clone(), default_rl());
+    unknown_ctx.store = Box::new(EmptyAuditStore);
+    let unknown = handle(
         HttpRequest::new("GET", "/memories/audit/node-2").header("Authorization", "Bearer secret"),
         &cfg,
-        &ctx,
+        &unknown_ctx,
     );
-    assert_eq!(miss.status, 404);
-    assert_eq!(miss.body, "{\"detail\":\"Node node-2 not found\"}");
+    assert_eq!(unknown.status, 200, "{}", unknown.body);
+    let ub: Value = serde_json::from_str(&unknown.body).expect("audit 200 JSON");
+    assert_eq!(ub["operations"], serde_json::json!([]));
+    assert_eq!(ub["node_id"], "node-2");
 }
 
 // ── 19. 确定性：同请求同 cfg → byte 级一致 ──────────────────────────────────
@@ -485,10 +542,10 @@ fn status_code_matrix_covers_all() {
         )
         .status,
     );
-    // 404
+    // 404（未知路由，稳定不依赖 backend）
     codes.insert(
         handle(
-            HttpRequest::new("GET", "/memories/audit/zzz").header("Authorization", "Bearer secret"),
+            HttpRequest::new("GET", "/nope").header("Authorization", "Bearer secret"),
             &cfg,
             &ctx,
         )

@@ -1051,16 +1051,177 @@ pub fn visual(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     unavailable("CLIP embedder not available")
 }
 
-/// GET /memories/audit/{node_id}
+/// GET /memories/audit/{node_id}（R7-25；Python `api/routes/system.py:154-186`）。
+///
+/// 溯源链不可用 → 503 `{"detail":"Audit chain not available"}`；可用 → 200
+/// `{node_id,operations,chain_verified,total_blocks}`。未知节点 → `operations:[]`
+/// （对齐 Python `trace_node`，永不 404，D-audit-404）。
 pub fn audit(node_id: &str, ctx: &crate::AppContext) -> HttpResponse {
-    if !ctx.store.node_exists(node_id) {
-        return not_found(&format!("Node {node_id} not found"));
+    match ctx.store.get_audit_trace(node_id) {
+        None => unavailable("Audit chain not available"),
+        Some(trace) => {
+            let operations: Vec<Value> = trace
+                .operations
+                .into_iter()
+                .map(|op| {
+                    serde_json::json!({
+                        "op_type": op.op_type,
+                        "node_id": op.node_id,
+                        "old_value": op.old_value,
+                        "new_value": op.new_value,
+                        "reason": op.reason,
+                    })
+                })
+                .collect();
+            HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "node_id": trace.node_id,
+                    "operations": operations,
+                    "chain_verified": trace.chain_verified,
+                    "total_blocks": trace.total_blocks,
+                })
+                .to_string(),
+            )
+        }
     }
-    let body = format!(
-        "{{\"node_id\":\"{}\",\"chain\":[],\"blocks\":[]}}",
-        json_escape(node_id)
-    );
-    HttpResponse::json(200, body)
+}
+
+/// 视觉列表默认 limit（对齐 Python `Query(default=50, ge=1, le=500)`）。
+const VISUAL_DEFAULT_LIMIT: usize = 50;
+/// 视觉列表 limit 上界（对齐 Python `le=500`）。
+const VISUAL_MAX_LIMIT: usize = 500;
+/// 合成热图说明文案（逐字节对齐 Python `visual.py:203`）。
+const HEATMAP_NOTE: &str =
+    "Synthetic attention (real VLM attention when vision encoder is available)";
+
+/// 四舍五入到 3 位小数（D-round 漂移：Python `round()` 银行家舍入，测试用非边界值）。
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+/// `GET /memories/visual`（R7-25；Python `api/routes/visual.py:122-136`）。
+///
+/// 后端不支持 → 503；支持 → 200 `{visuals:[{id,caption,image_path,source,created_at}], total}`。
+pub fn visual_list(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let limit = match req.query_param("limit") {
+        None => VISUAL_DEFAULT_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=VISUAL_MAX_LIMIT).contains(&n) => n,
+            _ => return unprocessable("limit must be an integer in [1, 500]"),
+        },
+    };
+    let mut rows = match ctx.store.get_visual_nodes(limit) {
+        Some(rows) => rows,
+        None => return unavailable("GraphLite store not available"),
+    };
+    // 后端若多返，handler 侧兜底截断到 limit；total == 实际返回条数。
+    rows.truncate(limit);
+    let total = rows.len();
+    let visuals: Vec<Value> = rows
+        .into_iter()
+        .map(|v| {
+            serde_json::json!({
+                "id": v.id,
+                "caption": v.caption,
+                "image_path": v.image_path,
+                "source": v.source,
+                "created_at": v.created_at,
+            })
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        serde_json::json!({"visuals": visuals, "total": total}).to_string(),
+    )
+}
+
+/// `GET /memories/visual/{visual_id}`（R7-25；Python `api/routes/visual.py:144-164`）。
+///
+/// 三态：后端不支持 → 503；缺失 → 404 `Visual node not found`；命中 → 200。
+/// D-visual：`image_base64` 恒 `""`（不读磁盘图片文件，视觉文件存取留 R8 sidecar）。
+pub fn visual_get(visual_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.store.get_visual_node(visual_id) {
+        None => unavailable("GraphLite store not available"),
+        Some(None) => not_found("Visual node not found"),
+        Some(Some(node)) => HttpResponse::json(
+            200,
+            serde_json::json!({
+                "id": node.id,
+                "caption": node.caption,
+                "image_base64": "",
+                "source": node.source,
+                "created_at": node.created_at,
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// 合成热图区域：`pos = i / max(len(words), 1)`、`weight = 1 - 0.5*|pos-0.5|*2`、round 3。
+fn build_heat_regions(caption: &str) -> Vec<Value> {
+    let words: Vec<&str> = caption.split_whitespace().collect();
+    let total = words.len().max(1) as f64;
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let pos_ratio = i as f64 / total;
+            let weight = 1.0 - 0.5 * (pos_ratio - 0.5).abs() * 2.0;
+            serde_json::json!({
+                "word": w,
+                "weight": round3(weight),
+                "position": round3(pos_ratio),
+            })
+        })
+        .collect()
+}
+
+/// `GET /memories/visual/{visual_id}/heatmap`（R7-25；Python `api/routes/visual.py:172-206`）。
+///
+/// 响应是 JSON（非图片 bytes）；三态同 [`visual_get`]，200 体 `{visual_id,caption,heat_regions,note}`。
+pub fn visual_heatmap(visual_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.store.get_visual_node(visual_id) {
+        None => unavailable("GraphLite store not available"),
+        Some(None) => not_found("Visual node not found"),
+        Some(Some(node)) => {
+            let heat_regions = build_heat_regions(&node.caption);
+            HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "visual_id": visual_id,
+                    "caption": node.caption,
+                    "heat_regions": heat_regions,
+                    "note": HEATMAP_NOTE,
+                })
+                .to_string(),
+            )
+        }
+    }
+}
+
+/// `GET /memories/episodes/{episode_id}`（R7-25；Python `api/routes/write.py:986-1005`）。
+///
+/// 三态：后端不支持 → 503；缺失 → 404 `Episode {id} not found`；命中 → 200 全 8 字段。
+pub fn episode_get(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.store.get_episode(episode_id) {
+        None => unavailable("GraphLite store not available"),
+        Some(None) => not_found(&format!("Episode {episode_id} not found")),
+        Some(Some(e)) => HttpResponse::json(
+            200,
+            serde_json::json!({
+                "episode_id": e.episode_id,
+                "content": e.content,
+                "tau_initial": e.tau_initial,
+                "tau_decay_seconds": e.tau_decay_seconds,
+                "created_at": e.created_at,
+                "source": e.source,
+                "status": e.status,
+                "error": e.error,
+            })
+            .to_string(),
+        ),
+    }
 }
 
 /// GET /ontology/entity/{entity_id}/relations（R5-03）
