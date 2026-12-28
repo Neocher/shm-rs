@@ -97,8 +97,69 @@ fn read_head(stream: &TcpStream) -> Result<(Vec<u8>, Vec<u8>), ParseError> {
     }
 }
 
-/// 解析 `METHOD SP TARGET SP HTTP/1.x`（畸形 → 400）。
-fn parse_request_line(line: &str) -> Result<(String, String), ParseError> {
+/// 十六进制值（`0-9` / `a-f` / `A-F`）。
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 最小 URL 解码：`+` → 空格；合法 `%XX` → 字节；非法 `%` 序列原样保留。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 解析查询串（`a=1&b=2`，`%XX` + `+` 解码；无 `=` 的值按空串；键去重取首个）。
+fn parse_query_string(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.entry(percent_decode(key))
+            .or_insert_with(|| percent_decode(value));
+    }
+    out
+}
+
+/// 解析 `METHOD SP TARGET SP HTTP/1.x`（畸形 → 400）；target 的 `?` 段进 query。
+fn parse_request_line(
+    line: &str,
+) -> Result<(String, String, BTreeMap<String, String>), ParseError> {
     let mut parts = line.split(' ');
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -116,9 +177,13 @@ fn parse_request_line(line: &str) -> Result<(String, String), ParseError> {
     if minor.len() != 1 || !minor.as_bytes()[0].is_ascii_digit() {
         return Err(bad("unsupported or missing HTTP version"));
     }
-    // 查询串不进路由/契约（HttpRequest 无 query 字段）；按 path 匹配。
-    let path = target.split('?').next().unwrap_or(target).to_string();
-    Ok((method.to_string(), path))
+    // 查询串进 `req.query`（Router 匹配仍只看不带 query 的 `path`）。
+    let (path, query_raw) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    let query = parse_query_string(query_raw);
+    Ok((method.to_string(), path.to_string(), query))
 }
 
 /// 解析请求头行（`Name: value`，名小写归一；畸形 → 400）。
@@ -165,7 +230,7 @@ pub fn parse_request(stream: &TcpStream, max_body: usize) -> Result<HttpRequest,
     let head = String::from_utf8(head_bytes).map_err(|_| bad("request head is not valid UTF-8"))?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
-    let (method, path) = parse_request_line(request_line)?;
+    let (method, path, query) = parse_request_line(request_line)?;
     let headers = parse_header_lines(lines)?;
 
     if let Some(te) = headers.get("transfer-encoding")
@@ -219,6 +284,7 @@ pub fn parse_request(stream: &TcpStream, max_body: usize) -> Result<HttpRequest,
         headers,
         body,
         client_ip,
+        query,
     })
 }
 
@@ -302,6 +368,7 @@ pub fn build_context(cfg: &HttpConfig) -> AppContext {
         retrieval: Box::new(FlatVectorRetrievalBackend::empty(512)),
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(cfg.rate_limit, clock),
+        working_memory: shm_http::WorkingMemory::new(),
     }
 }
 
@@ -333,12 +400,17 @@ mod tests {
     fn request_line_parsing() {
         assert_eq!(
             parse_request_line("GET /health HTTP/1.1").unwrap(),
-            ("GET".to_string(), "/health".to_string())
+            ("GET".to_string(), "/health".to_string(), BTreeMap::new())
         );
-        assert_eq!(
-            parse_request_line("POST /a/b?x=1 HTTP/1.0").unwrap(),
-            ("POST".to_string(), "/a/b".to_string())
-        );
+        let (m, p, q) = parse_request_line("POST /a/b?x=1 HTTP/1.0").unwrap();
+        assert_eq!((m.as_str(), p.as_str()), ("POST", "/a/b"));
+        assert_eq!(q.get("x").map(String::as_str), Some("1"));
+        let (_, p, q) =
+            parse_request_line("GET /sessions/s1/working-memory?limit=1&q=a%20b+c HTTP/1.1")
+                .unwrap();
+        assert_eq!(p, "/sessions/s1/working-memory");
+        assert_eq!(q.get("limit").map(String::as_str), Some("1"));
+        assert_eq!(q.get("q").map(String::as_str), Some("a b c"));
         for bad_line in [
             "GET /health",
             "GET /health HTTP/2.0",

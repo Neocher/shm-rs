@@ -9,7 +9,10 @@ use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
 use crate::whitelist::{QueryBlock, validate_readonly_query};
-use crate::{MediaError, MediaKind, MultimodalInput, PromoteOutcome, WriteInput, WriteResult};
+use crate::{
+    DeleteNamespaceOutcome, MediaError, MediaKind, MultimodalInput, PromoteOutcome, RelationItem,
+    RelationsOutcome, RestoreOutcome, WriteInput, WriteResult,
+};
 
 /// 批量 episodes 上限（P3：超限 → 422 `too many episodes (max 100)`）。
 const BATCH_MAX: usize = 100;
@@ -517,15 +520,290 @@ pub fn metrics(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
 }
 
 /// POST /episodes/{episode_id}/restore
+///
+/// 真实 unarchive（`archived="false"` 读改写 + flush）；响应口径按 golden
+/// `{episode_id,status:"ok",error:null}`；缺记录 → 404 `Episode {id} not found`；
+/// store 不可用 → 503 `{"detail"}`。
 pub fn restore(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
-    if !ctx.store.node_exists(episode_id) {
-        return not_found(&format!("Episode {episode_id} not found"));
+    match ctx.writer.restore(episode_id) {
+        RestoreOutcome::Restored => {
+            let body = format!(
+                "{{\"episode_id\":\"{}\",\"status\":\"ok\",\"error\":null}}",
+                json_escape(episode_id)
+            );
+            HttpResponse::json(200, body)
+        }
+        RestoreOutcome::NotFound => not_found(&format!("Episode {episode_id} not found")),
+        RestoreOutcome::Unavailable { message } => unavailable(&message),
     }
-    let body = format!(
-        "{{\"episode_id\":\"{}\",\"status\":\"ok\",\"error\":null}}",
-        json_escape(episode_id)
+}
+
+/// DELETE /memories/namespace/{namespace}
+///
+/// 真实 DETACH DELETE（SessionNode + 其 `SESSION_MEMBER` 关联 EpisodeNode）；无 SessionNode
+/// → `deleted:0`（无 404）；store 不可用 → 503 `{"detail"}`。
+pub fn delete_namespace(namespace: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.writer.delete_namespace(namespace) {
+        DeleteNamespaceOutcome::Deleted { count } => HttpResponse::json(
+            200,
+            format!(
+                "{{\"deleted\":{},\"namespace\":\"{}\",\"status\":\"ok\"}}",
+                count,
+                json_escape(namespace)
+            ),
+        ),
+        DeleteNamespaceOutcome::Unavailable { message } => unavailable(&message),
+    }
+}
+
+/// `[A-Z][A-Z0-9_]{0,63}` 白名单手写等价（零 regex crate；fullmatch）。
+fn valid_edge_type(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_uppercase() => {}
+        _ => return false,
+    }
+    let rest: Vec<char> = chars.collect();
+    if rest.len() > 63 {
+        return false;
+    }
+    rest.iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+}
+
+/// Python `repr()` 近似（400 detail 用：`relations[i].edge_type={value!r}`）。
+///
+/// 字符串 → 单引号包裹（`\` / `'` / 控制字符转义）；`None` / `True` / `False` / 数字原样；
+/// 复合类型回退 JSON 文本。
+fn python_repr(v: &Value) -> String {
+    match v {
+        Value::String(s) => {
+            let mut out = String::from("'");
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+            out.push('\'');
+            out
+        }
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// POST /batch/relations
+///
+/// 校验顺序：缺 `relations` 数组 → 422；元素非对象 → 422；`edge_type` 白名单任一非法 →
+/// 400 `relations[i].edge_type=... invalid; expected [A-Z][A-Z0-9_]{0,63}`；
+/// 逐三元组先 trim 再判空（空 → errors++），否则写建节点 + 边；store 不可用 → 503。
+pub fn batch_relations(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(relations) = body.get("relations").and_then(|v| v.as_array()) else {
+        return unprocessable("relations field required");
+    };
+    for (i, item) in relations.iter().enumerate() {
+        if !item.is_object() {
+            return unprocessable(&format!("relations[{i}] must be an object"));
+        }
+    }
+    let mut edge_types: Vec<String> = Vec::with_capacity(relations.len());
+    for (i, item) in relations.iter().enumerate() {
+        let obj = item.as_object().expect("checked object above");
+        let edge_type = match obj.get("edge_type") {
+            None => "RELATES_TO".to_string(),
+            Some(value) => match value.as_str() {
+                Some(s) if valid_edge_type(s) => s.to_string(),
+                _ => {
+                    return bad_request(&format!(
+                        "relations[{i}].edge_type={} invalid; expected [A-Z][A-Z0-9_]{{0,63}}",
+                        python_repr(value)
+                    ));
+                }
+            },
+        };
+        edge_types.push(edge_type);
+    }
+    let mut items: Vec<RelationItem> = Vec::with_capacity(relations.len());
+    for (item, edge_type) in relations.iter().zip(edge_types) {
+        let obj = item.as_object().expect("checked object above");
+        let field = |key: &str| {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        items.push(RelationItem {
+            subject: field("subject"),
+            relation: field("relation"),
+            object: field("object"),
+            edge_type,
+        });
+    }
+    match ctx.writer.write_relations(&items) {
+        RelationsOutcome::Applied {
+            total,
+            created,
+            errors,
+            error_details,
+        } => HttpResponse::json(
+            200,
+            format!(
+                "{{\"total\":{},\"created\":{},\"errors\":{},\"error_details\":{}}}",
+                total,
+                created,
+                errors,
+                json_string_array(&error_details)
+            ),
+        ),
+        RelationsOutcome::Unavailable { message } => unavailable(&message),
+    }
+}
+
+/// 工作记忆 `limit` 解析（缺省 20；非整数/负数 → 422；0 合法）。
+fn parse_working_memory_limit(req: &HttpRequest) -> Result<usize, HttpResponse> {
+    match req.query.get("limit") {
+        None => Ok(20),
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) if n >= 0 => Ok(n as usize),
+            _ => Err(unprocessable("limit must be a non-negative integer")),
+        },
+    }
+}
+
+/// POST /sessions/{session_id}/working-memory
+///
+/// `content` 缺失/非 str/空/超 50000 字符 → 422 `{"detail"}`；`metadata` 非对象 → 422；
+/// 单 session 上限 100（trim 最旧）；响应 `{id, session_id, status:"created"}`。
+pub fn write_working_memory(
+    session_id: &str,
+    req: &HttpRequest,
+    ctx: &crate::AppContext,
+) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let content = match body.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return unprocessable("content field must be a string"),
+        None => return unprocessable("content field required"),
+    };
+    if content.is_empty() {
+        return unprocessable("content must not be empty");
+    }
+    if content.chars().count() > 50_000 {
+        return unprocessable("content exceeds 50000 characters");
+    }
+    let metadata = match body.get("metadata") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return unprocessable("metadata field must be an object"),
+    };
+    let item = ctx.working_memory.append(
+        session_id,
+        content,
+        Value::Object(metadata),
+        ctx.now() as f64,
     );
-    HttpResponse::json(200, body)
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"id\":\"{}\",\"session_id\":\"{}\",\"status\":\"created\"}}",
+            json_escape(&item.id),
+            json_escape(session_id)
+        ),
+    )
+}
+
+/// GET /sessions/{session_id}/working-memory
+///
+/// `limit` 缺省 20；非法（非整数/负数）→ 422；`limit=0` → `results:[]` 但 `total` 仍为 len；
+/// 否则时间倒序（后写在前）取 `[:limit]` → `{session_id, results[], total}`。
+pub fn read_working_memory(
+    session_id: &str,
+    req: &HttpRequest,
+    ctx: &crate::AppContext,
+) -> HttpResponse {
+    let limit = match parse_working_memory_limit(req) {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let (items, total) = ctx.working_memory.recent(session_id, limit);
+    let mut results = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            results.push(',');
+        }
+        let metadata = serde_json::to_string(&item.metadata).unwrap_or_else(|_| "{}".to_string());
+        results.push_str(&format!(
+            "{{\"id\":\"{}\",\"session_id\":\"{}\",\"content\":\"{}\",\"metadata\":{},\"created_at\":{:.6}}}",
+            json_escape(&item.id),
+            json_escape(&item.session_id),
+            json_escape(&item.content),
+            metadata,
+            item.created_at
+        ));
+    }
+    results.push(']');
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"session_id\":\"{}\",\"results\":{},\"total\":{}}}",
+            json_escape(session_id),
+            results,
+            total
+        ),
+    )
+}
+
+/// DELETE /sessions/{session_id}/working-memory
+///
+/// `memory_id`（query 参）存在且非空 → 删单条（不存在该 id 仍 `deleted`）；无 →
+/// 清整 session（`cleared`）。
+pub fn delete_working_memory(
+    session_id: &str,
+    req: &HttpRequest,
+    ctx: &crate::AppContext,
+) -> HttpResponse {
+    let memory_id = req
+        .query
+        .get("memory_id")
+        .filter(|id| !id.is_empty())
+        .cloned();
+    match memory_id {
+        Some(id) => {
+            ctx.working_memory.delete_one(session_id, &id);
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"status\":\"deleted\",\"session_id\":\"{}\",\"memory_id\":\"{}\"}}",
+                    json_escape(session_id),
+                    json_escape(&id)
+                ),
+            )
+        }
+        None => {
+            ctx.working_memory.clear_session(session_id);
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"status\":\"cleared\",\"session_id\":\"{}\"}}",
+                    json_escape(session_id)
+                ),
+            )
+        }
+    }
 }
 
 /// POST /memories/promote

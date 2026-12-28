@@ -18,13 +18,28 @@ use shm_engine::{
     PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep, StepOutcome, TauConfig, TauRegisterStep,
     WriteContext, WritePipeline, WriteRequest, WriteStepId,
 };
-use shm_store::{NodeLabel, PropValue, Props, Query, QueryResult, Store, StoreError};
+use shm_store::{
+    EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Query, QueryResult, Store, StoreError,
+};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::{
-    MediaError, MediaKind, MultimodalInput, MultimodalResult, PromoteOutcome, WriteInput,
-    WriteResult, WriterBackend,
+    DeleteNamespaceOutcome, MediaError, MediaKind, MultimodalInput, MultimodalResult,
+    PromoteOutcome, RelationItem, RelationsOutcome, RestoreOutcome, WriteInput, WriteResult,
+    WriterBackend,
 };
+
+/// `error_details` 上限（对齐 Python：最多 3 条）。
+const ERROR_DETAILS_MAX: usize = 3;
+/// 单条 `error_details` 截断字符数（对齐 Python `str(e)[:80]`）。
+const ERROR_DETAIL_CHARS: usize = 80;
+
+/// 追加一条 error detail：最多 3 条、每条截断 80 字符（对齐 Python `error_details`）。
+fn push_error_detail(details: &mut Vec<String>, message: &str) {
+    if details.len() < ERROR_DETAILS_MAX {
+        details.push(message.chars().take(ERROR_DETAIL_CHARS).collect());
+    }
+}
 
 /// 默认 SSM 分类器：确定性全放行（真实 ML 权重留后续）。
 struct KeepAll;
@@ -361,5 +376,202 @@ impl WriterBackend for OverGraphWriterBackend {
                 error: Some(e.to_string()),
             },
         }
+    }
+
+    /// Episode 恢复（真实 unarchive）：读回 props 全文 → 置 `archived="false"` →
+    /// `UpsertNode{EpisodeNode}` 回写 → `flush`。缺记录 → `NotFound`；store 错 → `Unavailable`。
+    fn restore(&self, episode_id: &str) -> RestoreOutcome {
+        let mut props = match self.read_episode_props(episode_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => return RestoreOutcome::NotFound,
+            Err(e) => {
+                return RestoreOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
+        };
+        props.insert("archived".to_string(), PropValue::Str("false".to_string()));
+        let mut store = self.store.borrow_mut();
+        if let Err(e) = store.execute(&Query::UpsertNode {
+            label: NodeLabel::EpisodeNode,
+            key: episode_id.to_string(),
+            props,
+            dense_vector: None,
+        }) {
+            return RestoreOutcome::Unavailable {
+                message: e.to_string(),
+            };
+        }
+        if let Err(e) = store.flush() {
+            return RestoreOutcome::Unavailable {
+                message: e.to_string(),
+            };
+        }
+        RestoreOutcome::Restored
+    }
+
+    /// 按命名空间 DETACH DELETE：`SessionNode{key=ns}` 的 `SESSION_MEMBER` 关联 Episode
+    /// 逐个 `DeleteNode{EpisodeNode}`，再 `DeleteNode{SessionNode}`；无 SessionNode → `Deleted{0}`。
+    fn delete_namespace(&self, namespace: &str) -> DeleteNamespaceOutcome {
+        let mut store = self.store.borrow_mut();
+        match store.execute(&Query::GetNode {
+            label: NodeLabel::SessionNode,
+            key: namespace.to_string(),
+        }) {
+            Ok(QueryResult::Empty) => return DeleteNamespaceOutcome::Deleted { count: 0 },
+            Ok(_) => {}
+            Err(e) => {
+                return DeleteNamespaceOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
+        }
+        let edges = match store.execute(&Query::GetEdges {
+            node: NodeRef {
+                label: NodeLabel::SessionNode,
+                key: namespace.to_string(),
+            },
+            label: Some(EdgeLabel::SessionMember),
+        }) {
+            Ok(QueryResult::Edges(edges)) => edges,
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                return DeleteNamespaceOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
+        };
+        let mut count = 0usize;
+        for edge in &edges {
+            if edge.to.label != NodeLabel::EpisodeNode {
+                continue;
+            }
+            if let Err(e) = store.execute(&Query::DeleteNode {
+                label: NodeLabel::EpisodeNode,
+                key: edge.to.key.clone(),
+            }) {
+                return DeleteNamespaceOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
+            count += 1;
+        }
+        if let Err(e) = store.execute(&Query::DeleteNode {
+            label: NodeLabel::SessionNode,
+            key: namespace.to_string(),
+        }) {
+            return DeleteNamespaceOutcome::Unavailable {
+                message: e.to_string(),
+            };
+        }
+        DeleteNamespaceOutcome::Deleted { count }
+    }
+
+    /// 批量写关系三元组（逐项 3 次 `execute`，非单事务原子；对齐 Python 逐项 error）。
+    ///
+    /// - 先探活（store 关闭 → `Unavailable` → 503）；
+    /// - subject/relation/object 先 trim 再判空（空 → errors++ skip）；
+    /// - `RELATES_TO` → `EdgeLabel::RelatesTo`，其余 → `EdgeLabel::Rel(edge_type)`（`as_str()` 拼
+    ///   `REL_<p>`）；`relation` 落边 props；节点为 `OntologyEntity{name}`。
+    /// - error_details 最多 3 条、每条截断 80 字符。
+    fn write_relations(&self, items: &[RelationItem]) -> RelationsOutcome {
+        {
+            let mut store = self.store.borrow_mut();
+            if let Err(e) = store.execute(&Query::CountNodes {
+                label: Some(NodeLabel::OntologyEntity),
+            }) {
+                return RelationsOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
+        }
+        let total = items.len();
+        let mut created = 0usize;
+        let mut errors = 0usize;
+        let mut error_details: Vec<String> = Vec::new();
+        for item in items {
+            let subj = item.subject.trim();
+            let rel = item.relation.trim();
+            let obj = item.object.trim();
+            if subj.is_empty() || rel.is_empty() || obj.is_empty() {
+                errors += 1;
+                continue;
+            }
+            let label = if item.edge_type == "RELATES_TO" {
+                EdgeLabel::RelatesTo
+            } else {
+                EdgeLabel::Rel(item.edge_type.clone())
+            };
+            let mut store = self.store.borrow_mut();
+            let mut subj_props = Props::new();
+            subj_props.insert("name".to_string(), PropValue::Str(subj.to_string()));
+            let mut obj_props = Props::new();
+            obj_props.insert("name".to_string(), PropValue::Str(obj.to_string()));
+            let mut edge_props = Props::new();
+            edge_props.insert("relation".to_string(), PropValue::Str(rel.to_string()));
+            let result = store
+                .execute(&Query::UpsertNode {
+                    label: NodeLabel::OntologyEntity,
+                    key: subj.to_string(),
+                    props: subj_props,
+                    dense_vector: None,
+                })
+                .and_then(|_| {
+                    store.execute(&Query::UpsertNode {
+                        label: NodeLabel::OntologyEntity,
+                        key: obj.to_string(),
+                        props: obj_props,
+                        dense_vector: None,
+                    })
+                })
+                .and_then(|_| {
+                    store.execute(&Query::UpsertEdge {
+                        from: NodeRef {
+                            label: NodeLabel::OntologyEntity,
+                            key: subj.to_string(),
+                        },
+                        to: NodeRef {
+                            label: NodeLabel::OntologyEntity,
+                            key: obj.to_string(),
+                        },
+                        label,
+                        props: edge_props,
+                    })
+                });
+            match result {
+                Ok(_) => created += 1,
+                Err(e) => {
+                    errors += 1;
+                    push_error_detail(&mut error_details, &e.to_string());
+                }
+            }
+        }
+        RelationsOutcome::Applied {
+            total,
+            created,
+            errors,
+            error_details,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `error_details`：最多 3 条、每条截断 80 字符（对齐 Python `str(e)[:80]`）。
+    #[test]
+    fn error_details_cap_and_truncate() {
+        let mut details: Vec<String> = Vec::new();
+        let long = "x".repeat(200);
+        push_error_detail(&mut details, &long);
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].chars().count(), 80);
+        push_error_detail(&mut details, "second");
+        push_error_detail(&mut details, "third");
+        push_error_detail(&mut details, "fourth");
+        assert_eq!(details.len(), 3, "must cap at 3");
+        assert_eq!(details[1], "second");
+        assert_eq!(details[2], "third");
     }
 }
