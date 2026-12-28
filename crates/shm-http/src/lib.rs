@@ -100,9 +100,114 @@ pub struct WriteResult {
     pub tau_initial: f64,
 }
 
+/// promote 端点结果（`POST /memories/promote`；P1/P2 以 golden 为准）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromoteOutcome {
+    /// 新建 Layer2 节点成功（返回新 `episode_id`）。
+    Created { episode_id: String },
+    /// Layer1 记录不存在 → 404。
+    NotFound,
+    /// store 不可用 / backend 不支持 → 503。
+    Unavailable { message: String },
+}
+
+/// 媒体种类（multimodal 落盘命名 / 扩展名）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+}
+
+impl MediaKind {
+    /// 文件名用短名（`image` / `audio` / `video`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Image => "image",
+            MediaKind::Audio => "audio",
+            MediaKind::Video => "video",
+        }
+    }
+
+    /// 缺省扩展名（`png` / `wav` / `mp4`）。
+    pub fn extension(self) -> &'static str {
+        match self {
+            MediaKind::Image => "png",
+            MediaKind::Audio => "wav",
+            MediaKind::Video => "mp4",
+        }
+    }
+}
+
+/// 媒体落盘错误。
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaError {
+    /// 未配置媒体目录（fail-closed → 503 `media store not configured`）。
+    NotConfigured,
+    /// 写文件失败（skip 该媒体）。
+    Io(String),
+}
+
+/// multimodal 写输入（handler 落盘媒体后调 writer 持久化 episode；无媒体嵌入器）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultimodalInput {
+    pub text: String,
+    pub source: String,
+    pub source_type: SourceType,
+    pub namespace: Option<String>,
+    pub visibility: String,
+    pub metadata: Option<String>,
+    pub created_at: f64,
+}
+
+/// multimodal 写结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultimodalResult {
+    /// 响应 `episode_id`（恒有值；空请求也生成但 `persisted == false`）。
+    pub episode_id: String,
+    /// 是否真的写了 `EpisodeNode`（`text` 非空才写）。
+    pub persisted: bool,
+    /// store 失败 → handler 503 `{"detail":...}`。
+    pub error: Option<String>,
+}
+
 /// 写入后端（测试可注入占位；真实实现见 [`OverGraphWriterBackend`]）。
+///
+/// P4：除 `run_pipeline` 外新增 `promote` / `media_store_available` / `save_media` /
+/// `visual_embed_available` / `write_multimodal`，均带默认实现（占位后端可直接继承或覆盖）。
 pub trait WriterBackend {
     fn run_pipeline(&self, input: &WriteInput) -> WriteResult;
+
+    /// Layer1 → Layer2 提升（默认 `Unavailable` → 503）。
+    fn promote(&self, _episode_id: &str, _created_at: f64) -> PromoteOutcome {
+        PromoteOutcome::Unavailable {
+            message: "promote not supported".to_string(),
+        }
+    }
+
+    /// 媒体落盘目录是否已配置（默认否 → 携带媒体时 fail-closed 503）。
+    fn media_store_available(&self) -> bool {
+        false
+    }
+
+    /// 落盘一份媒体（默认未配置）。
+    fn save_media(&self, _kind: MediaKind, _bytes: &[u8]) -> Result<String, MediaError> {
+        Err(MediaError::NotConfigured)
+    }
+
+    /// CLIP 视觉嵌入是否可用（默认否 → `POST /memories/visual` 503）。
+    fn visual_embed_available(&self) -> bool {
+        false
+    }
+
+    /// multimodal episode 落库（默认不支持 → handler 503）。
+    fn write_multimodal(&self, _input: &MultimodalInput) -> MultimodalResult {
+        MultimodalResult {
+            episode_id: String::new(),
+            persisted: false,
+            error: Some("multimodal not supported".to_string()),
+        }
+    }
 }
 
 /// retrieve 结果（`results` 复用 shm-retrieval `FusedItem` 类型）。
@@ -192,6 +297,24 @@ impl WriterBackend for InMemoryWriterBackend {
             outcome,
             episode_id: format!("ep:{}:{}", input.source, seq),
             tau_initial: (input.content.len() as f64 / 1000.0).min(1.0),
+        }
+    }
+
+    /// 占位后端：promote 恒成功（新 id 单调；真实 404/拷贝由 OverGraph 后端实现）。
+    fn promote(&self, _episode_id: &str, _created_at: f64) -> PromoteOutcome {
+        let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        PromoteOutcome::Created {
+            episode_id: format!("promote:{seq}"),
+        }
+    }
+
+    /// 占位后端：无真实 store → 不持久化，仅返回确定性 episode_id。
+    fn write_multimodal(&self, input: &MultimodalInput) -> MultimodalResult {
+        let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        MultimodalResult {
+            episode_id: format!("mm:{}:{}", input.source, seq),
+            persisted: false,
+            error: None,
         }
     }
 }

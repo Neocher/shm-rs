@@ -397,7 +397,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 15 条 Implemented / 52 条 Placeholder（R3-13 起 /metrics、/api/health、/api/version 接入）
+    // 17 条 Implemented / 50 条 Placeholder（R4-15 起 POST /memories/visual、/memories/multimodal 接入）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -419,16 +419,18 @@ fn routes_table_equals_golden_exactly() {
         ("GET", "/metrics"),
         ("GET", "/api/health"),
         ("GET", "/api/version"),
+        ("POST", "/memories/visual"),
+        ("POST", "/memories/multimodal"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 15);
+    assert_eq!(implemented.len(), 17);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        52,
-        "the other 52 routes must be Placeholder"
+        50,
+        "the other 50 routes must be Placeholder"
     );
 }
 

@@ -9,7 +9,7 @@ use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
 use crate::whitelist::{QueryBlock, validate_readonly_query};
-use crate::{WriteInput, WriteResult};
+use crate::{MediaError, MediaKind, MultimodalInput, PromoteOutcome, WriteInput, WriteResult};
 
 /// 批量 episodes 上限（P3：超限 → 422 `too many episodes (max 100)`）。
 const BATCH_MAX: usize = 100;
@@ -38,6 +38,82 @@ fn unavailable(msg: &str) -> HttpResponse {
 /// 404 `{"detail": <msg>}`。
 fn not_found(msg: &str) -> HttpResponse {
     HttpResponse::json(404, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
+}
+
+/// 400 `{"detail": <msg>}`。
+fn bad_request(msg: &str) -> HttpResponse {
+    HttpResponse::json(400, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
+}
+
+/// 媒体单条 base64 上限（对齐 Python `len(b64_str) > 10 * 1024 * 1024` → skip）。
+const MEDIA_MAX_B64_LEN: usize = 10 * 1024 * 1024;
+
+/// 单字符标准 base64 解码（A-Z / a-z / 0-9 / + / /）。
+fn decode_b64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// 标准 base64 严格解码（RFC 4648 字母表 + `=` 填充；拒绝非法字符/非法长度/中途填充）。
+///
+/// 零外部依赖（不引 base64 crate）；`"not-base64"` 等非法输入 → `None`。
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let (chunks, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return None;
+    }
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let is_last = ci + 1 == chunks.len();
+        let pad = if chunk[3] == b'=' {
+            if chunk[2] == b'=' { 2usize } else { 1usize }
+        } else {
+            0usize
+        };
+        // `=` 只允许出现在最后一块
+        if pad > 0 && !is_last {
+            return None;
+        }
+        let last = 4 - pad;
+        let mut vals = [0u8; 4];
+        for (j, &b) in chunk.iter().enumerate().take(last) {
+            vals[j] = decode_b64_char(b)?;
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if last > 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if last > 3 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Some(out)
+}
+
+/// 字符串数组 → JSON 数组（`["a","b"]`；逐项 `json_escape`）。
+fn json_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("\"{}\"", json_escape(s)));
+    }
+    out.push(']');
+    out
 }
 
 /// 缺省 `tau_decay_seconds`（`TauConfig::default()` / `defaults.yaml` = 1800，修 3600 漂移）。
@@ -453,6 +529,10 @@ pub fn restore(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
 }
 
 /// POST /memories/promote
+///
+/// P1/P2（以 golden 为准）：入参 `episode_id`（`force` 接受并忽略，D5）；响应恰好
+/// `{episode_id, status:"ok", error:null}`；Layer1 记录缺失 → 404（D3）；命中 → 新建
+/// Layer2 `EpisodeNode`（新 id ≠ 输入 id，D4）；store 不可用 → 503（`{"detail"}`）。
 pub fn promote(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let body = match parse_json(req) {
         Ok(v) => v,
@@ -462,14 +542,153 @@ pub fn promote(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         Some(id) => id.to_string(),
         None => return unprocessable("episode_id field required"),
     };
-    if !ctx.store.node_exists(&episode_id) {
-        return not_found(&format!("Episode {episode_id} not found"));
+    match ctx.writer.promote(&episode_id, ctx.now() as f64) {
+        PromoteOutcome::Created { episode_id } => {
+            let body = format!(
+                "{{\"episode_id\":\"{}\",\"status\":\"ok\",\"error\":null}}",
+                json_escape(&episode_id)
+            );
+            HttpResponse::json(200, body)
+        }
+        PromoteOutcome::NotFound => not_found(&format!("Episode {episode_id} not found")),
+        PromoteOutcome::Unavailable { message } => unavailable(&message),
     }
+}
+
+/// 收集 multimodal 请求中的媒体 base64 字符串（按 图像 → 音频 → 视频 顺序；跳过空串）。
+fn collect_media(body: &Value) -> Vec<(MediaKind, String)> {
+    let mut out = Vec::new();
+    for (key, kind) in [
+        ("images", MediaKind::Image),
+        ("audio", MediaKind::Audio),
+        ("video", MediaKind::Video),
+    ] {
+        if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push((kind, s.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// POST /memories/multimodal
+///
+/// 设计 §2.2（真实写 + 优雅降级）：
+/// - 裁定 1：携带非空媒体且 `media_dir` 未配置 → 503 `media store not configured`（fail-closed）；
+/// - 坏/超 10MB 媒体 → skip（对齐 Python continue）；
+/// - CLIP/Whisper 恒不可用 → 全部已落盘媒体进 `unembedded_paths`、`transcription=null`、
+///   `visual_node_id=null`（不删文件）；
+/// - `text` 非空 → 落 `EpisodeNode`（落库 content 全文不截断；响应 `text` 截断 200）；空 → 不落库
+///   但仍返回非空 `episode_id`。
+pub fn write_multimodal(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let now = ctx.now() as f64;
+    let raw_text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("user")
+        .to_string();
+    // 裁定 6：declared 缺省 direct；agent + direct → inferred（复用 -14 的 resolve_source_type）。
+    let source_type = resolve_source_type(declared_source_type(&body), &source);
+
+    let items = collect_media(&body);
+    if !items.is_empty() && !ctx.writer.media_store_available() {
+        return unavailable("media store not configured");
+    }
+    let mut media_paths: Vec<String> = Vec::new();
+    let mut unembedded_paths: Vec<String> = Vec::new();
+    for (kind, b64) in items {
+        if b64.len() > MEDIA_MAX_B64_LEN {
+            continue;
+        }
+        let Some(bytes) = decode_base64(&b64) else {
+            continue;
+        };
+        match ctx.writer.save_media(kind, &bytes) {
+            Ok(path) => {
+                media_paths.push(path.clone());
+                // CLIP/Whisper 恒不可用 → 已落盘媒体全部记未嵌入（设计 §2.2）。
+                unembedded_paths.push(path);
+            }
+            Err(MediaError::NotConfigured) => {
+                return unavailable("media store not configured");
+            }
+            Err(MediaError::Io(_)) => continue,
+        }
+    }
+
+    let merged_text = raw_text.to_string();
+    let result = ctx.writer.write_multimodal(&MultimodalInput {
+        text: merged_text.clone(),
+        source,
+        source_type,
+        namespace: body
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        visibility: body
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .unwrap_or("private")
+            .to_string(),
+        metadata: body
+            .get("metadata")
+            .filter(|v| !v.is_null())
+            .map(|v| v.to_string()),
+        created_at: now,
+    });
+    if let Some(err) = &result.error {
+        return unavailable(err);
+    }
+
+    let text_json = if merged_text.is_empty() {
+        "null".to_string()
+    } else {
+        format!("\"{}\"", json_escape(&truncate(&merged_text, 200)))
+    };
     let body = format!(
-        "{{\"episode_id\":\"{}\",\"status\":\"ok\",\"error\":null}}",
-        json_escape(&episode_id)
+        "{{\"episode_id\":\"{}\",\"visual_node_id\":null,\"text\":{},\"media_paths\":{},\"unembedded_paths\":{},\"transcription\":null,\"created_at\":{},\"error\":null}}",
+        json_escape(&result.episode_id),
+        text_json,
+        json_string_array(&media_paths),
+        json_string_array(&unembedded_paths),
+        now
     );
     HttpResponse::json(200, body)
+}
+
+/// POST /memories/visual
+///
+/// 校验顺序（D9 漂移，孔明已批）：缺字段 400 → 坏 base64 400 → CLIP 不可用 503。
+/// 本机无 CLIP（R7/R8 sidecar）→ 恒 503，不写 `VisualNode`、不写文件。
+pub fn visual(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let image = body
+        .get("image_base64")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let caption = body.get("caption").and_then(|v| v.as_str()).unwrap_or("");
+    if image.is_empty() || caption.is_empty() {
+        return bad_request("image_base64 and caption required");
+    }
+    if decode_base64(image).is_none() {
+        return bad_request("Invalid base64 image data");
+    }
+    if !ctx.writer.visual_embed_available() {
+        return unavailable("CLIP embedder not available");
+    }
+    // 真实 CLIP 嵌入器留 R7/R8 sidecar：本任务不伪造 VisualNode，仍诚实 503。
+    unavailable("CLIP embedder not available")
 }
 
 /// GET /memories/audit/{node_id}

@@ -8,6 +8,7 @@
 //! 测试可经 [`OverGraphWriterBackend::store`] 取共享句柄读回（`Store::execute(GetNode)`）。
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,13 @@ use shm_engine::{
     PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep, StepOutcome, TauConfig, TauRegisterStep,
     WriteContext, WritePipeline, WriteRequest, WriteStepId,
 };
-use shm_store::{NodeLabel, PropValue, Props, Query, Store, StoreError};
+use shm_store::{NodeLabel, PropValue, Props, Query, QueryResult, Store, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
-use crate::{WriteInput, WriteResult, WriterBackend};
+use crate::{
+    MediaError, MediaKind, MultimodalInput, MultimodalResult, PromoteOutcome, WriteInput,
+    WriteResult, WriterBackend,
+};
 
 /// 默认 SSM 分类器：确定性全放行（真实 ML 权重留后续）。
 struct KeepAll;
@@ -67,11 +71,13 @@ impl PipelineStep for TauCaptureStep {
     }
 }
 
-/// 写管线可替换组件（默认：SSM 全放行 / 防御全放行 / RPE 关闭，零回归）。
+/// 写管线可替换组件（默认：SSM 全放行 / 防御全放行 / RPE 关闭 / 无媒体目录，零回归）。
 pub struct WriterOptions {
     pub classifier: Box<dyn SsmClassifier>,
     pub defense: Box<dyn DefenseChecker>,
     pub rpe_enabled: bool,
+    /// 媒体落盘目录（`None` → 携带媒体的 multimodal 请求 fail-closed 503）。
+    pub media_dir: Option<PathBuf>,
 }
 
 impl Default for WriterOptions {
@@ -80,6 +86,7 @@ impl Default for WriterOptions {
             classifier: Box::new(KeepAll),
             defense: Box::new(AllowAll),
             rpe_enabled: false,
+            media_dir: None,
         }
     }
 }
@@ -90,6 +97,8 @@ pub struct OverGraphWriterBackend {
     pipeline: WritePipeline,
     tau_initial: Arc<Mutex<f64>>,
     seq: AtomicU64,
+    media_dir: Option<PathBuf>,
+    media_seq: AtomicU64,
 }
 
 impl OverGraphWriterBackend {
@@ -124,6 +133,8 @@ impl OverGraphWriterBackend {
             pipeline,
             tau_initial: tau,
             seq: AtomicU64::new(0),
+            media_dir: opts.media_dir,
+            media_seq: AtomicU64::new(0),
         }
     }
 
@@ -182,6 +193,19 @@ impl OverGraphWriterBackend {
         let _ = store.flush()?;
         Ok(())
     }
+
+    /// 读 `EpisodeNode` props（`None` = 不存在；`Err` = store 错误/已关闭）。
+    fn read_episode_props(&self, episode_id: &str) -> Result<Option<Props>, StoreError> {
+        let mut store = self.store.borrow_mut();
+        match store.execute(&Query::GetNode {
+            label: NodeLabel::EpisodeNode,
+            key: episode_id.to_string(),
+        })? {
+            QueryResult::Nodes(rows) => Ok(rows.into_iter().next().map(|(_, props)| props)),
+            QueryResult::Empty => Ok(None),
+            _ => Ok(None),
+        }
+    }
 }
 
 impl WriterBackend for OverGraphWriterBackend {
@@ -207,6 +231,135 @@ impl WriterBackend for OverGraphWriterBackend {
             outcome,
             episode_id,
             tau_initial,
+        }
+    }
+
+    /// Layer1 → Layer2 提升（真实写）：`GetNode{EpisodeNode}` 取记录 →
+    /// 新建 Layer2 `EpisodeNode`（`source="promoted"`、`source_type="inferred"`、
+    /// `tau_initial=1.0`、新 id `promote:{seq}`）→ `flush`。
+    ///
+    /// 记录缺失 → `NotFound`（404，P2 以 golden 为准）；store 错误/已关闭 → `Unavailable`。
+    fn promote(&self, episode_id: &str, created_at: f64) -> PromoteOutcome {
+        let src = match self.read_episode_props(episode_id) {
+            Ok(Some(props)) => props,
+            Ok(None) => return PromoteOutcome::NotFound,
+            Err(e) => {
+                return PromoteOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
+        };
+        let src_str = |key: &str| match src.get(key) {
+            Some(PropValue::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let content = src_str("content");
+        let namespace = match src.get("namespace") {
+            Some(PropValue::Str(s)) => PropValue::Str(s.clone()),
+            _ => PropValue::Null,
+        };
+        let visibility = match src.get("visibility") {
+            Some(PropValue::Str(s)) if !s.is_empty() => s.clone(),
+            _ => "private".to_string(),
+        };
+        let metadata = match src.get("metadata") {
+            Some(PropValue::Str(s)) => PropValue::Str(s.clone()),
+            _ => PropValue::Null,
+        };
+
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let new_id = format!("promote:{seq}");
+        let mut props = Props::new();
+        props.insert("id".to_string(), PropValue::Str(new_id.clone()));
+        props.insert("content".to_string(), PropValue::Str(content));
+        props.insert("source".to_string(), PropValue::Str("promoted".to_string()));
+        props.insert(
+            "source_type".to_string(),
+            PropValue::Str("inferred".to_string()),
+        );
+        props.insert("namespace".to_string(), namespace);
+        props.insert("visibility".to_string(), PropValue::Str(visibility));
+        props.insert("metadata".to_string(), metadata);
+        props.insert("tau_initial".to_string(), PropValue::Float(1.0));
+        props.insert(
+            "tau_decay_seconds".to_string(),
+            PropValue::Float(TauConfig::default().tau_decay_seconds),
+        );
+        props.insert("created_at".to_string(), PropValue::Float(created_at));
+
+        let mut store = self.store.borrow_mut();
+        if let Err(e) = store.execute(&Query::UpsertNode {
+            label: NodeLabel::EpisodeNode,
+            key: new_id.clone(),
+            props,
+            dense_vector: None,
+        }) {
+            return PromoteOutcome::Unavailable {
+                message: e.to_string(),
+            };
+        }
+        if let Err(e) = store.flush() {
+            return PromoteOutcome::Unavailable {
+                message: e.to_string(),
+            };
+        }
+        PromoteOutcome::Created { episode_id: new_id }
+    }
+
+    fn media_store_available(&self) -> bool {
+        self.media_dir.is_some()
+    }
+
+    /// 落盘一份媒体：`{media_dir}/{kind}-{seq}.{ext}`（seq 单调 → 同/多次调用文件名互异）。
+    fn save_media(&self, kind: MediaKind, bytes: &[u8]) -> Result<String, MediaError> {
+        let Some(dir) = &self.media_dir else {
+            return Err(MediaError::NotConfigured);
+        };
+        std::fs::create_dir_all(dir).map_err(|e| MediaError::Io(e.to_string()))?;
+        let seq = self.media_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let path = dir.join(format!("{}-{}.{}", kind.as_str(), seq, kind.extension()));
+        std::fs::write(&path, bytes).map_err(|e| MediaError::Io(e.to_string()))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// 本机无 CLIP 嵌入器（R7/R8 sidecar）→ 恒不可用。
+    fn visual_embed_available(&self) -> bool {
+        false
+    }
+
+    /// multimodal episode 持久化：`text` 非空才写 `EpisodeNode`（`tau_initial=1.0`，
+    /// `content` 全文不截断）；空 text 不写但仍有 `episode_id`。
+    fn write_multimodal(&self, input: &MultimodalInput) -> MultimodalResult {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let episode_id = format!("mm:{}:{}", input.source, seq);
+        if input.text.is_empty() {
+            return MultimodalResult {
+                episode_id,
+                persisted: false,
+                error: None,
+            };
+        }
+        let wi = WriteInput {
+            content: input.text.clone(),
+            source: input.source.clone(),
+            force_promote: false,
+            source_type: input.source_type,
+            namespace: input.namespace.clone(),
+            visibility: input.visibility.clone(),
+            metadata: input.metadata.clone(),
+            created_at: input.created_at,
+        };
+        match self.persist_episode(&episode_id, &wi, 1.0) {
+            Ok(()) => MultimodalResult {
+                episode_id,
+                persisted: true,
+                error: None,
+            },
+            Err(e) => MultimodalResult {
+                episode_id,
+                persisted: false,
+                error: Some(e.to_string()),
+            },
         }
     }
 }
