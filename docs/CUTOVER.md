@@ -28,7 +28,7 @@
    产出 `ops/cutover_rollback_point.json`、`ops/cutover_plan.json`、`ops/cutover_report.json`。
 
 3. **真实翻转流量（宿主机，operator 手工）**
-   - 部署 Rust 主服务二进制 + systemd unit（本仓库边界内不含部署单元，由运维侧提供）。
+   - 部署 Rust 主服务二进制（须在主仓 `/home/user/shm-rs` 执行 `cargo build --release --bin shm-server`）+ systemd `--user` unit `deploy/systemd/shm-rs-server.service`（`WorkingDirectory` 硬编码数据父级 `/home/user/self-evolving-hypergraph-memory`）；数据备份见 `scripts/backup_data.py`。
    - `systemctl stop shm-python.service`
    - `systemctl start shm-rust.service`
    - 确认 Rust 服务健康（真实端点冒烟、日志无致命错误）。
