@@ -31,6 +31,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 
@@ -48,6 +49,7 @@ fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 
@@ -203,7 +205,11 @@ fn dev_mode_skips_auth_and_rate_limit() {
 
     // dev_mode 也跳过限流：max=2 时连打 5 次占位路由仍全是 501（无 429）
     for i in 0..5 {
-        let resp = handle(HttpRequest::new("GET", "/evidence/stats"), &cfg, &ctx);
+        let resp = handle(
+            HttpRequest::new("GET", "/memories/episodes/ep_x"),
+            &cfg,
+            &ctx,
+        );
         assert_eq!(resp.status, 501, "call {i}: dev_mode must skip rate limit");
     }
 }
@@ -260,7 +266,7 @@ fn readonly_token_get_is_allowed() {
 
     // 占位路由 → 501（说明通过了 auth 与 scope 校验，而非 403/401）
     let resp = handle(
-        HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer ro"),
+        HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer ro"),
         &cfg,
         &ctx,
     );
@@ -298,8 +304,9 @@ fn rate_limit_429_retry_after_and_window_recovery() {
     };
     let ctx = make_ctx(clock, rl);
 
-    let req =
-        || HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer secret");
+    let req = || {
+        HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer secret")
+    };
 
     // max 次 → 放行到 Router（占位 501）
     for i in 0..3 {
@@ -471,16 +478,23 @@ fn routes_table_equals_golden_exactly() {
         ("POST", "/ontology/relations/extract"),
         ("POST", "/ontology/evolve"),
         ("GET", "/ontology/entity/{entity_id}/attributes"),
+        // R7-24: 6 条系统/记忆读路由
+        ("GET", "/sessions/{session_id}/memories"),
+        ("GET", "/evidence/stats"),
+        ("POST", "/index/rebuild"),
+        ("GET", "/procedural/patterns"),
+        ("GET", "/conceptual/concepts"),
+        ("POST", "/conceptual/analyze"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 57);
+    assert_eq!(implemented.len(), 63);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        10,
-        "the other 10 routes must be Placeholder"
+        4,
+        "the other 4 routes must be Placeholder"
     );
 }
 
@@ -493,11 +507,11 @@ fn placeholder_routes_return_501() {
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
 
-    // R7-23 后仅剩 10 条占位（R7 之前用 /communities、/hyperedges、/ontology/evolve 作样本）
+    // R7-24 后仅剩 4 条占位（R7 之前用 /communities、/hyperedges、/ontology/evolve 作样本）
     for req in [
-        HttpRequest::new("GET", "/evidence/stats").header("Authorization", "Bearer secret"),
-        HttpRequest::new("POST", "/index/rebuild").header("Authorization", "Bearer secret"),
-        HttpRequest::new("POST", "/conceptual/analyze").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/memories/visual").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/memories/visual/v-1").header("Authorization", "Bearer secret"),
+        HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer secret"),
     ] {
         let path = req.path.clone();
         let resp = handle(req, &cfg, &ctx);
@@ -553,8 +567,15 @@ fn r7_routes_are_dispatched_not_placeholder() {
         ("POST", "/ontology/relations/extract", r#"{"text":"hi"}"#),
         ("POST", "/ontology/evolve", "{}"),
         ("GET", "/ontology/entity/e-1/attributes", ""),
+        // R7-24: 6 条系统/记忆读路由
+        ("GET", "/sessions/s-1/memories", ""),
+        ("GET", "/evidence/stats", ""),
+        ("POST", "/index/rebuild", ""),
+        ("GET", "/procedural/patterns", ""),
+        ("GET", "/conceptual/concepts", ""),
+        ("POST", "/conceptual/analyze", ""),
     ];
-    assert_eq!(cases.len(), 28);
+    assert_eq!(cases.len(), 34);
     for (method, path, body) in cases {
         let mut req = HttpRequest::new(method, path).header("Authorization", "Bearer secret");
         if !body.is_empty() {

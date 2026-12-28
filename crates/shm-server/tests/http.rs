@@ -118,11 +118,11 @@ fn auth_tokens_env_injection() {
 #[test]
 fn dev_mode_env_bypasses_auth_in_handle() {
     // DEV_MODE=TRUE → 无 token 直达 Router（占位 501 而非 401）
-    // R7-23 后 /communities 已实现，改用仍占位的 /evidence/stats 作样本。
+    // R7-24 后 /evidence/stats 已实现，改用仍占位的 /memories/episodes/ep_x 作样本。
     let cfg = build_http_config(&env_of(&[("DEV_MODE", "TRUE")]));
     let ctx = build_context(&cfg);
     let resp = shm_http::handle(
-        shm_http::HttpRequest::new("GET", "/evidence/stats"),
+        shm_http::HttpRequest::new("GET", "/memories/episodes/ep_x"),
         &cfg,
         &ctx,
     );
@@ -132,7 +132,7 @@ fn dev_mode_env_bypasses_auth_in_handle() {
     let cfg = build_http_config(&BTreeMap::new());
     let ctx = build_context(&cfg);
     let resp = shm_http::handle(
-        shm_http::HttpRequest::new("GET", "/evidence/stats"),
+        shm_http::HttpRequest::new("GET", "/memories/episodes/ep_x"),
         &cfg,
         &ctx,
     );
@@ -358,10 +358,10 @@ fn full_chain_over_port_zero_loopback() {
         "content-length must match body: {head:?}"
     );
 
-    // 3) admin token + 占位路由 → 501（R7-23 后 /communities 已实现，改用仍占位的 /evidence/stats）
+    // 3) admin token + 占位路由 → 501（R7-24 后 /evidence/stats 已实现，改用仍占位的 /memories/episodes/ep_x）
     let resp = roundtrip(
         addr,
-        "GET /evidence/stats HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
+        "GET /memories/episodes/ep_x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
     );
     assert!(
         resp.starts_with("HTTP/1.1 501 Not Implemented\r\n"),

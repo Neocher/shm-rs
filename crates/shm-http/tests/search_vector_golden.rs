@@ -67,6 +67,7 @@ fn make_ctx(
         dream: shm_http::DreamShared::default(),
         candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
     }
 }
 
@@ -197,6 +198,7 @@ fn http_search_vector_matches_golden() {
             dream: shm_http::DreamShared::default(),
             candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
             ontology: shm_http::OntologyRegistry::default(),
+            evidence: None,
         };
         let req = authed(
             "/search/vector",
