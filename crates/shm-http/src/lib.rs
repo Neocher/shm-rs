@@ -174,10 +174,15 @@ pub fn read_rel_neighbors<S: Store>(
     out
 }
 
-/// 执行一条读边 query：`Edges` 原样返回；NotFound/其他错误 → 空（对齐 Python `except`）。
+/// 每向读边上限（对齐 Python `get_entity_relations` 出/入各 `LIMIT 200`、
+/// `get_rel_neighbors` 出边 `LIMIT 200`；design §1.1 / §1.2 / 硬要求 #2）。
+pub const RELATION_EDGE_LIMIT: usize = 200;
+
+/// 执行一条读边 query：`Edges` 截断到 [`RELATION_EDGE_LIMIT`]（先 LIMIT 再过滤——对齐
+/// Python：GQL 先 `LIMIT 200`，Python 侧再按 `predicate`/谓词过滤）；NotFound/其他错误 → 空。
 fn read_edges<S: Store>(store: &mut S, query: &Query) -> Vec<EdgeRef> {
     match store.execute(query) {
-        Ok(QueryResult::Edges(edges)) => edges,
+        Ok(QueryResult::Edges(edges)) => edges.into_iter().take(RELATION_EDGE_LIMIT).collect(),
         _ => Vec::new(),
     }
 }

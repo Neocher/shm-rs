@@ -163,9 +163,13 @@ fn apply_write_set(store: &mut OverGraphStore, ws: &WriteSet) {
 
 // ─────────────────────────── 读逻辑（镜像 shm_http::read_entity_relations / read_rel_neighbors） ───────────────────────────
 
+/// 每向读边上限（对齐 Python 出/入各 `LIMIT 200`、neighbors 出边 `LIMIT 200`）。
+const RELATION_EDGE_LIMIT: usize = 200;
+
 fn read_edges(store: &mut OverGraphStore, query: &Query) -> Vec<EdgeRef> {
     match store.execute(query) {
-        Ok(QueryResult::Edges(edges)) => edges,
+        // 先 LIMIT 200 再按 predicate 过滤（镜像 `shm_http::read_relations` 消费侧截断）。
+        Ok(QueryResult::Edges(edges)) => edges.into_iter().take(RELATION_EDGE_LIMIT).collect(),
         // 未知节点 → `resolve_node_id` 返 NotFound；对齐 Python `except` → 空（不 404/500）。
         Err(StoreError::NotFound(_)) => Vec::new(),
         other => panic!("unexpected query result: {other:?}"),
@@ -601,6 +605,75 @@ fn duplicate_upsert_edge_triple_is_idempotent() {
         other => panic!("expected Edges, got {other:?}"),
     };
     assert_eq!(edges.len(), 1, "重复 UpsertEdge 同三元组不得重复建边");
+
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// B1：`IncomingEdges` 的 `NeighborOptions.limit = Some(200)`（对齐 Python 入边 `LIMIT 200`）。
+#[test]
+fn incoming_edges_are_limited_to_200() {
+    let _g = common::db_guard();
+    let dir = common::fresh_dir("relations_in_limit");
+    let mut store = OverGraphStore::open_dense(&dir).expect("open_dense fresh");
+
+    let target = NodeRef {
+        label: NodeLabel::EntityNode,
+        key: "ent_target".to_string(),
+    };
+    store
+        .execute(&Query::UpsertNode {
+            label: NodeLabel::EntityNode,
+            key: target.key.clone(),
+            props: Props::new(),
+            dense_vector: None,
+        })
+        .expect("upsert target");
+    for i in 0..250 {
+        let key = format!("ent_src_{i:03}");
+        store
+            .execute(&Query::UpsertNode {
+                label: NodeLabel::EntityNode,
+                key: key.clone(),
+                props: Props::new(),
+                dense_vector: None,
+            })
+            .expect("upsert src");
+        let mut props = Props::new();
+        props.insert("predicate".to_string(), PropValue::Str("LIKES".to_string()));
+        props.insert("confidence".to_string(), PropValue::Float(0.5));
+        store
+            .execute(&Query::UpsertEdge {
+                from: NodeRef {
+                    label: NodeLabel::EntityNode,
+                    key,
+                },
+                to: target.clone(),
+                label: EdgeLabel::Rel("LIKES".to_string()),
+                props,
+            })
+            .expect("upsert edge");
+    }
+
+    let incoming = match store
+        .execute(&Query::IncomingEdges {
+            node: target.clone(),
+            label: None,
+        })
+        .expect("IncomingEdges")
+    {
+        QueryResult::Edges(edges) => edges,
+        other => panic!("expected Edges, got {other:?}"),
+    };
+    assert_eq!(
+        incoming.len(),
+        200,
+        "入边超过 200 条必须截断到 200（Python 入边 LIMIT 200）"
+    );
+    for e in &incoming {
+        assert_eq!(e.to, target);
+        assert_ne!(e.from, target);
+    }
 
     drop(store);
     let _ = fs::remove_dir_all(&dir);

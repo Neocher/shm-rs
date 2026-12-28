@@ -16,7 +16,7 @@
 //! hermetic：纯内存 fake backend / fake Store；不起 socket、不碰 DB 文件。
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -587,4 +587,74 @@ fn read_entity_relations_merges_out_then_in_overrides() {
     let c = likes.get("ent_c").expect("ent_c slot");
     assert_eq!(c.confidence, 0.4);
     assert_eq!(c.direction, None, "出边槽不得带 direction");
+}
+
+// ─────────────────────────── B1：每向 LIMIT 200（对齐 Python LIMIT 200） ───────────────────────────
+
+/// 250 条同谓词 REL 出边 → `read_rel_neighbors` 返回 200 条且结果 ⊆ 输入集
+/// （Python `get_rel_neighbors` 出边 `LIMIT 200`）。
+#[test]
+fn neighbors_limit_200_truncates_out_edges() {
+    let edges: Vec<EdgeRef> = (0..250)
+        .map(|i| {
+            rel_edge(
+                "ent_a",
+                &format!("ent_dst_{i:03}"),
+                "LIKES",
+                &[
+                    ("predicate", PropValue::Str("LIKES".to_string())),
+                    ("confidence", PropValue::Float(0.5)),
+                ],
+            )
+        })
+        .collect();
+    let input_dsts: BTreeSet<String> = edges.iter().map(|e| e.to.key.clone()).collect();
+    let mut store = FakeStore { edges };
+
+    let neighbors = read_rel_neighbors(&mut store, "ent_a", None);
+    assert_eq!(
+        neighbors.len(),
+        200,
+        "250 条出边必须截断到 200（Python LIMIT 200）"
+    );
+    for n in &neighbors {
+        assert!(
+            input_dsts.contains(&n.dst_id),
+            "结果必须 ⊆ 输入集：{}",
+            n.dst_id
+        );
+        assert_eq!(n.predicate, "LIKES");
+    }
+}
+
+/// 出向 250 条不同 dst 的 REL 边 → `read_entity_relations` 展开后 out 槽位数 == 200（不 250）
+/// （Python `get_entity_relations` 出边 `LIMIT 200`）。
+#[test]
+fn relations_limit_200_truncates_out_slots() {
+    let edges: Vec<EdgeRef> = (0..250)
+        .map(|i| {
+            rel_edge(
+                "ent_a",
+                &format!("ent_dst_{i:03}"),
+                "LIKES",
+                &[
+                    ("predicate", PropValue::Str("LIKES".to_string())),
+                    ("confidence", PropValue::Float(0.5)),
+                ],
+            )
+        })
+        .collect();
+    let input_dsts: BTreeSet<String> = edges.iter().map(|e| e.to.key.clone()).collect();
+    let mut store = FakeStore { edges };
+
+    let rels = read_entity_relations(&mut store, "ent_a");
+    let slots: usize = rels.values().map(BTreeMap::len).sum();
+    assert_eq!(
+        slots, 200,
+        "出向 250 条不同 dst 的 REL 边展开后必须只剩 200 个 out 槽位（Python LIMIT 200）"
+    );
+    assert_eq!(rels.len(), 1, "只有一个谓词桶");
+    for dst in rels["LIKES"].keys() {
+        assert!(input_dsts.contains(dst), "槽位 dst 必须 ⊆ 输入集：{dst}");
+    }
 }

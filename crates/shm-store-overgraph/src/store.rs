@@ -312,6 +312,8 @@ impl Store for OverGraphStore {
                 let opts = NeighborOptions {
                     direction: Direction::Incoming,
                     edge_label_filter: filter,
+                    // 对齐 Python 入边 GQL `LIMIT 200`（design §1.1 / 硬要求 #2）。
+                    limit: Some(200),
                     ..Default::default()
                 };
                 let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
