@@ -10,8 +10,9 @@ use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
 use crate::whitelist::{QueryBlock, validate_readonly_query};
 use crate::{
-    DeleteNamespaceOutcome, MediaError, MediaKind, MultimodalInput, PromoteOutcome, RelationItem,
-    RelationsOutcome, RestoreOutcome, WriteInput, WriteResult,
+    DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, MediaError, MediaKind, MultimodalInput,
+    PromoteOutcome, RelationItem, RelationsOutcome, RestoreOutcome, RetrieveRequest, Strategy,
+    WriteInput, WriteResult,
 };
 
 /// 批量 episodes 上限（P3：超限 → 422 `too many episodes (max 100)`）。
@@ -355,7 +356,23 @@ pub fn write_batch(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     )
 }
 
+/// JSON 字段 → bool（缺省用 `default`；非 bool → 422 `{"detail":...}`）。
+fn parse_bool_field(body: &Value, name: &str, default: bool) -> Result<bool, HttpResponse> {
+    match body.get(name) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(unprocessable(&format!("{name} must be a boolean"))),
+    }
+}
+
 /// POST /memories/retrieve
+///
+/// 全字段解析（8 字段对齐 golden `request_fields`）+ 映射 golden 4 字段响应
+/// （`results`/`degraded`/`strategy`/`query`；`total_found`/`latency_ms` 不进响应）。
+///
+/// 校验：缺/非 str `query` → 422；`top_k` 非整数或 `<1`/`>200` → 422；
+/// bool 字段非 bool → 422；`namespace` 非 str → 422；`session_ts` 非 number → 422；
+/// `strategy` 未知/空 → `auto`（静默回落，不 422）。
 pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let body = match parse_json(req) {
         Ok(v) => v,
@@ -365,7 +382,50 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         Some(q) => q,
         None => return unprocessable("query field required"),
     };
-    let result = ctx.retrieval.retrieve(query);
+    let top_k = match body.get("top_k") {
+        None => DEFAULT_RETRIEVE_TOP_K,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=200).contains(&n) => n as usize,
+            _ => return unprocessable("top_k must be an integer between 1 and 200"),
+        },
+    };
+    let strategy = Strategy::from_raw(body.get("strategy").and_then(|v| v.as_str()));
+    let include_shared = match parse_bool_field(&body, "include_shared", true) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let include_archived = match parse_bool_field(&body, "include_archived", false) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let include_audit = match parse_bool_field(&body, "include_audit", false) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let namespace = match body.get("namespace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return unprocessable("namespace must be a string"),
+    };
+    let session_ts = match body.get("session_ts") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(f) => Some(f),
+            None => return unprocessable("session_ts must be a number"),
+        },
+    };
+
+    let rreq = RetrieveRequest {
+        query: query.to_string(),
+        top_k,
+        strategy,
+        include_shared,
+        include_archived,
+        namespace,
+        session_ts,
+        include_audit,
+    };
+    let result = ctx.retrieval.retrieve(&rreq);
     let results = serialize_results(&result.results);
     HttpResponse::json(
         200,

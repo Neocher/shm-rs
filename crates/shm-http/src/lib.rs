@@ -12,7 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use shm_engine::PipelineOutcome;
 use shm_model::SourceType;
-use shm_retrieval::FusedItem;
+use shm_retrieval::Clock as BudgetClock;
+pub use shm_retrieval::Strategy;
+pub use shm_retrieval::pipeline::CandidateSource;
+use shm_retrieval::{
+    Candidate, DEFAULT_MAX_APPEND, DEFAULT_RETRIEVE_BUDGET_S, ExpansionCandidate, ExpansionChannel,
+    ExpansionChannelFn, FusedItem, FusionWeights, IdentityReranker, Reranker, RetrievePipeline,
+    run_retrieve_pipeline,
+};
 use shm_store::IndexError;
 
 pub mod embed;
@@ -32,7 +39,8 @@ pub use embed::{
     EmbedError, FixedEmbedder, HttpEmbed,
 };
 pub use vector_search::{
-    FlatVectorRetrievalBackend, LoadError, load_fixed_embedder, load_flat_index,
+    FUSION_VECTOR_TOPK, FlatVectorRetrievalBackend, LoadError, VectorOnlyCandidateSource,
+    load_fixed_embedder, load_flat_index,
 };
 
 pub use middleware::{
@@ -50,9 +58,40 @@ pub trait StoreBackend {
     fn node_exists(&self, id: &str) -> bool;
 }
 
-/// 检索占位（retrieve/search/query；真实 embedding/store 接 M7/M8）。
+/// `POST /memories/retrieve` top_k 缺省值（SDD-001 §2.5 `top_k_fusion=30`）。
+pub const DEFAULT_RETRIEVE_TOP_K: usize = 30;
+
+/// 检索请求（8 字段对齐 golden `request_fields`；`strategy` 闭域，未知→`Auto`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetrieveRequest {
+    pub query: String,
+    pub top_k: usize,
+    pub strategy: Strategy,
+    pub include_shared: bool,
+    pub include_archived: bool,
+    pub namespace: Option<String>,
+    pub session_ts: Option<f64>,
+    pub include_audit: bool,
+}
+
+impl Default for RetrieveRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            top_k: DEFAULT_RETRIEVE_TOP_K,
+            strategy: Strategy::Auto,
+            include_shared: true,
+            include_archived: false,
+            namespace: None,
+            session_ts: None,
+            include_audit: false,
+        }
+    }
+}
+
+/// 检索后端（retrieve 接收全字段 [`RetrieveRequest`]；search_vector 走向量索引）。
 pub trait RetrievalBackend {
-    fn retrieve(&self, query: &str) -> RetrieveResult;
+    fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult;
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError>;
 }
 
@@ -309,11 +348,130 @@ impl StoreBackend for InMemoryStoreBackend {
 pub struct InMemoryRetrievalBackend;
 
 impl RetrievalBackend for InMemoryRetrievalBackend {
-    fn retrieve(&self, _query: &str) -> RetrieveResult {
+    fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
         RetrieveResult {
             results: Vec::new(),
             degraded: false,
-            strategy: "auto".to_string(),
+            strategy: req.strategy.as_str().to_string(),
+        }
+    }
+
+    fn search_vector(&self, _query: &str, _limit: usize) -> Result<VectorResult, SearchError> {
+        Ok(VectorResult {
+            results: Vec::new(),
+            faiss_id: 0,
+        })
+    }
+}
+
+/// 扩展通道闭包（backend 持有所有权，调用时借出 [`ExpansionChannelFn`]）。
+type ExpansionFn = Box<dyn Fn(&[FusedItem]) -> Vec<ExpansionCandidate>>;
+
+/// 三路全空的候选源（默认空检索语义）。
+pub struct EmptyCandidateSource;
+
+impl CandidateSource for EmptyCandidateSource {
+    fn vector(&self, _q: &str) -> Vec<Candidate> {
+        Vec::new()
+    }
+    fn bm25(&self, _q: &str) -> Vec<Candidate> {
+        Vec::new()
+    }
+    fn entity(&self, _q: &str) -> Vec<Candidate> {
+        Vec::new()
+    }
+}
+
+/// 三路 FUSION 检索 backend：注入 [`CandidateSource`] + 管线配置（权重/rerank/扩展/预算）。
+///
+/// `bm25`/`entity` 两通道是否非空取决于注入的 `CandidateSource`；真实向量源见
+/// [`vector_search::VectorOnlyCandidateSource`]（仅 vector 通道真实，D2/D3）。
+pub struct FusionRetrievalBackend {
+    source: Box<dyn CandidateSource>,
+    weights: FusionWeights,
+    reranker: Box<dyn Reranker>,
+    channels: Vec<(ExpansionChannel, ExpansionFn)>,
+    max_append: [usize; 4],
+    budget_s: f64,
+    clock: Rc<dyn BudgetClock>,
+}
+
+impl FusionRetrievalBackend {
+    /// 由候选源 + 预算时钟构造（默认权重 / `IdentityReranker` / 空扩展通道 / 3.0s 预算）。
+    pub fn new(source: Box<dyn CandidateSource>, clock: Rc<dyn BudgetClock>) -> Self {
+        Self {
+            source,
+            weights: FusionWeights::default(),
+            reranker: Box::new(IdentityReranker),
+            channels: Vec::new(),
+            max_append: [DEFAULT_MAX_APPEND; 4],
+            budget_s: DEFAULT_RETRIEVE_BUDGET_S,
+            clock,
+        }
+    }
+
+    /// 空候选源（三路全空 → 空结果 200）。
+    pub fn empty(clock: Rc<dyn BudgetClock>) -> Self {
+        Self::new(Box::new(EmptyCandidateSource), clock)
+    }
+
+    /// 覆盖三路融合权重。
+    pub fn with_weights(mut self, weights: FusionWeights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    /// 覆盖重排器（默认 `IdentityReranker`）。
+    pub fn with_reranker(mut self, reranker: Box<dyn Reranker>) -> Self {
+        self.reranker = reranker;
+        self
+    }
+
+    /// 覆盖预算（秒）。
+    pub fn with_budget_s(mut self, budget_s: f64) -> Self {
+        self.budget_s = budget_s;
+        self
+    }
+
+    /// 覆盖每扩展通道 `max_append` 上限。
+    pub fn with_max_append(mut self, max_append: [usize; 4]) -> Self {
+        self.max_append = max_append;
+        self
+    }
+
+    /// 挂载一个受控扩展通道。
+    pub fn with_channel(mut self, channel: ExpansionChannel, f: ExpansionFn) -> Self {
+        self.channels.push((channel, f));
+        self
+    }
+}
+
+impl RetrievalBackend for FusionRetrievalBackend {
+    fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
+        let chan_refs: Vec<ExpansionChannelFn<'_>> = self
+            .channels
+            .iter()
+            .map(|(c, f)| (*c, &**f as &dyn Fn(&[FusedItem]) -> Vec<ExpansionCandidate>))
+            .collect();
+        let pl = RetrievePipeline {
+            weights: self.weights,
+            reranker: self.reranker.as_ref(),
+            channels: &chan_refs,
+            max_append: self.max_append,
+        };
+        let resp = run_retrieve_pipeline(
+            &req.query,
+            req.strategy,
+            self.budget_s,
+            self.clock.as_ref(),
+            req.top_k,
+            self.source.as_ref(),
+            &pl,
+        );
+        RetrieveResult {
+            results: resp.results,
+            degraded: resp.degraded,
+            strategy: resp.strategy_used.as_str().to_string(),
         }
     }
 
