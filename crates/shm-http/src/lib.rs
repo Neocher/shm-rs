@@ -24,6 +24,7 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod dream_status;
 pub mod embed;
 pub mod handlers;
 pub mod middleware;
@@ -36,6 +37,7 @@ pub mod whitelist;
 pub mod working_memory;
 pub mod writer;
 
+pub use dream_status::{DreamShared, DreamSnapshot, DreamState};
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
     EmbedError, FixedEmbedder, HttpEmbed,
@@ -732,6 +734,8 @@ pub struct AppContext {
     pub rate_limiter: RateLimiter,
     /// 会话级工作记忆（进程内，不落 GraphLite、不持久化、不审计；P3）。
     pub working_memory: WorkingMemory,
+    /// R6 dream 调度共享快照（与 shm-server 调度线程共用；`/health` 读它）。
+    pub dream: DreamShared,
 }
 
 impl AppContext {
@@ -805,5 +809,6 @@ pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
             clock,
         ),
         working_memory: WorkingMemory::new(),
+        dream: DreamShared::default(),
     }
 }

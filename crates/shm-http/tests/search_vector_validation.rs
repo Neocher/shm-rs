@@ -50,6 +50,7 @@ fn make_ctx(clock: Rc<dyn Clock>, backend: FlatVectorRetrievalBackend) -> AppCon
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), clock),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     }
 }
 

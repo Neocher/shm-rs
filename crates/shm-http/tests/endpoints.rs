@@ -33,6 +33,7 @@ fn make_ctx(clock: Rc<dyn Clock>) -> AppContext {
             clock,
         ),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     }
 }
 

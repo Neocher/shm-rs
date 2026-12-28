@@ -197,6 +197,7 @@ fn run_real_shadow() -> ShadowReport {
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), clock),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     };
 
     let mut matched = 0usize;

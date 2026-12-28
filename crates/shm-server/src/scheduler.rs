@@ -1,0 +1,149 @@
+//! R6 — 后台 dream 调度线程（薄循环 + 生命周期管理）。
+//!
+//! 复用 `shm_engine::dream` 纯函数与 `shm_http::dream_status::DreamShared`：
+//! 循环只做「取 now → `shared.tick` → `runner.run` → `shared.complete`」，线程自身
+//! 负责 `catch_unwind`（panic 不静默死，释放 `is_running` 后继续）与 `stop_and_join`
+//! （停旗分片检查，join 有界）。本任务 `runner` 默认 [`NoopDreamRunner`]（无 8 步业务，D3）。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use shm_http::dream_status::{DreamShared, DreamSnapshot, DreamState};
+
+use shm_engine::dream::{DreamSchedulerConfig, TriggerMode};
+
+/// 可注入时钟（f64 秒，Unix epoch）。测试注入 `ManualClock`（零真 sleep）。
+pub type NowFn = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// 墙钟（默认 `NowFn`）。
+pub fn system_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// 触发后执行体（默认 no-op；真实 8 步 `DreamPipeline` 留 -21/-22，D3）。
+pub trait DreamRunner: Send + Sync {
+    fn run(&mut self, mode: TriggerMode);
+}
+
+/// 默认执行体：只打日志，不执行业务。
+pub struct NoopDreamRunner;
+
+impl DreamRunner for NoopDreamRunner {
+    fn run(&mut self, mode: TriggerMode) {
+        eprintln!("dream: trigger mode={mode:?} (noop runner; pipeline not wired yet)");
+    }
+}
+
+/// 调度线程句柄：`stop_and_join` 置停旗并 join（join 有界）。
+pub struct SchedulerHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl SchedulerHandle {
+    /// 置停旗并 join：线程在下一个检查点退出（最多等待一个 `SLEEP_SLICE`）。
+    pub fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for SchedulerHandle {
+    fn drop(&mut self) {
+        // 未显式 stop_and_join 时也要让线程最终退出（不在 Drop 里阻塞 join）。
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 休眠分片：停旗置位后线程至多再等一个分片即退出（长 tick 不阻塞 join，硬要求 3）。
+const SLEEP_SLICE: Duration = Duration::from_millis(5);
+
+fn sleep_interruptible(stop: &AtomicBool, tick: Duration) {
+    let mut remaining = tick;
+    while !stop.load(Ordering::SeqCst) && !remaining.is_zero() {
+        let chunk = remaining.min(SLEEP_SLICE);
+        thread::sleep(chunk);
+        remaining -= chunk;
+    }
+}
+
+/// 启动后台调度线程。
+///
+/// 同步 tick：`now → shared.tick → runner.run → shared.complete`；任意 panic 由
+/// `catch_unwind(AssertUnwindSafe(..))` 接住 → `shared.abort(now)` 释放 `is_running`
+/// （间隔门保留）→ `eprintln` 留痕 → 继续下一 tick（线程不退出）。
+pub fn spawn_scheduler(
+    shared: DreamShared,
+    cfg: DreamSchedulerConfig,
+    tick: Duration,
+    now_fn: NowFn,
+    mut runner: Box<dyn DreamRunner>,
+) -> SchedulerHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let join = thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            let now = now_fn();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(mode) = shared.tick(now, &cfg) {
+                    runner.run(mode);
+                    shared.complete(now);
+                }
+            }));
+            if result.is_err() {
+                shared.abort(now);
+                eprintln!("scheduler: tick panicked; run aborted, thread continues");
+            }
+            sleep_interruptible(&stop_flag, tick);
+        }
+    });
+    SchedulerHandle {
+        stop,
+        join: Some(join),
+    }
+}
+
+/// 从 `config` 的 `dream` 段读三阈值（缺省 300 / 200 / 600）。非法类型/负数按缺省回退。
+pub fn dream_config_from(config: &crate::config::Config) -> DreamSchedulerConfig {
+    let idle_timeout_seconds = config
+        .get("dream", "idle_timeout_seconds")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(300.0);
+    let accum_threshold = config
+        .get("dream", "accum_threshold")
+        .and_then(|v| v.as_i64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(200);
+    let min_interval_seconds = config
+        .get("dream", "min_interval_seconds")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(600.0);
+    DreamSchedulerConfig {
+        idle_timeout_seconds,
+        accum_threshold,
+        min_interval_seconds,
+    }
+}
+
+/// P5：三项覆盖参数只读记录（不实现，D2）——`(max_dream_duration_seconds,
+/// cpu_affinity_low_priority, memory_limit_mb)`。
+pub fn recorded_only(config: &crate::config::Config) -> (Option<f64>, Option<bool>, Option<i64>) {
+    (
+        config
+            .get("dream", "max_dream_duration_seconds")
+            .and_then(|v| v.as_f64()),
+        config
+            .get("dream", "cpu_affinity_low_priority")
+            .and_then(|v| v.as_bool()),
+        config
+            .get("dream", "memory_limit_mb")
+            .and_then(|v| v.as_i64()),
+    )
+}

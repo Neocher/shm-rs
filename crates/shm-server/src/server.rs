@@ -72,13 +72,34 @@ impl Server {
         flush: Option<Box<dyn FnOnce()>>,
     ) -> std::io::Result<()> {
         let ctx = crate::http::build_context(&cfg);
+        self.serve_loop(&cfg, &ctx, flush)
+    }
+
+    /// 接受循环（注入配置 + 注入 `AppContext`）：R6 `main` 用它与后台调度线程共享
+    /// `DreamShared`（真实 `/health` 读实时 dream 值）。`serve_with` 等价于此函数的
+    /// 「默认上下文」版本（既有测试不改）。
+    pub fn serve_with_context(
+        &self,
+        cfg: HttpConfig,
+        ctx: AppContext,
+        flush: Option<Box<dyn FnOnce()>>,
+    ) -> std::io::Result<()> {
+        self.serve_loop(&cfg, &ctx, flush)
+    }
+
+    fn serve_loop(
+        &self,
+        cfg: &HttpConfig,
+        ctx: &AppContext,
+        flush: Option<Box<dyn FnOnce()>>,
+    ) -> std::io::Result<()> {
         let result = loop {
             if self.is_shutting_down() {
                 break Ok(());
             }
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
-                    handle_connection(stream, &cfg, &ctx);
+                    handle_connection(stream, cfg, ctx);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL_INTERVAL);

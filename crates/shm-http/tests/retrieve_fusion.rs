@@ -43,6 +43,7 @@ fn ctx_with(retrieval: Box<dyn RetrievalBackend>) -> AppContext {
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), default_clock()),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     }
 }
 
