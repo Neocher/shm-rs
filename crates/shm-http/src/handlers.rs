@@ -1174,21 +1174,76 @@ fn not_readonly_blocked() -> HttpResponse {
 }
 
 /// POST /memories/dream/trigger
+///
+/// 三态（golden `{dream_id, status, error}`）：
+/// - 已运行 → 200 `status:"running"`，不跑管线、`run_count` 不变；
+/// - 未运行 → `trigger_explicit` → 同步跑 8 步 → `Ok` 200 `status:"ok"`（`run_count`+1）/
+///   `Err` 200 `status:"error"` + `abort` 释放 `is_running`、不计数；
+/// - 调度器不可用 → 503 `{"detail":"Dream scheduler not available"}`。
 pub fn dream_trigger(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
-    let dream_id = format!("dream_{}", ctx.now());
-    let body = format!(
-        "{{\"dream_id\":\"{}\",\"status\":\"ok\",\"error\":null}}",
-        dream_id
-    );
-    HttpResponse::json(200, body)
+    if !ctx.dream.is_available() {
+        return unavailable("Dream scheduler not available");
+    }
+    let now_u = ctx.now();
+    let now = now_u as f64;
+    if ctx.dream.trigger_explicit().is_none() {
+        let id = crate::dream_run::dream_id(now_u, ctx.dream.snapshot().run_count);
+        return HttpResponse::json(
+            200,
+            format!("{{\"dream_id\":\"{id}\",\"status\":\"running\",\"error\":null}}"),
+        );
+    }
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let result =
+        crate::dream_run::run_dream_pipeline(now, &crate::dream_run::EmptyDreamDataSource, &sink);
+    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now)
+}
+
+/// POST /dream/reset
+///
+/// `force_stop`（只清 `is_running`，D4）→ 重新显式触发 → 同步跑 8 步 → 统一 trigger
+/// 形状 `{dream_id, status, error}`（D2）。不可用 → 503。
+pub fn dream_reset(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    if !ctx.dream.is_available() {
+        return unavailable("Dream scheduler not available");
+    }
+    let now_u = ctx.now();
+    let now = now_u as f64;
+    ctx.dream.force_stop();
+    // force_stop 之后 `trigger_explicit` 必 `Some(Explicit)`。
+    let _ = ctx.dream.trigger_explicit();
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let result =
+        crate::dream_run::run_dream_pipeline(now, &crate::dream_run::EmptyDreamDataSource, &sink);
+    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now)
 }
 
 /// POST /dream/notify
-pub fn dream_notify(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    match parse_json(req) {
-        Ok(_) => HttpResponse::json(200, "{\"status\":\"ok\",\"error\":null}"),
-        Err(resp) => resp,
+///
+/// 校验 `{node_ids: [..], source?: string}`（非对象 / 缺 `node_ids` / 非数组 / `source`
+/// 非字符串 → 422 `{"detail":...}`），成功则 `record_new_nodes(len)` +
+/// `record_activity(now)`（激活 accum 触发路径），恒 200 `{"status":"ok","error":null}`
+/// （D3）。不判 `available`（fire-and-forget，P5）。
+pub fn dream_notify(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !body.is_object() {
+        return unprocessable("body must be an object");
     }
+    let ids = match body.get("node_ids") {
+        Some(v) if v.is_array() => v.as_array().expect("is_array 已判"),
+        _ => return unprocessable("node_ids must be an array"),
+    };
+    if let Some(src) = body.get("source")
+        && !src.is_string()
+    {
+        return unprocessable("source must be a string");
+    }
+    ctx.dream.record_new_nodes(ids.len());
+    ctx.dream.record_activity(ctx.now() as f64);
+    HttpResponse::json(200, "{\"status\":\"ok\",\"error\":null}")
 }
 
 /// `FusedItem` 列表 → JSON 数组（占位返回恒空；字段形状供 M7/M8 接线）。
