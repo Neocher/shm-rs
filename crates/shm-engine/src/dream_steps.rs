@@ -516,12 +516,14 @@ pub fn persist(
             label: NodeLabel::CommunityNode,
             key: comm.id.clone(),
             props,
+            dense_vector: None,
         });
         let he_key = format!("he_{}", comm.id);
         queries.push(Query::UpsertNode {
             label: NodeLabel::HyperedgeNode,
             key: he_key.clone(),
             props: Props::new(),
+            dense_vector: None,
         });
         for m in &comm.members {
             queries.push(Query::UpsertEdge {

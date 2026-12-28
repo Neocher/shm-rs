@@ -6,3 +6,9 @@ edition = "2024"
 [dependencies]
 overgraph = "0.18.2"
 shm-store = { path = "../shm-store" }
+
+# 测试 helper 二进制 `hold_lock`（src/bin/hold_lock.rs）依赖 cargo 自动发现，
+# 不写显式 bin 目标声明：避免 task-36 的 cutover.py `check_g2`（按「bin 目标」子串判断）
+# 把测试 helper 误判为「Rust 可运行单元（shm-server）已就绪」。bin 名仍是 hold_lock，
+# `env!("CARGO_BIN_EXE_hold_lock")` 照常可用。待 R3 引入 shm-server 后 check_g2 转 True，
+# 届时 test_cutover.py::test_real_state_blocked_g1_g2 的 G2 断言需在 R3 任务同步更新。

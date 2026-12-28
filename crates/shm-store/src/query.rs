@@ -53,6 +53,8 @@ pub enum Query {
         label: NodeLabel,
         key: String,
         props: Props,
+        /// 可选 512 维向量（写入向量索引；`None` = 不写向量）。
+        dense_vector: Option<Vec<f32>>,
     },
     GetNode {
         label: NodeLabel,

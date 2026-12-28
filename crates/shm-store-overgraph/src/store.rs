@@ -1,11 +1,12 @@
 //! OverGraph 后端：`Store` trait 实现（open/close/connect + execute/stats/begin_tx）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
 use overgraph::{
-    DEFAULT_DENSE_EF_SEARCH, DatabaseEngine, DbOptions, Direction, NeighborOptions, PageRequest,
-    VectorSearchMode, VectorSearchRequest,
+    DEFAULT_DENSE_EF_SEARCH, DatabaseEngine, DbOptions, DenseMetric, DenseVectorConfig, Direction,
+    HnswConfig, NeighborOptions, PageRequest, VectorSearchMode, VectorSearchRequest,
 };
 use shm_store::query::{EdgeRef, NodeRef, PropValue, Query, QueryResult, ReturnExpr};
 use shm_store::{Store, StoreError, StoreStats};
@@ -14,9 +15,25 @@ use crate::error::{edge_label, node_label, to_store_error};
 use crate::tx::OverGraphTx;
 use crate::value::{props_from_overgraph, props_to_overgraph};
 
-/// OverGraph `Store` 后端（持 `Option<DatabaseEngine>`，open 后 Some、close 后 None）。
+/// 密集向量维度（对齐生产 manifest `DenseVectorConfig.dimension = 512`；SDD R1 里程碑）。
+pub const DENSE_DIM: usize = 512;
+
+/// OverGraph `Store` 后端（持 `Option<DatabaseEngine>` + 可选侧车锁文件）。
 pub struct OverGraphStore {
     db: Option<DatabaseEngine>,
+    /// 单进程 advisory 锁文件（`open_locked` 时持有；drop 释放 flock）。
+    ///
+    /// 该字段仅用于「持锁即持有 `File`」的 RAII 语义——字段值本身从不被读取，
+    /// 其生命周期决定 flock 释放时机，故显式豁免 dead_code。
+    #[allow(dead_code)]
+    lock_file: Option<File>,
+}
+
+/// 锁文件兄弟路径：`<db_dir>.lock`（不污染 DB 目录，保 pristine 口径）。
+fn lock_file_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
 impl OverGraphStore {
@@ -24,7 +41,48 @@ impl OverGraphStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let db =
             DatabaseEngine::open(path.as_ref(), &DbOptions::default()).map_err(to_store_error)?;
-        Ok(Self { db: Some(db) })
+        Ok(Self {
+            db: Some(db),
+            lock_file: None,
+        })
+    }
+
+    /// 打开并配置 512 维 dense 向量（hermetic 测试/新库用；`open_dense` 需在建库时
+    /// 即传入配置，否则后续向量写会 `dense vector writes are not configured`）。
+    pub fn open_dense(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let opts = DbOptions {
+            dense_vector: Some(DenseVectorConfig {
+                dimension: DENSE_DIM as u32,
+                metric: DenseMetric::Cosine,
+                hnsw: HnswConfig::default(),
+            }),
+            ..Default::default()
+        };
+        let db = DatabaseEngine::open(path.as_ref(), &opts).map_err(to_store_error)?;
+        Ok(Self {
+            db: Some(db),
+            lock_file: None,
+        })
+    }
+
+    /// 打开并持有 `<db_dir>.lock` advisory flock（防多 Rust 进程并发开同一 DB）。
+    ///
+    /// 锁失败（另一进程持有）→ `StoreError::Other("database locked by another process")`。
+    pub fn open_locked(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let lock_path = lock_file_path(path);
+        let lock_file = File::create(&lock_path)
+            .map_err(|e| StoreError::Other(format!("cannot create lock file: {e}")))?;
+        if lock_file.try_lock().is_err() {
+            return Err(StoreError::Other(
+                "database locked by another process".to_string(),
+            ));
+        }
+        let db = DatabaseEngine::open(path, &DbOptions::default()).map_err(to_store_error)?;
+        Ok(Self {
+            db: Some(db),
+            lock_file: Some(lock_file),
+        })
     }
 
     /// 连接（`create_if_missing=false`）：DB 不存在则报错。
@@ -34,7 +92,10 @@ impl OverGraphStore {
             ..Default::default()
         };
         let db = DatabaseEngine::open(path.as_ref(), &opts).map_err(to_store_error)?;
-        Ok(Self { db: Some(db) })
+        Ok(Self {
+            db: Some(db),
+            lock_file: None,
+        })
     }
 
     /// 关闭（flush 落盘，close 后 db=None）。
@@ -45,10 +106,29 @@ impl OverGraphStore {
         Ok(())
     }
 
+    /// 强制 memtable → 新 segment（段数 +1，返回新段）。透传 `DatabaseEngine::flush`。
+    pub fn flush(&mut self) -> Result<Option<overgraph::SegmentInfo>, StoreError> {
+        self.db()?.flush().map_err(to_store_error)
+    }
+
+    /// fsync（WAL/segment 落盘，不新建段）。透传 `DatabaseEngine::sync`。
+    pub fn sync(&self) -> Result<(), StoreError> {
+        self.db()?.sync().map_err(to_store_error)
+    }
+
     fn db(&self) -> Result<&DatabaseEngine, StoreError> {
         self.db
             .as_ref()
             .ok_or_else(|| StoreError::Other("database is closed".to_string()))
+    }
+}
+
+impl std::fmt::Debug for OverGraphStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `DatabaseEngine` 无 `Debug`，只暴露 open/closed 状态（供 `Result::unwrap_err` 用）。
+        f.debug_struct("OverGraphStore")
+            .field("open", &self.db.is_some())
+            .finish()
     }
 }
 
@@ -79,9 +159,29 @@ impl Store for OverGraphStore {
     fn execute(&mut self, query: &Query) -> Result<QueryResult, StoreError> {
         let db = self.db()?;
         match query {
-            Query::UpsertNode { label, key, props } => {
+            Query::UpsertNode {
+                label,
+                key,
+                props,
+                dense_vector,
+            } => {
+                // P2 硬要求：写入前校验维度 == 512 且全部分量有限，不满足显式 Err（不静默丢弃/截断）。
+                if let Some(vec) = dense_vector {
+                    if vec.len() != DENSE_DIM {
+                        return Err(StoreError::Other(format!(
+                            "dense_vector dimension {} != expected {DENSE_DIM}",
+                            vec.len()
+                        )));
+                    }
+                    if !vec.iter().all(|x| x.is_finite()) {
+                        return Err(StoreError::Other(
+                            "dense_vector contains non-finite component".to_string(),
+                        ));
+                    }
+                }
                 let opts = overgraph::UpsertNodeOptions {
                     props: props_to_overgraph(props),
+                    dense_vector: dense_vector.clone(),
                     ..Default::default()
                 };
                 db.upsert_node(label.as_str(), key, opts)

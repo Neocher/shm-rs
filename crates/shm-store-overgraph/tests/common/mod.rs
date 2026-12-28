@@ -87,6 +87,24 @@ fn is_retryable(msg: &str) -> bool {
     msg.contains("ActiveSession") || msg.contains("Busy") || msg.contains("retryable: true")
 }
 
+/// `drop` 后轮询重开（dense 向量库，`open_dense` 配置）；语义同 `reopen_after_drop`。
+pub fn reopen_dense_after_drop(dir: &Path) -> OverGraphStore {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match OverGraphStore::open_dense(dir) {
+            Ok(s) => return s,
+            Err(StoreError::Other(msg)) if is_retryable(&msg) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "drop 后 reopen 超时（会话未释放）：{msg}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => panic!("reopen 非重试类失败：{e:?}"),
+        }
+    }
+}
+
 /// 内容指纹：(FNV-1a 哈希, segment 文件数)。递归覆盖 dir 下所有文件，按相对路径排序。
 pub fn fingerprint(dir: &Path) -> (u64, usize) {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -146,6 +164,7 @@ pub fn node_op(label: NodeLabel, key: &str, props: Props) -> Query {
         label,
         key: key.to_string(),
         props,
+        dense_vector: None,
     }
 }
 
