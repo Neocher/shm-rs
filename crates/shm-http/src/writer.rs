@@ -11,7 +11,8 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_engine::{
     DefenseChecker, DefensePrecheckStep, DefenseVerdict, NoopStep, PipelineError, PipelineOutcome,
@@ -86,6 +87,20 @@ impl PipelineStep for TauCaptureStep {
     }
 }
 
+/// 每进程唯一 id 基（R8W-5）：`{:x}-{pid}`，`LazyLock` 进程内只算一次，
+/// 同进程多个 writer 实例共享同一 base（同进程内 id 序列仍确定）。
+static PROCESS_ID_BASE: LazyLock<String> = LazyLock::new(|| {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{}", nanos, std::process::id())
+});
+
+fn process_id_base() -> String {
+    (*PROCESS_ID_BASE).clone()
+}
+
 /// 写管线可替换组件（默认：SSM 全放行 / 防御全放行 / RPE 关闭 / 无媒体目录，零回归）。
 pub struct WriterOptions {
     pub classifier: Box<dyn SsmClassifier>,
@@ -95,6 +110,8 @@ pub struct WriterOptions {
     pub media_dir: Option<PathBuf>,
     /// 内容向量来源（R8W-2；`None` → 不写 dense_vector，既有行为零回归）。
     pub embed: Option<Rc<dyn Embed>>,
+    /// id 基（R8W-5；`None` → 进程级 `process_id_base()`，`Some(s)` → 测试/重启模拟注入）。
+    pub id_base: Option<String>,
 }
 
 impl Default for WriterOptions {
@@ -105,6 +122,7 @@ impl Default for WriterOptions {
             rpe_enabled: false,
             media_dir: None,
             embed: None,
+            id_base: None,
         }
     }
 }
@@ -118,6 +136,7 @@ pub struct OverGraphWriterBackend {
     media_dir: Option<PathBuf>,
     media_seq: AtomicU64,
     embed: Option<Rc<dyn Embed>>,
+    id_base: String,
 }
 
 impl OverGraphWriterBackend {
@@ -147,6 +166,7 @@ impl OverGraphWriterBackend {
             Box::new(NoopStep::new(WriteStepId::HyperedgeCreate)),
         ];
         let pipeline = WritePipeline::new(steps).expect("R4 管线步骤序列必须是权威 PIPELINE_ORDER");
+        let id_base = opts.id_base.unwrap_or_else(process_id_base);
         Self {
             store: Rc::new(RefCell::new(store)),
             pipeline,
@@ -155,6 +175,7 @@ impl OverGraphWriterBackend {
             media_dir: opts.media_dir,
             media_seq: AtomicU64::new(0),
             embed: opts.embed,
+            id_base,
         }
     }
 
@@ -271,7 +292,7 @@ impl WriterBackend for OverGraphWriterBackend {
         };
         let tau_initial = *self.tau_initial.lock().unwrap();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let episode_id = format!("ep:{}:{}", input.source, seq);
+        let episode_id = format!("ep:{}:{}:{}", input.source, self.id_base, seq);
         if outcome == PipelineOutcome::Created
             && let Err(e) = self.persist_episode(&episode_id, input, tau_initial)
         {
@@ -286,7 +307,7 @@ impl WriterBackend for OverGraphWriterBackend {
 
     /// Layer1 → Layer2 提升（真实写）：`GetNode{EpisodeNode}` 取记录 →
     /// 新建 Layer2 `EpisodeNode`（`source="promoted"`、`source_type="inferred"`、
-    /// `tau_initial=1.0`、新 id `promote:{seq}`）→ `flush`。
+    /// `tau_initial=1.0`、新 id `promote:{base}:{seq}`）→ `flush`。
     ///
     /// 记录缺失 → `NotFound`（404，P2 以 golden 为准）；store 错误/已关闭 → `Unavailable`。
     fn promote(&self, episode_id: &str, created_at: f64) -> PromoteOutcome {
@@ -318,7 +339,7 @@ impl WriterBackend for OverGraphWriterBackend {
         };
 
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let new_id = format!("promote:{seq}");
+        let new_id = format!("promote:{}:{}", self.id_base, seq);
         let dense = self.embed_content(&content);
         let mut props = Props::new();
         props.insert("id".to_string(), PropValue::Str(new_id.clone()));
@@ -356,14 +377,20 @@ impl WriterBackend for OverGraphWriterBackend {
         self.media_dir.is_some()
     }
 
-    /// 落盘一份媒体：`{media_dir}/{kind}-{seq}.{ext}`（seq 单调 → 同/多次调用文件名互异）。
+    /// 落盘一份媒体：`{media_dir}/{kind}-{base}-{seq}.{ext}`（seq 单调 → 同/多次调用文件名互异）。
     fn save_media(&self, kind: MediaKind, bytes: &[u8]) -> Result<String, MediaError> {
         let Some(dir) = &self.media_dir else {
             return Err(MediaError::NotConfigured);
         };
         std::fs::create_dir_all(dir).map_err(|e| MediaError::Io(e.to_string()))?;
         let seq = self.media_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let path = dir.join(format!("{}-{}.{}", kind.as_str(), seq, kind.extension()));
+        let path = dir.join(format!(
+            "{}-{}-{}.{}",
+            kind.as_str(),
+            self.id_base,
+            seq,
+            kind.extension()
+        ));
         std::fs::write(&path, bytes).map_err(|e| MediaError::Io(e.to_string()))?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -377,7 +404,7 @@ impl WriterBackend for OverGraphWriterBackend {
     /// `content` 全文不截断）；空 text 不写但仍有 `episode_id`。
     fn write_multimodal(&self, input: &MultimodalInput) -> MultimodalResult {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let episode_id = format!("mm:{}:{}", input.source, seq);
+        let episode_id = format!("mm:{}:{}:{}", input.source, self.id_base, seq);
         if input.text.is_empty() {
             return MultimodalResult {
                 episode_id,
