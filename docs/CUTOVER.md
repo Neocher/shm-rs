@@ -30,16 +30,17 @@
 
 3. **真实翻转流量（宿主机，operator 执行 `flip_cutover.py`）**
    - 部署 Rust 主服务二进制（须在主仓 `/home/user/shm-rs` 执行 `cargo build --release --bin shm-server`）+ systemd `--user` unit `deploy/systemd/shm-rs-server.service`（`WorkingDirectory` 硬编码数据父级 `/home/user/self-evolving-hypergraph-memory`）。
-   - 先 dry-run 预览（零副作用；打印备份 / stop / start / 冒烟 / 回滚命令）：
+   - 先 dry-run 预览（零副作用；打印备份 / stop / start / 等待就绪 / 冒烟 / 回滚命令）：
      ```bash
      python3 scripts/flip_cutover.py --source <data_dir> --backup-dir <backup_dir>
      ```
-   - 真实切流（`--apply`：备份 `--force --clean` → stop `shm-server.service` → start `shm-rs-server.service` → 冒烟；失败自动回滚；退出码 0=成功 / 1=已回滚 / 3=运行时或回滚失败）：
+   - 真实切流（`--apply`：备份 `--force --clean` → stop `shm-server.service` → start `shm-rs-server.service` → 等待就绪（`/health`、`/api/health`、`/api/version` 全 200；仅连接错误/5xx 重试，默认 30s / interval 0.5s；`--smoke-wait-seconds N` 改上限，`0` = 关闭等待）→ 冒烟；失败（含等待超时）自动回滚；退出码 0=成功 / 1=已回滚 / 3=运行时或回滚失败）：
      ```bash
      python3 scripts/flip_cutover.py --apply --source <data_dir> --backup-dir <backup_dir> \
        --active-service shm-server.service --new-service shm-rs-server.service
      ```
-     报告落 `ops/flip_report.json`（运行期产物，不入仓）；`--smoke-cmd` 可注入 MCP/Hermes 探活（未提供时报告 `smoke.mcp_hermes="manual"`，不假报通过）。
+     报告落 `ops/flip_report.json`（运行期产物，不入仓）；真实后端路径的 `steps` 为 `[backup, (start_embed), stop_old, start_new, wait_ready, smoke]`；`--smoke-cmd` 可注入 MCP/Hermes 探活（未提供时报告 `smoke.mcp_hermes="manual"`，不假报通过）；
+     `--smoke-wait-seconds`（默认 `30.0`）只控制 `start new` 后的就绪等待上限（`0` = 关闭等待、立即冒烟；`--smoke-timeout` 仍为单请求超时，语义不变）。
    - operator 兜底（`flip_cutover.py` 不可用时的手工步骤）：
      ```bash
      systemctl --user stop shm-server.service

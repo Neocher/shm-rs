@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 FLIP_CUTOVER = SCRIPTS_DIR / "flip_cutover.py"
@@ -138,8 +139,9 @@ class FlipCutoverTest(unittest.TestCase):
         self.assertTrue(plan[0].startswith("backup:"), plan[0])
         self.assertEqual(plan[1], f"stop old: systemctl --user stop {ACTIVE}")
         self.assertEqual(plan[2], f"start new: systemctl --user start {NEW}")
-        self.assertTrue(plan[3].startswith("smoke:"), plan[3])
-        self.assertIn("manual", plan[4])
+        # R8W-6：plan[3] 起插入 `wait ready` 行，原 smoke/manual 索引后移一位（仅索引位移，断言语义不变）
+        self.assertTrue(plan[4].startswith("smoke:"), plan[4])
+        self.assertIn("manual", plan[5])
         self.assertIn(f"stop {NEW}", plan[-1])
         self.assertIn(f"start {ACTIVE}", plan[-1])
 
@@ -678,6 +680,383 @@ class FlipCutoverTest(unittest.TestCase):
             [("start", "emb.svc"), ("stop", ACTIVE), ("start", NEW)],
         )
 
+
+
+class FakeClock:
+    """R8W-6 注入 wait_http_ready 的确定性时钟：now() 不推进，sleep(s) 推进并记录。"""
+
+    def __init__(self, start=0.0):
+        self.t = start
+        self.sleeps = []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.t += seconds
+
+
+def sequence_http_get(seq_by_path):
+    """按 path 给状态序列的假 http_get（耗尽后重复最后一个）；返回 (fake, calls)。"""
+    calls = []
+    state = {}
+
+    def fake(base_url, path, timeout=5.0):
+        calls.append(path)
+        items = seq_by_path.get(path) or [(200, "")]
+        idx = state.get(path, 0)
+        item = items[min(idx, len(items) - 1)]
+        state[path] = idx + 1
+        if isinstance(item, tuple):
+            status, err = item
+        else:
+            status, err = item, ""
+        return status, "{}", err
+
+    return fake, calls
+
+
+class WaitHttpReadyUnitTest(unittest.TestCase):
+    """R8W-6：flip_common.wait_http_ready 单测（注入 fake http_get / FakeClock，不联网、不真等）。"""
+
+    URL = "http://127.0.0.1:8000"
+
+    def _wait(self, fake, clock, timeout=30.0):
+        with mock.patch.object(flip_common, "http_get", fake):
+            return flip_common.wait_http_ready(
+                self.URL, flip_common.SMOKE_GET_PATHS,
+                timeout=timeout, interval=0.5, sleep_fn=clock.sleep, now_fn=clock.now,
+            )
+
+    def test_wait_ready_retries_connection_refused_then_200(self):
+        """F1：首次连接拒绝（status=0）、第二次 200 → (True, "ready: all paths 200")。
+        抓：一次性探测误杀尚未 bind 的新服务。"""
+        fake, calls = sequence_http_get({
+            p: [(0, "conn refused"), (200, "")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        clock = FakeClock()
+        ready, detail = self._wait(fake, clock)
+        self.assertTrue(ready, detail)
+        self.assertEqual(detail, "ready: all paths 200")
+        self.assertEqual(calls, list(flip_common.SMOKE_GET_PATHS) * 2)
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_wait_ready_persistent_refused_times_out(self):
+        """F2（wait 层）：持续 status=0 越过 deadline → (False, "timeout after 30.0s: ...")。
+        抓：无 deadline 无限重试。"""
+        fake, calls = sequence_http_get({
+            p: [(0, "connection refused")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        clock = FakeClock()
+        ready, detail = self._wait(fake, clock)
+        self.assertFalse(ready)
+        self.assertTrue(detail.startswith("timeout after 30.0s: "), detail)
+        self.assertIn("GET /health: connection refused", detail)
+        self.assertIn("GET /api/health: connection refused", detail)
+        self.assertIn("GET /api/version: connection refused", detail)
+        self.assertEqual(len(clock.sleeps), 60, "30s / 0.5s interval 应 sleep 60 次后超时")
+        self.assertEqual(len(calls), 61 * 3)
+
+    def test_wait_ready_3xx_4xx_deterministic_failure_no_retry(self):
+        """F3：3xx/4xx（302/400/404/422）立即失败：不 sleep、只探一次。
+        抓：对确定性 4xx/3xx 无限重试。"""
+        for code in (302, 400, 404, 422):
+            with self.subTest(code=code):
+                fake, calls = sequence_http_get({"/health": [(code, f"HTTP {code}")]})
+                clock = FakeClock()
+                ready, detail = self._wait(fake, clock)
+                self.assertFalse(ready)
+                self.assertEqual(detail, f"GET /health: HTTP {code} (deterministic failure)")
+                self.assertEqual(clock.sleeps, [], "确定性失败不得 sleep/重试")
+                self.assertEqual(calls, ["/health"], "确定性失败后不得继续探测其余 path")
+
+    def test_wait_ready_500_then_200_within_deadline(self):
+        """F4：500 后 200（deadline 内）→ (True, "ready: all paths 200")。
+        抓：把 5xx 当永久失败。"""
+        fake, calls = sequence_http_get({
+            p: [(503, "HTTP 503"), (200, "")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        clock = FakeClock()
+        ready, detail = self._wait(fake, clock)
+        self.assertTrue(ready, detail)
+        self.assertEqual(detail, "ready: all paths 200")
+        self.assertEqual(calls, list(flip_common.SMOKE_GET_PATHS) * 2)
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_wait_ready_persistent_500_times_out(self):
+        """F5（wait 层）：持续 500 超 deadline → (False, timeout detail)。
+        抓：5xx 无 deadline。"""
+        fake, calls = sequence_http_get({
+            p: [(503, "HTTP 503")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        clock = FakeClock()
+        ready, detail = self._wait(fake, clock)
+        self.assertFalse(ready)
+        self.assertTrue(detail.startswith("timeout after 30.0s: "), detail)
+        self.assertIn("GET /health: HTTP 503", detail)
+        self.assertEqual(len(clock.sleeps), 60)
+
+    def test_wait_ready_stops_retrying_ready_paths(self):
+        """就绪的 path 不再重试（只重探未就绪的 /api/health）。
+        抓：已 200 的 path 被无谓重复探测。"""
+        fake, calls = sequence_http_get({
+            "/health": [(200, "")],
+            "/api/health": [(503, "HTTP 503"), (200, "")],
+            "/api/version": [(200, "")],
+        })
+        clock = FakeClock()
+        ready, detail = self._wait(fake, clock)
+        self.assertTrue(ready, detail)
+        self.assertEqual(
+            calls, ["/health", "/api/health", "/api/version", "/api/health"]
+        )
+        self.assertEqual(clock.sleeps, [0.5])
+
+
+class FlipCutoverWaitReadyTest(unittest.TestCase):
+    """R8W-6：flip_cutover 的 wait_ready 步骤（真实 HttpSmokeChecker + 注入 fake http_get/时钟）。"""
+
+    URL = "http://127.0.0.1:8000"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="shm-flip-wait-")
+        self.tmp = Path(self._tmp.name)
+        self.src = make_source(self.tmp)
+        self.backup = self.tmp / "backup"
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def base_args(self, *extra):
+        return [
+            "--source", str(self.src),
+            "--backup-dir", str(self.backup),
+            "--root", str(self.root),
+        ] + list(extra)
+
+    def invoke(self, argv, runner=None, smoke=None, backup_runner=None, clock=None):
+        buf = io.StringIO()
+        clock = clock or FakeClock()
+        with contextlib.redirect_stdout(buf):
+            code = flip_cutover.main(
+                argv, runner=runner, smoke=smoke, backup_runner=backup_runner,
+                wait_sleep_fn=clock.sleep, wait_now_fn=clock.now,
+            )
+        return code, buf.getvalue()
+
+    def report(self):
+        return json.loads((self.root / "ops" / "flip_report.json").read_text())
+
+    def real_smoke(self):
+        return flip_common.HttpSmokeChecker(self.URL, timeout=0.01)
+
+    def test_wait_ready_ok_then_smoke_step_order_and_determinism(self):
+        """F8：真实 HttpSmokeChecker + 首次拒连继而 200 → steps=[backup,stop_old,start_new,wait_ready,smoke]；
+        wait_ready 恰为 {id,ok,detail}、detail="ready: all paths 200"；generated_at null；
+        两次运行报告逐字节一致。抓：步骤顺序错/非确定性。"""
+        reports = []
+        for _ in range(2):
+            runner = FakeRunner()
+            fake, calls = sequence_http_get({
+                p: [(0, "conn refused"), (200, "")] for p in flip_common.SMOKE_GET_PATHS
+            })
+            with mock.patch.object(flip_common, "http_get", fake):
+                code, out = self.invoke(
+                    self.base_args("--apply", "--json"),
+                    runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+                )
+            self.assertEqual(code, 0, out)
+            self.assertEqual(runner.calls, [("stop", ACTIVE), ("start", NEW)])
+            reports.append((self.root / "ops" / "flip_report.json").read_bytes())
+        rep = self.report()
+        self.assertIsNone(rep["generated_at"])
+        self.assertEqual(
+            [s["id"] for s in rep["steps"]],
+            ["backup", "stop_old", "start_new", "wait_ready", "smoke"],
+        )
+        wait_step = rep["steps"][3]
+        self.assertEqual(set(wait_step.keys()), {"id", "ok", "detail"})
+        self.assertEqual(wait_step, {"id": "wait_ready", "ok": True, "detail": "ready: all paths 200"})
+        self.assertTrue(all(s["ok"] for s in rep["steps"]))
+        self.assertEqual(reports[0], reports[1], "两次运行报告应逐字节一致")
+
+    def test_wait_ready_with_embed_off_and_on_step_order(self):
+        """#8：--manage-embed on 时 wait_ready 仍在 start_new 与 smoke 之间：
+        [backup, start_embed, stop_old, start_new, wait_ready, smoke]。"""
+        runner = FakeRunner()
+        fake, _ = sequence_http_get({
+            p: [(200, "")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        with mock.patch.object(flip_common, "http_get", fake):
+            code, out = self.invoke(
+                self.base_args("--apply", "--json", "--manage-embed"),
+                runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+            )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [s["id"] for s in self.report()["steps"]],
+            ["backup", "start_embed", "stop_old", "start_new", "wait_ready", "smoke"],
+        )
+        self.assertEqual(
+            runner.calls,
+            [("start", "shm-embed.service"), ("stop", ACTIVE), ("start", NEW)],
+        )
+
+    def test_wait_ready_timeout_rolls_back_exit_1(self):
+        """F2（flip 层）/F10：持续拒连超 deadline → wait_ready False → perform_rollback
+        （stop new + start old）→ exit 1 / rolled_back；smoke 未跑。抓：等待失败不回滚。"""
+        runner = FakeRunner()
+        clock = FakeClock()
+        fake, _ = sequence_http_get({
+            p: [(0, "connection refused")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        with mock.patch.object(flip_common, "http_get", fake):
+            code, out = self.invoke(
+                self.base_args("--apply", "--json"),
+                runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+                clock=clock,
+            )
+        self.assertEqual(code, 1, out)
+        self.assertEqual(
+            runner.calls,
+            [("stop", ACTIVE), ("start", NEW), ("stop", NEW), ("start", ACTIVE)],
+        )
+        rep = self.report()
+        self.assertEqual(rep["status"], "rolled_back")
+        self.assertEqual(
+            [s["id"] for s in rep["steps"]],
+            ["backup", "stop_old", "start_new", "wait_ready"],
+        )
+        self.assertFalse(rep["steps"][-1]["ok"])
+        self.assertTrue(
+            rep["steps"][-1]["detail"].startswith("timeout after 30.0s: GET /health: "),
+            rep["steps"][-1]["detail"],
+        )
+        self.assertEqual(rep["smoke"], {"health": None, "mcp_hermes": "manual"},
+                         "wait 失败后不得进入 smoke 步骤")
+        self.assertTrue(rep["rollback"]["executed"])
+        self.assertTrue(rep["rollback"]["ok"])
+        self.assertEqual(len(clock.sleeps), 60)
+
+    def test_wait_ready_persistent_500_rolls_back_exit_1(self):
+        """F5（flip 层）：持续 500 超 deadline → 回滚 exit 1 rolled_back。抓：5xx 等待无 deadline。"""
+        runner = FakeRunner()
+        clock = FakeClock()
+        fake, _ = sequence_http_get({
+            p: [(503, "HTTP 503")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        with mock.patch.object(flip_common, "http_get", fake):
+            code, out = self.invoke(
+                self.base_args("--apply", "--json"),
+                runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+                clock=clock,
+            )
+        self.assertEqual(code, 1, out)
+        rep = self.report()
+        self.assertEqual(rep["status"], "rolled_back")
+        self.assertEqual(
+            runner.calls,
+            [("stop", ACTIVE), ("start", NEW), ("stop", NEW), ("start", ACTIVE)],
+        )
+        self.assertIn("GET /health: HTTP 503", rep["steps"][-1]["detail"])
+
+    def test_wait_ready_rollback_failure_exit_3(self):
+        """F10 变体：wait_ready 失败且回滚自身失败（stop new 失败）→ exit 3 / status failed。"""
+        runner = FakeRunner(fail={("stop", NEW)})
+        fake, _ = sequence_http_get({
+            p: [(0, "connection refused")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        with mock.patch.object(flip_common, "http_get", fake):
+            code, out = self.invoke(
+                self.base_args("--apply", "--json"),
+                runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+            )
+        self.assertEqual(code, 3, out)
+        rep = self.report()
+        self.assertEqual(rep["status"], "failed")
+        self.assertFalse(rep["rollback"]["executed"])
+        self.assertFalse(rep["rollback"]["ok"])
+
+    def test_wait_ready_4xx_deterministic_failure_rolls_back_without_sleep(self):
+        """F3（flip 层）：/health 422 → 立即失败（零 sleep）→ 回滚 exit 1；detail 为确定性失败。"""
+        runner = FakeRunner()
+        clock = FakeClock()
+        fake, calls = sequence_http_get({"/health": [(422, "HTTP 422")]})
+        with mock.patch.object(flip_common, "http_get", fake):
+            code, out = self.invoke(
+                self.base_args("--apply", "--json"),
+                runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+                clock=clock,
+            )
+        self.assertEqual(code, 1, out)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(calls, ["/health"])
+        rep = self.report()
+        self.assertEqual(rep["steps"][-1]["detail"], "GET /health: HTTP 422 (deterministic failure)")
+        self.assertEqual(rep["status"], "rolled_back")
+
+    def test_smoke_wait_seconds_zero_skips_wait_ready(self):
+        """F6：--smoke-wait-seconds 0 → 无 wait_ready step（行为等价旧实现：直接 smoke）。
+        抓：wait=0 未真正禁用。"""
+        runner = FakeRunner()
+        fake, calls = sequence_http_get({
+            p: [(200, "")] for p in flip_common.SMOKE_GET_PATHS
+        })
+        with mock.patch.object(flip_common, "http_get", fake):
+            code, out = self.invoke(
+                self.base_args("--apply", "--json", "--smoke-wait-seconds", "0"),
+                runner=runner, smoke=self.real_smoke(), backup_runner=make_backup_runner(),
+            )
+        self.assertEqual(code, 0, out)
+        rep = self.report()
+        self.assertEqual(
+            [s["id"] for s in rep["steps"]],
+            ["backup", "stop_old", "start_new", "smoke"],
+        )
+        self.assertEqual(calls, list(flip_common.SMOKE_GET_PATHS),
+                         "wait 关闭时 http_get 只应被 smoke 的三次探测调用")
+
+    def test_fake_smoke_injection_skips_wait_ready(self):
+        """F9：FakeSmoke（非 HttpSmokeChecker）注入 → 无 wait_ready step（既有 27+11 零回归口径）。"""
+        code, out = self.invoke(
+            self.base_args("--apply", "--json", "--smoke-wait-seconds", "10"),
+            runner=FakeRunner(), smoke=FakeSmoke(), backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            [s["id"] for s in self.report()["steps"]],
+            ["backup", "stop_old", "start_new", "smoke"],
+        )
+
+    def test_dry_run_plan_contains_wait_ready_line_in_order(self):
+        """F7：dry-run 计划在 start new 之后、smoke 之前含 wait ready 行；wait=0 时标 disabled。
+        抓：operator 未被告知等待步骤。"""
+        code, out = self.invoke(
+            self.base_args("--json"), runner=FakeRunner(), smoke=FakeSmoke(),
+            backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code, 0, out)
+        plan = json.loads(out)["plan"]
+        self.assertEqual(plan[2], f"start new: systemctl --user start {NEW}")
+        self.assertEqual(
+            plan[3],
+            "wait ready: GET /health /api/health /api/version "
+            "(retry conn/5xx, max 30.0s, interval 0.5s)",
+        )
+        self.assertTrue(plan[4].startswith("smoke:"), plan[4])
+
+        code0, out0 = self.invoke(
+            self.base_args("--json", "--smoke-wait-seconds", "0"),
+            runner=FakeRunner(), smoke=FakeSmoke(), backup_runner=make_backup_runner(),
+        )
+        self.assertEqual(code0, 0, out0)
+        self.assertEqual(
+            json.loads(out0)["plan"][3],
+            "wait ready: disabled (--smoke-wait-seconds 0)",
+        )
 
 
 if __name__ == "__main__":
