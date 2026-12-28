@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 shm-model = { path = "../shm-model" }
+
+[dev-dependencies]
+overgraph = "0.18.2"
