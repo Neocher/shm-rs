@@ -9,10 +9,11 @@
 //! D4 `write_queue` 恒 `{}`；D5 `last_dream_time`（f64）与 `timestamp`（u64）双时钟；
 //! D6 初始 `last_run_time = last_activity_time = 启动时刻`（不实现 6h 启动兜底）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use shm_engine::dream::{
-    DreamSchedulerConfig, SchedulerState, TriggerMode, check_and_trigger, finish,
+    DreamSchedulerConfig, SchedulerState, TriggerMode, check_and_trigger, finish, trigger_explicit,
 };
 
 /// 调度共享状态：engine 纯状态 + 成功运行计数 + 是否跑过（决定 `last_dream_time`
@@ -49,9 +50,19 @@ pub struct DreamSnapshot {
 }
 
 /// dream 共享状态（`Clone` 共享同一 `Arc<Mutex<_>>`）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DreamShared {
     inner: Arc<Mutex<DreamState>>,
+    /// 调度器可用性（`false` → `/memories/dream/trigger`、`/dream/reset` 503）。
+    /// 生产恒 `true`；`unavailable()` 仅测试/降级路径使用。
+    available: Arc<AtomicBool>,
+}
+
+impl Default for DreamShared {
+    fn default() -> Self {
+        // 默认可用 + 零时钟起点（与 -20 的 `DreamState::default()` 数值一致）。
+        Self::new(0.0)
+    }
 }
 
 impl DreamShared {
@@ -69,7 +80,33 @@ impl DreamShared {
                 run_count: 0,
                 has_run: false,
             })),
+            available: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// 调度器不可用构造（`/health` 照常读快照；trigger/reset → 503）。
+    pub fn unavailable() -> Self {
+        let shared = Self::new(0.0);
+        shared.available.store(false, Ordering::SeqCst);
+        shared
+    }
+
+    /// 调度器是否可用（生产恒 `true`）。
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+    }
+
+    /// 显式触发（包 engine `trigger_explicit`）：`is_running=false` → 置位返
+    /// `Some(Explicit)`；已运行 → `None`（拒绝，绝不并发重叠）。
+    pub fn trigger_explicit(&self) -> Option<TriggerMode> {
+        let mut s = self.lock();
+        trigger_explicit(&mut s.scheduler)
+    }
+
+    /// 强制停止：只清 `is_running`（不碰 `last_run_time` / `new_node_count` /
+    /// `last_activity_time`，区别于 `abort` 的 `finish` 全量重置）。
+    pub fn force_stop(&self) {
+        self.lock().scheduler.is_running = false;
     }
 
     /// 取锁（中毒 → `into_inner`，不 panic；硬要求 3）。

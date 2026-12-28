@@ -87,7 +87,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/dream/reset",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::dream_reset),
     },
     Route {
         method: "POST",

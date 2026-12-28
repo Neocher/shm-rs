@@ -24,6 +24,7 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod dream_run;
 pub mod dream_status;
 pub mod embed;
 pub mod handlers;
@@ -37,6 +38,9 @@ pub mod whitelist;
 pub mod working_memory;
 pub mod writer;
 
+pub use dream_run::{
+    DreamDataSource, EmptyDreamDataSource, dream_id, finalize_dream_run, run_dream_pipeline,
+};
 pub use dream_status::{DreamShared, DreamSnapshot, DreamState};
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,

@@ -401,7 +401,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 24 条 Implemented / 43 条 Placeholder（R5-03 起 ontology entity relations / neighbors 接入）
+    // 25 条 Implemented / 42 条 Placeholder（R6-21 起 /dream/reset 接入）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -417,6 +417,7 @@ fn routes_table_equals_golden_exactly() {
         ("POST", "/memories/promote"),
         ("POST", "/query"),
         ("POST", "/memories/dream/trigger"),
+        ("POST", "/dream/reset"),
         ("POST", "/dream/notify"),
         ("POST", "/episodes/{episode_id}/restore"),
         ("GET", "/memories/audit/{node_id}"),
@@ -437,11 +438,11 @@ fn routes_table_equals_golden_exactly() {
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 24);
+    assert_eq!(implemented.len(), 25);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        43,
-        "the other 43 routes must be Placeholder"
+        42,
+        "the other 42 routes must be Placeholder"
     );
 }
 
@@ -458,7 +459,6 @@ fn placeholder_routes_return_501() {
         HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret"),
         HttpRequest::new("GET", "/hyperedges").header("Authorization", "Bearer secret"),
         HttpRequest::new("POST", "/ontology/evolve").header("Authorization", "Bearer secret"),
-        HttpRequest::new("POST", "/dream/reset").header("Authorization", "Bearer secret"),
     ] {
         let path = req.path.clone();
         let resp = handle(req, &cfg, &ctx);
