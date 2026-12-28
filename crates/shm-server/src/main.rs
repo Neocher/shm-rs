@@ -1,14 +1,23 @@
-//! `shm-server` 二进制入口：解析配置 → bind → spawn dream 调度 → serve → 信号退出（薄壳）。
+//! `shm-server` 二进制入口：解析配置 → open_locked（真实 OverGraph 后端）→ bind → spawn dream
+//! 调度 → serve → 信号退出（薄壳）。
+//!
+//! R8W-1：真实三后端（store / writer / retrieval）共享同一 `Rc<RefCell<OverGraphStore>>`；
+//! 启动顺序：`open_locked`（失败 exit 1、不 bind、不 spawn）→ writer → store/retrieval 后端 →
+//! bind → signal → scheduler → serve（退出前 `flush` + `close` 恰一次）。
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shm_http::{DreamShared, EmptyDreamDataSource};
-use shm_server::config::{Config, process_env, process_env_with_dev_mode};
+use shm_http::{
+    DreamShared, EmptyDreamDataSource, HttpEmbed, OverGraphRetrievalBackend, OverGraphStoreBackend,
+};
+use shm_server::config::{Config, process_env, process_env_with_dev_mode, resolve_data_dir};
 use shm_server::scheduler::{self, PipelineDreamRunner, spawn_scheduler};
 use shm_server::{Server, signal};
+use shm_store_overgraph::OverGraphStore;
 
 /// 调度线程 tick 间隔（生产默认 1000ms；测试用短 tick 经 [`spawn_scheduler`] 直调）。
 const SCHEDULER_TICK: Duration = Duration::from_millis(1000);
@@ -34,6 +43,21 @@ fn run() -> Result<(), String> {
 
     let dream_cfg = scheduler::dream_config_from(&config);
     let (max_duration, cpu_affinity, memory_limit) = scheduler::recorded_only(&config);
+
+    // R8W-1（design §2）：SHM_DATA_DIR 优先（缺省 `./data`），DB = `{data_dir}/shm_overgraph_db`；
+    // `config/defaults.yaml` 的 `overgraph.database_path` 忽略（漂移 D1）。
+    let data_dir = resolve_data_dir(&env);
+    let db_path = data_dir.join("shm_overgraph_db");
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("data dir {}: {e}", data_dir.display()))?;
+    // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
+    let store = OverGraphStore::open_locked(&db_path)
+        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let writer = shm_http::OverGraphWriterBackend::new(store);
+    let shared_store = writer.store();
+    let store_backend = OverGraphStoreBackend::new(Rc::clone(&shared_store));
+    let retrieval =
+        OverGraphRetrievalBackend::new(Rc::clone(&shared_store), Box::new(HttpEmbed::default()));
 
     let server = Server::bind(&api.host, api.port)
         .map_err(|e| format!("bind {}:{} failed: {e}", api.host, api.port))?;
@@ -69,8 +93,24 @@ fn run() -> Result<(), String> {
 
     let env = process_env_with_dev_mode();
     let http_cfg = shm_server::http::build_http_config(&env);
-    let ctx = shm_server::http::build_context_with_dream(&http_cfg, shared.clone());
-    let result = server.serve_with_context(http_cfg, ctx, None);
+    let ctx = shm_server::http::build_context_with_backends(
+        &http_cfg,
+        Box::new(store_backend),
+        Box::new(writer),
+        Box::new(retrieval),
+        shared.clone(),
+    );
+    // 退出钩子：accept 循环结束后恰好调用一次（`server.rs` 保证）→ flush（memtable → 新 segment）
+    // + close（落盘 + db=None）；SIGTERM/SIGINT 下 flush+close 恰一次。
+    let flush_close: Box<dyn FnOnce()> = {
+        let shared_store = Rc::clone(&shared_store);
+        Box::new(move || {
+            let mut s = shared_store.borrow_mut();
+            let _ = s.flush();
+            let _ = s.close();
+        })
+    };
+    let result = server.serve_with_context(http_cfg, ctx, Some(flush_close));
     scheduler_handle.stop_and_join();
     result.map_err(|e| format!("serve failed: {e}"))
 }

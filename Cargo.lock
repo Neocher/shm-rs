@@ -482,8 +482,11 @@ name = "shm-server"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde_json",
  "shm-engine",
  "shm-http",
+ "shm-store",
+ "shm-store-overgraph",
 ]
 
 [[package]]

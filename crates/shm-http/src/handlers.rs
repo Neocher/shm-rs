@@ -494,17 +494,28 @@ pub fn health(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         Some(t) if t.is_finite() => format!("{t}"),
         _ => "null".to_string(),
     };
+    // R8W-1：真实后端经 `StoreBackend::health_stats` 提供统计；占位后端 `None` → 保留硬编码 0
+    // （既有 in-memory `/health` 测试零回归）。
+    let stats = ctx.store.health_stats().unwrap_or_default();
     let body = format!(
         concat!(
             "{{\"status\":\"ok\",\"graph_connected\":true,\"faiss_loaded\":true,",
             "\"dream_scheduler_running\":{},\"timestamp\":{},",
             "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":0.0,",
-            "\"vector_index_size\":0,\"faiss_index_size\":0,\"chain_verified\":true,",
-            "\"node_count\":0,\"hyperedge_count\":0,\"last_dream_time\":{},\"dream_run_count\":{},",
+            "\"vector_index_size\":{},\"faiss_index_size\":0,\"chain_verified\":true,",
+            "\"node_count\":{},\"hyperedge_count\":{},\"last_dream_time\":{},\"dream_run_count\":{},",
             "\"circuit_breaker\":{{\"state\":\"not_configured\"}},",
             "\"memory\":{{\"memory_status\":\"unknown\"}},\"write_queue\":{{}}}}}}"
         ),
-        snap.running, now, VERSION, VERSION_NAME, last_dream_time, snap.run_count
+        snap.running,
+        now,
+        VERSION,
+        VERSION_NAME,
+        stats.vector_index_size,
+        stats.node_count,
+        stats.hyperedge_count,
+        last_dream_time,
+        snap.run_count
     );
     HttpResponse::json(200, body)
 }
