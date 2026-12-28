@@ -9,13 +9,17 @@
 //! - 权威契约 = `shm-store` 的 `Store`/`Transaction`/`Query`（task 09 冻结），本 crate 不改其语义。
 //! - `EngineError` 不向外泄漏：仅在映射边界转 `StoreError::Other`/`NotFound`/`UnknownLabel`。
 
+pub mod dense;
 pub mod error;
 pub mod store;
 pub mod tx;
 pub mod value;
+pub mod vector_index;
 pub mod writer;
 
+pub use dense::{DENSE_DIM, DENSE_EF_SEARCH};
 pub use error::OverGraphError;
-pub use store::{DENSE_DIM, OverGraphStore};
+pub use store::OverGraphStore;
 pub use tx::OverGraphTx;
+pub use vector_index::OverGraphVectorIndex;
 pub use writer::StoreWriter;
