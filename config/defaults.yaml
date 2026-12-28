@@ -1,0 +1,227 @@
+# SHM v3.0 默认配置
+# 所有可调参数集中管理，运行时可通过环境变量 SHM_<section>__<key> 覆盖
+# 示例: SHM_TAU__TAU_DECAY_SECONDS=3600 覆盖 tau.tau_decay_seconds
+
+tau:
+  tau_initial: 1.0              # 初始 τ 值 (0, 1]
+  tau_decay_seconds: 1800        # 衰减时间常数（秒），30分钟
+  decay_threshold: 0.1           # 修剪阈值 (0, 1)
+  refresh_on_access: true        # 访问时是否刷新 τ
+  tau_form: exp                  # 衰减形式: exp（默认）| pow | frac
+  alpha: 0.5                     # pow 专用，幂律强度 (0, 1]，越小长记忆越强
+  frac_K: 8                      # frac 专用，指数模式数
+  frac_scale_factor: 10.0        # frac 专用，对数间隔相邻指数模式尺度倍数（每档 ×这个倍数，跨 K decade）
+
+hebbian:
+  k_sparsity: 8                  # 每节点保留的最强连接数 (DNC 经验值)
+  learning_rate: 0.1             # 学习率 η
+  decay_constant: 0.01           # 权重衰减常数
+  activation_threshold: 0.3      # 激活度阈值
+  max_connections_per_node: 64   # 单节点连接绝对上限
+  persist_to_graph: true         # v2.0: Hebbian 连接持久化到图库（注入 store 后生效）
+  persist_every_n_updates: 1     # v2.0: 每 N 次更新批量落盘一次
+
+ssm:
+  hidden_dim: 128                # 隐层维度
+  input_dim: 8                   # 输入特征维度
+  gate_threshold: 0.5            # 保留/遗忘阈值
+  state_decay: 0.9               # 状态衰减系数
+  seed: 42                       # 随机种子
+  feat_mean_activation: 0        # 特征索引: 超边内节点平均激活度
+  feat_age_hours: 1              # 特征索引: 超边年龄（小时）
+  feat_access_freq: 2            # 特征索引: 访问频率
+  feat_member_count: 3           # 特征索引: 成员节点数
+  feat_community_density: 4      # 特征索引: 社区密度
+  feat_tau_mean: 5               # 特征索引: 平均 τ 值
+  feat_tau_variance: 6           # 特征索引: τ 方差
+  feat_connection_entropy: 7     # 特征索引: 连接熵
+
+dream:
+  idle_timeout_seconds: 300      # 空闲触发等待时间（秒），5分钟
+  accum_threshold: 200           # 累积新节点触发阈值（原20过激：批量写入时每分钟触发梦境+LLM调用抢资源）
+  min_interval_seconds: 600       # 最小梦境间隔（秒）【H9 2026-08-29: 60→600, 防 idle 链式触发每 3.5min 一轮吃 CPU】
+  max_dream_duration_seconds: 450  # 单次梦境最长执行时间（秒）
+  cpu_affinity_low_priority: true  # 低优先级 CPU 亲和性
+  memory_limit_mb: 256           # 梦境线程内存限制（MB）
+
+graph:
+  backend: "overgraph"       # v6.0.0: OverGraph 唯一后端（graphlite 已移除；字段保留一个发布周期供回滚）
+  hnsw:                        # OverGraph HNSW 搜索参数（D11；m/ef_construction 无 SDK 设置 API 已移除）
+    ef_search: 64             # 搜索时 HNSW 候选集（≥ k 保证召回；vector_search ef_search= 透传）
+
+overgraph:
+  database_path: "./data/shm_overgraph_db"  # OverGraph 数据库路径（backend=overgraph 时使用）
+  dense_vector_dimension: 512     # dense 向量维度（bge-m3 MRL 截断 512；HNSW 建索引用）
+  dense_vector_metric: "cosine"   # R1 P2#9 实证: score 恒为 cosine（l2/cosine 双开库对拍逐位一致，引擎忽略选项）
+
+faiss:
+  dimension: 512                 # 向量维度（bge-m3 MRL 截断 512 匹配 HNSW 契约）
+  index_type: "FlatL2"           # FAISS 索引类型（<10K向量用FlatL2最快）
+  nlist: 100                     # IVF 聚类中心数（IVFFlat 专用）
+  nprobe: 3                      # 搜索时探测的聚类数（降低=更快）
+
+retrieval:
+  # 阶段4-3 跨语言实体扩召回：本期仅接口占位（data/entity_aliases.json 已建，
+  # 不接线、0 生产代码）。根本问题 = embedding 语种不匹配，非实体映射；待
+  # scope_retrieve 落地 + 真实跨语种生产数据后再实现完整映射。此段为占位声明，
+  # 不参与配置装载（未知 section 被 _build_settings 忽略）。
+  top_k_l1: 5                    # L1 FAISS 检索 top-K (直接查 EpisodeNode)
+  top_k_vector: 20               # L2 向量检索 top-K
+  top_k_keyword: 20              # L3 关键词检索 top-K
+  top_k_episodes: 20             # 中粒度：展开的情节数
+  top_k_facts: 50                # 细粒度：最终返回的事实数
+  score_threshold: 0.3           # 得分阈值过滤
+  use_tau_rerank: true           # 是否使用 τ 值重排序
+  tau_weight: 0.4                # τ 值权重（混合模式）
+  vector_weight: 0.6             # 向量相似度权重（混合模式）
+  community_expansion:           # v5.41.0 社区扩召回（补充非替代，关闭=现状）
+    enabled: true                # 开关
+    boost: 0.6                   # 扩展分 = relevance × min(种子分) × boost（相对尾分缩放）
+    threshold: 0.5               # 社区相关度闸口（BM25-on-summary relevance < threshold 丢弃）
+    max_members: 10              # 每社区最大成员召回数
+    budget_s: 2.0                # 单次 get_community_members_batch 熔断阈值（秒）；<=0 关闭熔断。2.0 = sidecar 路径实测 ≤36ms 永不误触，真慢路径 8s 照常熔断
+    breaker_s: 300.0             # 熔断窗口（秒）：打开后跳过社区扩展，到期半开重试（结构性慢 → 长窗口）
+    backoff_n: 3                 # 连续 N 次半开重试仍超预算 → 退避加倍
+    backoff_max_s: 3600.0        # 退避窗口上限（秒）
+  visual_recall:                 # v5.46.0 P2-a V-Mem 模态路由检索（补充非替代，关闭=现状）
+    enabled: true                # 开关
+    boost: 0.6                   # 视觉分 = 1/(1+dist) × min(种子分) × boost（相对尾分缩放，严格低于文本种子）
+    max_results: 5               # 每查询最多追加的视觉结果数
+    visual_limit: 10000          # prewarm 拉取 VisualNode 上限
+  mesa:                          # v5.49.0 MESA 记忆增强检索（默认关）
+    enabled: false               # 开关
+    boost: 0.4                   # 合成分 = relevance × min(种子分) × boost（严格 < community boost 0.6）
+    threshold: 0.5               # BM25-on-summary 相关度阈值（对齐 community_expansion）
+    max_nodes: 5                 # 每查询最多合成节点数
+  entity_expansion:              # v5.53.0 P3c 实体扩召回（跨消息多跳增强，补充非替代，关闭=现状）
+    enabled: true                # 开关
+    boost: 0.9                   # 扩展分 = max(种子分) × boost（仅低于最高种子）
+    max_results: 10              # 每实体最大召回数
+    max_entities: 3              # 每查询最多提取实体数
+    time_filter: true            # 时间锚上界过滤（created_at <= session 时间锚）
+    freq_adaptive: false         # 2026-08-23 实测：静态频率门控 -2pp（LoCoMo 84.5 vs 86.5）→ 默认关
+    freq_threshold: 50           # 高频判定阈值（freq_adaptive=true 时生效）
+    freq_boost: 0.5              # 高频降级扩展分系数
+    freq_max_results: 3          # 高频降级最大召回数
+    sufficiency_gate: true       # 2026-08-23 P0：证据充分跳过扩展，不足才全量（替代频率门控）
+  scope_recall:                  # v6.0.0 阶段3 图作用域召回（仅 overgraph 后端生效；graphlite hasattr no-op）
+    enabled: true                # 开关
+    boost: 0.9                   # 扩展分 = max(种子分) × boost（仅低于最高种子）
+    max_depth: 2                 # 作用域遍历跳数（D7 PoC：共享超边 co-member 需入+出 2 跳）
+    max_results: 10              # 每查询最多追加的图作用域结果数（硬上限）
+  agentic_enabled: false         # P0-2 多步锚点检索编排开关（默认关，开启需 level=FUSION）
+  rerank_enabled: true           # bge-reranker 重排开关（默认开，仅 FUSION 生效）
+  rerank_input_k: 15             # 送入 reranker 的头部候选数（尾部保持原序 append；40→15 压重排延迟）
+  rerank_length_bucketing: true  # 长度分桶开关（默认开；按 len(content) 排序连续切桶逐桶 predict）
+  rerank_buckets: 3              # 桶数（默认 3；> 候选数时按候选数截断）
+  rerank_max_length: 512         # 送入 reranker 的最大 token 长度（512 = 历史默认，严格零行为变更；如需提速可选 384（1.27x / top-5 97.5%））
+  rerank_max_concurrency: 1      # 进程级 reranker.predict 并发闸门容量（1 = 串行；0 = 完全禁用闸门）
+  rerank_gate_wait_ms: 300       # 有界等待超时（ms）；拿不到闸门 → WARNING + 跳过重排返回完整融合结果。
+                                 # Hermes 三配置实测（同口径全新查询）：2000ms→并发8 5/8、并发12 12/12、压测后单条 2.98s；
+                                 # 300ms→并发8 6/8、并发12 9/12、压测后单条 2.17s；关闸门→全超时、压测后单条 6.65s（最差）
+  hyde_enabled: false            # P3b HyDE 假设文档增强开关（默认关，仅 FUSION 生效）
+  hyde_mode: dual                # P3b HyDE 模式：dual（双路合并）/ replace（仅假设向量）
+  hyde_timeout: 1.5              # P3b HyDE LLM 生成超时（秒），失败静默降级单路
+  # 【P0 达摩院收敛】FUSION 融合路径每通道候选深度独立参数化（默认扩池，防
+  # top_k_vector=20 截断导致证据 rank 21+ 在候选生成阶段流失；仅 FUSION 生效，
+  # 级联 L1/L2/L3 仍走 top_k_* 原值零回归）
+  fusion_vector_topk: 100        # FUSION 向量通道 FAISS 检索深度
+  fusion_bm25_topk: 100          # FUSION BM25 通道候选深度
+  fusion_entity_topk: 100        # FUSION 实体通道候选深度（GQL LIMIT 走 k*2）
+  # 【P0 达摩院收敛】扩池后跨通道近重复去重（仅 FUSION 生效）：归一化文本字符
+  # bigram Jaccard ≥ fusion_dedup_threshold 判近重复，贪心保留融合分最高代表项，
+  # 防近重复项把有效证据挤出 top-40；短文本跳过防误杀；异常静默降级原列表
+  fusion_dedup_enabled: true     # 近重复去重开关
+  fusion_dedup_threshold: 0.9    # 相似度 ≥ 此值判近重复（∈ (0,1)）
+  fusion_dedup_min_len: 40       # 短文本跳过（字符数 < 此值不参与去重）
+  # 【v6.29 检索超时修复 Part 2】扩展步骤预算熔断统一兜底：单步耗时超 budget_s → 打开
+  # 该步熔断 breaker_s 秒，窗口内跳过并返回原入参（fail-soft）。默认宽松，正常不触发；
+  # step_budget_s<=0 关闭（行为逐字节一致）。
+  step_budget_s: 1.0             # 统一兜底熔断阈值（秒）
+  step_breaker_s: 30.0           # 统一兜底熔断窗口（秒），到期半开重试
+  # 【v6.30 检索超时修复 Part 3】扩展步骤总预算守卫：进入 _finish 后已耗时超过
+  # 此值 → 跳过后续尚未执行的扩展步骤（社区/MESA/视觉/属性/实体/作用域/schema/fact），
+  # 直接去重/排序/返回。rerank 与去重属必须步骤，不受此守卫跳过。默认宽松到正常
+  # 查询（总耗时约 1.6-3.7s）不受影响，仅异常慢时兜底；<=0 关闭守卫（逐字节一致）。
+  total_step_budget_s: 3.0       # 扩展步骤总预算（秒）
+  # 【v6.32 启动预热】服务启动用固定短查询跑一次完整 FUSION 检索（冷启动一次性
+  # 加载从首条用户查询挪到启动）。默认开；false 关闭 → 与无预热逐字节一致。
+  warmup_retrieval_enabled: true
+  # 【社区相关性全局词表快路径】开关默认关（零回归）。ON 时对社区摘要语料（取样
+  # ≤ max_docs 条，稳定顺序）惰性构建一次全局 char_wb 2-4gram 词表/IDF，每请求只
+  # transform（不再 fit）；IDF 仍用本请求子集文档频率（贴近原语义）。超过 refresh_s
+  # 或社区集变化 → 允许重建。构建/使用任何异常 → WARNING + 回落现有路径。
+  community_relevance_global_vocab: false         # 默认 False = 现有行为，逐字节零回归
+  community_relevance_global_vocab_max_docs: 5000  # 全局拟合取样上限（0 = 全部社区摘要）
+  community_relevance_global_vocab_refresh_s: 3600.0  # 全局词表最长复用时间（秒）
+  # 【高并发显式卸载】超载时主动跳过社区扩展，换取快速且完整的结果（帕累托改进）。
+  # 实测：并发 8 时全部请求撞 6s 超时 → 走兜底只给 9–10 条；根因每请求社区相关性
+  # 526–900ms（553–1509 条摘要 char-ngram 向量化）+ reranker 叠加。in-flight ≥ 阈值时
+  # 跳过 _community_expansion（省 ~530ms+），卸载后仍是完整融合结果（20 条），严格优于
+  # 超时兜底。in-flight < 阈值时行为与现状逐字节一致（零回归底线）。
+  retrieval_load_shedding_enabled: true   # 高并发卸载总开关（false = 与改动前逐字节一致，可回退）
+  retrieval_load_shedding_threshold: 4    # in-flight ≥ 该值 → 触发卸载（真实超载才生效；<=0 关闭卸载）
+
+embedding:
+  model_name: "BAAI/bge-m3"  # v6.1: 多语言 embedding（1024d，MRL 截断 512 匹配 HNSW；ONNX O2 CPU 版由 encoder 自动加载）
+  device: "cuda"                # 推理设备: auto=自动检测(CUDA可用且显存充足→cuda,否则cpu) / cpu / cuda 强制（本机 2026-08-31 起强制 cuda：ST bge-m3 ~2.9G，rebuild 6020 条 3min vs ONNX CPU 84min）
+
+api:
+  host: "127.0.0.1"             # 服务监听地址（裸机默认 loopback；对外/Docker 部署显式 SHM_API__HOST=0.0.0.0）
+  port: 8000                     # 服务监听端口
+  log_level: "INFO"              # 日志级别 (DEBUG/INFO/WARNING/ERROR)
+  cors_origins: ["*"]            # CORS 允许的源
+  startup_background_stagger_s: 0.0    # 启动后台任务错峰基准延迟（秒）；0 = 立即执行（默认关闭，可回退）
+
+circuit_breaker:
+  failure_threshold: 0.5         # 错误率阈值（> 50% 跳闸）
+  recovery_timeout: 30.0         # 半开等待时间（秒）
+  half_open_max_requests: 1      # 半开探测请求数
+  window_size: 10                # 滑动窗口大小（最近 N 次请求）
+
+retry:
+  max_attempts: 3                # 最大重试次数
+  base_delay: 1.0                # 初始延迟（秒）
+  backoff: 2.0                   # 退避乘数
+  max_total_timeout: 0.0         # 全局超时（0=不限制）
+
+community:
+  template_threshold: 5          # ≤5 节点用模板，>5 用 LLM
+  jaccard_threshold: 0.8         # 冲突检测 Jaccard 相似度阈值
+  max_keywords: 10               # 模板报告最大关键词数
+
+llm:
+  endpoint: "http://127.0.0.1:11434/v1/chat/completions"  # LLM API 端点（Ollama 默认）
+  model: "llama3"                # 默认模型名
+  # ⚠️ 安全警告: 不要在此文件中填写 api_key。必须通过环境变量 DEEPSEEK_API_KEY / OPENAI_API_KEY 等设置。
+  #    默认值为空字符串，表示"无需认证"。填写到 YAML 可能导致密钥被误提交到版本控制。
+  api_key: ""                    # ❌ 请勿填写！使用环境变量
+  timeout: 60.0                  # 超时秒数
+  max_retries: 3                 # 最大重试次数
+  fallback_endpoints: []         # 备用端点列表（按顺序尝试）
+
+defense:
+  enabled: true                    # 防御引擎开关
+  silent: true                     # 静默模式（true=只隔离不阻断）
+  max_writes_per_window: 20        # R1: 时间窗口内最大写入次数
+  write_window_seconds: 60         # R1: 时间窗口（秒）
+  drift_cosine_threshold: 0.65     # R2: 余弦相似度阈值
+  drift_reference_window: 10       # R2: 参考历史窗口数
+  max_entity_cooccurrence: 15      # R3: 单次写入最大实体数
+  max_repeat_exact: 5              # R4: 去重窗口内最大精确重复数
+  repeat_dedup_window: 300         # R4: 去重时间窗口（秒）
+  trust_decay_per_block: 0.2       # R5: 每次阻断信任衰减量
+  trust_recovery_writes: 20        # R5: 完全恢复需要的正常写入数
+  initial_trust: 1.0               # R5: 新来源初始信任值
+  block_trust_threshold: 0.3       # R5: 阻断信任阈值
+  quarantine_trust_threshold: 0.5  # R5: 隔离信任阈值
+  r6_enabled: true                 # R6: 内容级投毒模式检测开关（纯正则, severity映射固定不进YAML）
+
+shm_client:
+  base_url: "http://127.0.0.1:8000"  # SHM 服务地址（MCP/CLI/SDK 连接用）
+  timeout: 15.0                     # 客户端超时
+  mcp_http_port: 8222               # MCP HTTP 服务器端口
+
+health:
+  memory_warning_mb: 6144           # RSS 超过此值 → memory_status=warning（bge-m3 ONNX 基线 ~4GB，旧 2048 恒 warning）
+  memory_critical_mb: 8192          # RSS 超过此值 → memory_status=critical（旧 3072 恒 critical，2026-08-29 调整）

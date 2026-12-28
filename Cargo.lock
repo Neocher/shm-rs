@@ -476,6 +476,13 @@ name = "shm-retrieval"
 version = "0.1.0"
 
 [[package]]
+name = "shm-server"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "shm-store"
 version = "0.1.0"
 dependencies = [

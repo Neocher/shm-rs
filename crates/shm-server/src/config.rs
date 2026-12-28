@@ -1,0 +1,579 @@
+//! 配置加载：手写 YAML 子集解析 + `SHM_<SECTION>__<KEY>` env 覆盖。
+//!
+//! 对齐 Python `config/settings.py::load_settings` / `_env_override` / `_coerce_value`：
+//! 默认值 < `config/defaults.yaml` < env；env 只认恰好两段 `SHM_<SECTION>__<KEY>`（小写化），
+//! 类型推断 `true/yes/1`→Bool、`false/no/0`→Bool、int、float、否则 Str。
+//!
+//! 手写解析器只支持本仓 `defaults.yaml` 用到的子集（注释、`key:` 段、缩进嵌套、四型标量、
+//! 内联 `[a, b]` / `[]` 列表、带引号字符串、null）；anchor/block scalar/flow map/多行 → 明确 Err。
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+// ------------------------------------------------------------------ Value
+
+/// 配置值（YAML 子集 + env 覆盖后的类型）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    List(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    /// YAML `null` / `~`。
+    Null,
+}
+
+impl Value {
+    /// 字符串视图。
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// 整数视图。
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// 浮点视图（整数也会转）。
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Float(f) => Some(*f),
+            Value::Int(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+
+    /// 布尔视图。
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// 列表视图。
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// map 视图（section）。
+    pub fn as_map(&self) -> Option<&BTreeMap<String, Value>> {
+        match self {
+            Value::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ errors
+
+/// 配置错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// 读文件失败（缺失 / 不可读）。
+    Io(String),
+    /// YAML 子集解析失败（含行号）。
+    Parse { line: usize, msg: String },
+    /// `api.port` 非法（非整数或越界）。
+    InvalidApiPort(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(m) => write!(f, "config io error: {m}"),
+            ConfigError::Parse { line, msg } => {
+                write!(f, "config parse error at line {line}: {msg}")
+            }
+            ConfigError::InvalidApiPort(m) => write!(f, "invalid api.port: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+// ------------------------------------------------------------------ ApiConfig
+
+/// `api.*` 四键（`startup_background_stagger_s` 不纳入本任务）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiConfig {
+    pub host: String,
+    pub port: u16,
+    pub log_level: String,
+    pub cors_origins: Vec<String>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8000,
+            log_level: "WARNING".to_string(),
+            cors_origins: vec![
+                "http://127.0.0.1:8000".to_string(),
+                "http://localhost:8000".to_string(),
+            ],
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Config
+
+/// 加载后的配置树（section -> value）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    raw: BTreeMap<String, Value>,
+}
+
+impl Config {
+    /// 从 YAML 文件 + env 覆盖加载。
+    pub fn load(path: &Path, env: &BTreeMap<String, String>) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+        Self::from_yaml_str(&text, env)
+    }
+
+    /// 从 YAML 文本 + env 覆盖加载（测试可注入，不读进程 env）。
+    pub fn from_yaml_str(
+        text: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Config, ConfigError> {
+        let mut raw = parse_yaml(text)?;
+        apply_env_overrides(&mut raw, env);
+        Ok(Config { raw })
+    }
+
+    /// 原始配置树。
+    pub fn raw(&self) -> &BTreeMap<String, Value> {
+        &self.raw
+    }
+
+    /// 取 `section.key`。
+    pub fn get(&self, section: &str, key: &str) -> Option<&Value> {
+        self.raw
+            .get(section)
+            .and_then(|v| v.as_map())
+            .and_then(|m| m.get(key))
+    }
+
+    /// 构造 `ApiConfig`（缺键用默认；`api.port` 非整数/越界 → `Err`）。
+    pub fn api(&self) -> Result<ApiConfig, ConfigError> {
+        let mut out = ApiConfig::default();
+        let Some(section) = self.raw.get("api").and_then(|v| v.as_map()) else {
+            return Ok(out);
+        };
+        if let Some(Value::Str(s)) = section.get("host") {
+            out.host = s.clone();
+        }
+        if let Some(port_val) = section.get("port") {
+            match port_val {
+                Value::Int(i) if (0..=65535).contains(i) => out.port = *i as u16,
+                other => {
+                    return Err(ConfigError::InvalidApiPort(format!(
+                        "api.port must be int in 0..=65535, got {other:?}"
+                    )));
+                }
+            }
+        }
+        if let Some(Value::Str(s)) = section.get("log_level") {
+            out.log_level = s.clone();
+        }
+        if let Some(Value::List(items)) = section.get("cors_origins") {
+            out.cors_origins = items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+        Ok(out)
+    }
+}
+
+/// 只收集进程里 `SHM_` 前缀的环境变量（对齐 Python `_env_override` 过滤）。
+pub fn process_env() -> BTreeMap<String, String> {
+    std::env::vars()
+        .filter(|(k, _)| k.starts_with("SHM_"))
+        .collect()
+}
+
+// ------------------------------------------------------------------ env overrides
+
+/// 类型推断（逐字对齐 Python `_coerce_value`；永不失败，落 Str 兜底）。
+pub fn coerce_value(raw: &str) -> Value {
+    let low = raw.to_lowercase();
+    if low == "true" || low == "yes" || low == "1" {
+        return Value::Bool(true);
+    }
+    if low == "false" || low == "no" || low == "0" {
+        return Value::Bool(false);
+    }
+    if let Ok(i) = raw.parse::<i64>() {
+        return Value::Int(i);
+    }
+    if let Ok(f) = raw.parse::<f64>()
+        && f.is_finite()
+    {
+        return Value::Float(f);
+    }
+    Value::Str(raw.to_string())
+}
+
+/// 应用 `SHM_<SECTION>__<KEY>` env 覆盖（恰好两段、小写化；未知 section/key 保留在 raw 里，
+/// 由读取方按需忽略，对齐 Python）。
+pub fn apply_env_overrides(raw: &mut BTreeMap<String, Value>, env: &BTreeMap<String, String>) {
+    for (env_key, env_val) in env {
+        let Some(rest) = env_key.strip_prefix("SHM_") else {
+            continue;
+        };
+        let lower = rest.to_lowercase();
+        let parts: Vec<&str> = lower.split("__").collect();
+        if parts.len() != 2 {
+            continue;
+        }
+        let (section, key) = (parts[0], parts[1]);
+        if section.is_empty() || key.is_empty() {
+            continue;
+        }
+        let entry = raw
+            .entry(section.to_string())
+            .or_insert_with(|| Value::Map(BTreeMap::new()));
+        if let Value::Map(map) = entry {
+            map.insert(key.to_string(), coerce_value(env_val));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ YAML subset parser
+
+struct Line {
+    no: usize,
+    indent: usize,
+    text: String,
+}
+
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else {
+            match c {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => {
+                    let prev_ws = i == 0 || (bytes[i - 1] as char).is_whitespace();
+                    if prev_ws {
+                        return &line[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+/// 解析 YAML 子集文本为 section map。
+pub fn parse_yaml(text: &str) -> Result<BTreeMap<String, Value>, ConfigError> {
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let no = idx + 1;
+        let stripped = strip_comment(raw).trim_end();
+        if stripped.trim().is_empty() {
+            continue;
+        }
+        let leading_spaces = stripped.len() - stripped.trim_start_matches(' ').len();
+        let rest = &stripped[leading_spaces..];
+        if rest.starts_with('\t') {
+            return Err(ConfigError::Parse {
+                line: no,
+                msg: "tab indentation not supported".to_string(),
+            });
+        }
+        lines.push(Line {
+            no,
+            indent: leading_spaces,
+            text: rest.trim_end().to_string(),
+        });
+    }
+    if lines.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let first_indent = lines[0].indent;
+    if first_indent != 0 {
+        return Err(ConfigError::Parse {
+            line: lines[0].no,
+            msg: format!("top-level keys must start at column 0, got indent {first_indent}"),
+        });
+    }
+    let mut i = 0;
+    parse_block(&lines, &mut i, 0)
+}
+
+fn parse_block(
+    lines: &[Line],
+    i: &mut usize,
+    indent: usize,
+) -> Result<BTreeMap<String, Value>, ConfigError> {
+    let mut map = BTreeMap::new();
+    while *i < lines.len() {
+        let line = &lines[*i];
+        if line.indent < indent {
+            break;
+        }
+        if line.indent > indent {
+            return Err(ConfigError::Parse {
+                line: line.no,
+                msg: format!("unexpected indentation: {} > {indent}", line.indent),
+            });
+        }
+        let (key, value_str) = split_key_value(&line.text, line.no)?;
+        *i += 1;
+        if value_str.is_empty() {
+            if *i < lines.len() && lines[*i].indent > indent {
+                let child_indent = lines[*i].indent;
+                let child = parse_block(lines, i, child_indent)?;
+                map.insert(key, Value::Map(child));
+            } else {
+                map.insert(key, Value::Map(BTreeMap::new()));
+            }
+        } else {
+            let value = parse_scalar(value_str, line.no)?;
+            map.insert(key, value);
+        }
+    }
+    Ok(map)
+}
+
+fn split_key_value(text: &str, no: usize) -> Result<(String, &str), ConfigError> {
+    if text.starts_with('-') {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "block sequence (`- item`) not supported".to_string(),
+        });
+    }
+    let Some((k, v)) = text.split_once(':') else {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: format!("expected `key: value`, got {text:?}"),
+        });
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "empty key".to_string(),
+        });
+    }
+    if key.starts_with('"') || key.starts_with('\'') {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "quoted keys not supported".to_string(),
+        });
+    }
+    Ok((key.to_string(), v.trim()))
+}
+
+fn parse_scalar(s: &str, no: usize) -> Result<Value, ConfigError> {
+    let s = s.trim();
+    let Some(first) = s.chars().next() else {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "empty scalar".to_string(),
+        });
+    };
+    match first {
+        '[' => parse_inline_list(s, no),
+        '{' => Err(ConfigError::Parse {
+            line: no,
+            msg: "flow map (`{...}`) not supported".to_string(),
+        }),
+        '&' | '*' => Err(ConfigError::Parse {
+            line: no,
+            msg: "YAML anchor/alias (`&`/`*`) not supported".to_string(),
+        }),
+        '|' | '>' => Err(ConfigError::Parse {
+            line: no,
+            msg: "block scalar (`|`/`>`) not supported".to_string(),
+        }),
+        '"' => parse_double_quoted(s, no),
+        '\'' => parse_single_quoted(s, no),
+        _ => parse_plain(s),
+    }
+}
+
+fn parse_plain(s: &str) -> Result<Value, ConfigError> {
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" {
+        return Ok(Value::Null);
+    }
+    if s.eq_ignore_ascii_case("true") {
+        return Ok(Value::Bool(true));
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return Ok(Value::Bool(false));
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Ok(Value::Int(i));
+    }
+    if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+    {
+        return Ok(Value::Float(f));
+    }
+    Ok(Value::Str(s.to_string()))
+}
+
+fn parse_double_quoted(s: &str, no: usize) -> Result<Value, ConfigError> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    let _ = chars.next(); // opening quote
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => {
+                    return Err(ConfigError::Parse {
+                        line: no,
+                        msg: "unterminated escape in double-quoted string".to_string(),
+                    });
+                }
+            },
+            '"' => {
+                closed = true;
+                break;
+            }
+            _ => out.push(c),
+        }
+    }
+    if !closed {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "unterminated double-quoted string".to_string(),
+        });
+    }
+    if chars.next().is_some() {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "trailing characters after quoted string".to_string(),
+        });
+    }
+    Ok(Value::Str(out))
+}
+
+fn parse_single_quoted(s: &str, no: usize) -> Result<Value, ConfigError> {
+    let rest = &s[1..];
+    let Some(end) = rest.find('\'') else {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "unterminated single-quoted string".to_string(),
+        });
+    };
+    if end + 1 != rest.len() {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "trailing characters after quoted string".to_string(),
+        });
+    }
+    Ok(Value::Str(rest[..end].to_string()))
+}
+
+fn parse_inline_list(s: &str, no: usize) -> Result<Value, ConfigError> {
+    if !s.ends_with(']') {
+        return Err(ConfigError::Parse {
+            line: no,
+            msg: "unterminated inline list".to_string(),
+        });
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Value::List(Vec::new()));
+    }
+    // 按引号外的逗号切分
+    let mut items: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for c in inner.chars() {
+        if in_double {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            current.push(c);
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_double = true;
+                current.push(c);
+            }
+            '\'' => {
+                in_single = true;
+                current.push(c);
+            }
+            ',' => {
+                items.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    items.push(current.trim().to_string());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if item.is_empty() {
+            return Err(ConfigError::Parse {
+                line: no,
+                msg: "empty element in inline list".to_string(),
+            });
+        }
+        out.push(parse_scalar(&item, no)?);
+    }
+    Ok(Value::List(out))
+}
