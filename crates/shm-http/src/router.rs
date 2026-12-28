@@ -1,7 +1,8 @@
 //! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 15 条 `Implemented` 接 handler（12 契约 + `/metrics` `/api/health` `/api/version`）；其余 52 条
+//! 17 条 `Implemented` 接 handler（12 契约 + `/metrics` `/api/health` `/api/version` +
+//! `/memories/visual` `/memories/multimodal`）；其余 50 条
 //! `Placeholder` → `501 {"detail":"Not Implemented"}`；
 //! 表外未知路由 → `404 {"detail":"Not Found"}`。R4–R7 只需替换表项的 `target`。
 
@@ -360,7 +361,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/memories/visual",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::visual),
     },
     Route {
         method: "GET",
@@ -390,7 +391,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/memories/multimodal",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::write_multimodal),
     },
     Route {
         method: "POST",
