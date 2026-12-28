@@ -448,6 +448,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shm-llm"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "shm-mcp"
 version = "0.1.0"
 dependencies = [
