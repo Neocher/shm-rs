@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use shm_http::{
     AppContext, Clock, FlatVectorRetrievalBackend, HttpConfig, HttpRequest, HttpResponse,
-    InMemoryStoreBackend, InMemoryWriterBackend, RateLimiter,
+    InMemoryStoreBackend, InMemoryWriterBackend, RateLimiter, RetrievalBackend, StoreBackend,
+    WriterBackend,
 };
 
 /// 读/写超时：防慢连接挂死单线程 accept 循环（也界定 SIGTERM 退出延迟）。
@@ -363,6 +364,31 @@ impl Clock for SystemClock {
 /// 构造 `AppContext`（占位 backend + 配置限流器 + 真时钟 + 默认 dream 快照）。
 pub fn build_context(cfg: &HttpConfig) -> AppContext {
     build_context_with_dream(cfg, shm_http::DreamShared::default())
+}
+
+/// 构造 `AppContext` 并注入真实后端（R8W-1，P7：其余字段复用 `build_context_with_dream` 默认装配）。
+///
+/// `main.rs` 用 OverGraph 三后端（store/writer/retrieval，共享同一 `Rc<RefCell<OverGraphStore>>`）；
+/// 既有 `build_context_with_dream` 保持 in-memory 语义不变（T10）。
+pub fn build_context_with_backends(
+    cfg: &HttpConfig,
+    store: Box<dyn StoreBackend>,
+    writer: Box<dyn WriterBackend>,
+    retrieval: Box<dyn RetrievalBackend>,
+    dream: shm_http::DreamShared,
+) -> AppContext {
+    let clock: Rc<dyn Clock> = Rc::new(SystemClock);
+    AppContext {
+        store,
+        retrieval,
+        writer,
+        rate_limiter: RateLimiter::new(cfg.rate_limit, clock),
+        working_memory: shm_http::WorkingMemory::new(),
+        dream,
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
+    }
 }
 
 /// 构造 `AppContext` 并注入共享 dream 快照（R6：与后台调度线程共用同一实例，`/health` 读它）。

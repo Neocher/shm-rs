@@ -8,7 +8,7 @@ use overgraph::{
     DatabaseEngine, DbOptions, DenseMetric, DenseVectorConfig, Direction, HnswConfig,
     NeighborOptions, PageRequest,
 };
-use shm_store::query::{EdgeRef, NodeRef, PropValue, Query, QueryResult, ReturnExpr};
+use shm_store::query::{EdgeRef, NodeRef, PropValue, Props, Query, QueryResult, ReturnExpr};
 use shm_store::{NodeLabel, Store, StoreError, StoreStats};
 
 use crate::dense::{
@@ -141,6 +141,37 @@ impl OverGraphStore {
             .map_err(|e| StoreError::Other(e.to_string()))?;
         let hits = self.db()?.vector_search(&req).map_err(to_store_error)?;
         map_hits(self.db()?, hits)
+    }
+
+    /// 按单 label 分页枚举节点（至多 `limit` 个），返回 `(key, props)`（R8W-1 修正 2）。
+    ///
+    /// 用 `DatabaseEngine::get_nodes_by_labels_paged`（overgraph 0.18.2）限页读取，
+    /// 避免把 80k 级 `EpisodeNode`/`CommunityNode` 全量拉进内存。`limit == 0` → 空 Vec
+    /// （engine 对 `Some(0)` 在 prune 策略路径有「all」语义，这里显式短接）。
+    /// 读失败 → 显式 `Err`（不静默丢）；label 无节点 → 空 Vec。
+    pub fn get_nodes_by_label_paged(
+        &self,
+        label: NodeLabel,
+        limit: usize,
+    ) -> Result<Vec<(String, Props)>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.db()?;
+        let page = db
+            .get_nodes_by_labels_paged(
+                label.as_str(),
+                &PageRequest {
+                    limit: Some(limit),
+                    after: None,
+                },
+            )
+            .map_err(to_store_error)?;
+        Ok(page
+            .items
+            .into_iter()
+            .map(|n| (n.key.clone(), props_from_overgraph(&n.props)))
+            .collect())
     }
 
     fn db(&self) -> Result<&DatabaseEngine, StoreError> {

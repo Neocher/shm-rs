@@ -34,7 +34,9 @@ pub mod middleware;
 pub mod ontology;
 pub mod request;
 pub mod response;
+pub mod retrieval_overgraph;
 pub mod router;
+pub mod store_backend;
 pub mod vector_search;
 pub mod version;
 pub mod whitelist;
@@ -69,10 +71,26 @@ pub use middleware::{
 pub use ontology::{AttributeDef, EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, OntologyRegistry};
 pub use request::HttpRequest;
 pub use response::HttpResponse;
+pub use retrieval_overgraph::{
+    OverGraphRetrievalBackend, OverGraphVectorCandidateSource, SystemBudgetClock,
+};
+pub use store_backend::OverGraphStoreBackend;
 pub use version::{VERSION, VERSION_NAME};
 pub use whitelist::{QueryBlock, validate_readonly_query};
 pub use working_memory::{MemoryItem, WORKING_MEMORY_MAX, WorkingMemory};
 pub use writer::{OverGraphWriterBackend, WriterOptions};
+
+/// `/health` 真实存储统计（R8W-1；`StoreBackend::health_stats` 返回值）。
+///
+/// `node_count`：`store.stats().node_count`（overgraph `db.node_count()` 近似 live，
+/// 漂移 D2）；`hyperedge_count`：精确 `CountNodes{Some(HyperedgeNode)}`；
+/// `vector_index_size`：R8W-1 无直接 API → 0（漂移 D7）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HealthStats {
+    pub node_count: usize,
+    pub hyperedge_count: usize,
+    pub vector_index_size: usize,
+}
 
 /// 实体关系槽位（`/ontology/entity/{id}/relations` 的 `{pred: {dst: slot}}` 内层值）。
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +283,14 @@ pub trait StoreBackend {
     fn get_audit_trace(&self, _node_id: &str) -> Option<AuditTrace> {
         None
     }
+
+    /// `/health` 真实存储统计（R8W-1，P3）。
+    ///
+    /// `None` = 占位/内存后端 → handler 保留硬编码 0（既有 `/health` 测试零回归）；
+    /// `Some(stats)` = 真实后端（`OverGraphStoreBackend`）→ 逐次直查 DB（无缓存）。
+    fn health_stats(&self) -> Option<HealthStats> {
+        None
+    }
 }
 
 /// 从 `Store` 读固化 REL 边并合并成 [`EntityRelations`]（出边先、入边后：入边覆盖同
@@ -411,13 +437,15 @@ pub trait RetrievalBackend {
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError>;
 }
 
-/// vector search 错误（embed 失败 / 索引错误 → HTTP 503）。
+/// vector search 错误（embed 失败 / 索引错误 / 存储错误 → HTTP 503）。
 #[derive(Debug)]
 pub enum SearchError {
     /// query 向量来源失败（未知 key 等）。
     Embed(EmbedError),
     /// 索引错误（维度不匹配 / 非有限向量）。
     Index(IndexError),
+    /// 存储错误（R8W-1：OverGraph 向量查询失败 / DB 已关闭）。
+    Store(String),
 }
 
 impl fmt::Display for SearchError {
@@ -425,6 +453,7 @@ impl fmt::Display for SearchError {
         match self {
             SearchError::Embed(e) => write!(f, "embed: {e}"),
             SearchError::Index(e) => write!(f, "index: {e}"),
+            SearchError::Store(s) => write!(f, "store: {s}"),
         }
     }
 }

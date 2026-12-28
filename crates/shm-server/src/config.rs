@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------------ Value
 
@@ -217,6 +217,17 @@ pub fn dev_mode_enabled(raw: Option<&str>) -> bool {
     // 与 `s.trim().to_ascii_lowercase() == "true"` 等价（仅 ASCII 大小写折叠）。
     raw.map(|s| s.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+/// R8W-1：解析数据目录（`SHM_DATA_DIR`，缺省 `./data`）。
+///
+/// 纯函数（可测）：非空 `SHM_DATA_DIR` 生效；缺省/空 → `./data`。
+/// `config/defaults.yaml` 的 `overgraph.database_path` 不参与（design §2，漂移 D1）。
+pub fn resolve_data_dir(env: &BTreeMap<String, String>) -> PathBuf {
+    match env.get("SHM_DATA_DIR") {
+        Some(v) if !v.trim().is_empty() => PathBuf::from(v),
+        _ => PathBuf::from("./data"),
+    }
 }
 
 /// 解析 `SHM_AUTH_TOKENS`（`tok=admin,tok2=readonly`，逗号分隔；空/畸形条目跳过）。

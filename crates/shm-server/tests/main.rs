@@ -24,6 +24,15 @@ fn clean_cmd() -> Command {
     cmd
 }
 
+/// 唯一 tmp `SHM_DATA_DIR`（R8W-1 起 `main` 启动即 `open_locked` 真实 DB；测试必须指向 tmp，
+/// 不得在仓库 cwd 下建 `./data` 或让并行测试抢同一把锁）。
+fn tmp_data_dir(tag: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("shm-server-main-{}-{tag}-data", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let start = Instant::now();
     loop {
@@ -77,22 +86,54 @@ fn occupied_port_exits_nonzero_with_stderr() {
         "occupied",
         &format!("api:\n  host: \"127.0.0.1\"\n  port: {port}\n"),
     );
+    let data_dir = tmp_data_dir("occupied");
     let out = clean_cmd()
         .env("SHM_CONFIG_PATH", &cfg)
+        .env("SHM_DATA_DIR", &data_dir)
         .output()
         .expect("run shm-server");
     let _ = std::fs::remove_file(&cfg);
+    let _ = std::fs::remove_dir_all(&data_dir);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr={stderr:?}");
     assert!(stderr.contains("bind"), "stderr={stderr:?}");
     assert!(!stderr.contains("panicked"), "must not panic: {stderr:?}");
 }
 
+/// T3（main 层）：`SHM_DATA_DIR` 不可创建（父路径是文件）→ exit 1，且未 bind / 未打印
+/// listening 行（open_locked 在 bind 之前失败）。
+#[test]
+fn uncreatable_data_dir_exits_nonzero_before_bind() {
+    let blocker =
+        std::env::temp_dir().join(format!("shm-server-main-{}-blocker", std::process::id()));
+    std::fs::write(&blocker, b"x").expect("write blocker file");
+    let data_dir = blocker.join("nested");
+    let cfg = tmp_config("bad-data-dir", "api:\n  host: \"127.0.0.1\"\n  port: 0\n");
+    let out = clean_cmd()
+        .env("SHM_CONFIG_PATH", &cfg)
+        .env("SHM_DATA_DIR", &data_dir)
+        .output()
+        .expect("run shm-server");
+    let _ = std::fs::remove_file(&cfg);
+    let _ = std::fs::remove_file(&blocker);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr:?}");
+    assert!(
+        !stdout.contains("shm-server listening on"),
+        "open_locked 失败必须在 bind/打印前退出: stdout={stdout:?}"
+    );
+    assert!(stderr.contains("data dir"), "stderr={stderr:?}");
+    assert!(!stderr.contains("panicked"), "must not panic: {stderr:?}");
+}
+
 #[test]
 fn starts_with_port_zero_and_exits_zero_on_sigterm() {
     let cfg = tmp_config("sigterm", "api:\n  host: \"127.0.0.1\"\n  port: 0\n");
+    let data_dir = tmp_data_dir("sigterm");
     let mut child = clean_cmd()
         .env("SHM_CONFIG_PATH", &cfg)
+        .env("SHM_DATA_DIR", &data_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -108,6 +149,7 @@ fn starts_with_port_zero_and_exits_zero_on_sigterm() {
         }
         let _ = wait_timeout(&mut child, Duration::from_secs(2));
         let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_dir_all(&data_dir);
         panic!("child exited before readiness line; stderr={err:?}");
     }
     assert!(
@@ -132,5 +174,6 @@ fn starts_with_port_zero_and_exits_zero_on_sigterm() {
     assert_eq!(rc, 0, "kill(SIGTERM) failed");
     let status = wait_timeout(&mut child, Duration::from_secs(5)).expect("child exits on SIGTERM");
     let _ = std::fs::remove_file(&cfg);
+    let _ = std::fs::remove_dir_all(&data_dir);
     assert!(status.success(), "expected exit 0, got {status:?}");
 }

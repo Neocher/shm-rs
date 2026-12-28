@@ -11,3 +11,8 @@ path = "src/main.rs"
 libc = "0.2"
 shm-http = { path = "../shm-http" }
 shm-engine = { path = "../shm-engine" }
+shm-store = { path = "../shm-store" }
+shm-store-overgraph = { path = "../shm-store-overgraph" }
+
+[dev-dependencies]
+serde_json = "1"
