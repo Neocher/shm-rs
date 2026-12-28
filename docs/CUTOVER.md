@@ -2,12 +2,13 @@
 
 > 本手册是「真实流量切到 Rust 主服务」的宿主机操作步骤 + 回滚步骤。
 > `scripts/cutover.py` / `scripts/rollback.py` **只编排**（闸 + 计划 + 回滚点），**不翻流量**；
-> 真正翻转流量的是本手册的宿主机 systemd 步骤，须由 operator 手工执行并确认健康。
+> 真实翻转由 `scripts/flip_cutover.py` / `scripts/flip_rollback.py` 编排（默认 dry-run，
+> `--apply` 才调 `systemctl --user`），仍须由 operator 在宿主机执行并确认健康。
 
 ## 前提
 
 - 前置闸全过（`cutover.py` exit 0）才可执行真实 flip。当前仓库状态（offline shadow + 无 Rust 可运行单元）→ 脚本天然 BLOCKED，**不得假成功**。
-- 已准备可回滚备份：`--backup-path <dir>`（含 `manifest.json` 或 checksum 文件）+ `--active-service <name>`（原 Python 主服务单元名，例如 `shm-python.service`）。
+- 已准备可回滚备份：`--backup-path <dir>`（含 `manifest.json` 或 checksum 文件）+ `--active-service <name>`（原主服务单元名，例如 `shm-server.service`；新服务单元 `shm-rs-server.service`）。
 
 ## 一个发布周期内的切主步骤
 
@@ -15,7 +16,7 @@
    ```bash
    python3 scripts/cutover.py \
      --backup-path /srv/shm/backup \
-     --active-service shm-python.service
+     --active-service shm-server.service
    ```
    退出码必须为 `0`（前置全过）。任何 `2`（BLOCKED）都不得继续。
 
@@ -23,14 +24,27 @@
    ```bash
    python3 scripts/cutover.py --apply \
      --backup-path /srv/shm/backup \
-     --active-service shm-python.service
+     --active-service shm-server.service
    ```
    产出 `ops/cutover_rollback_point.json`、`ops/cutover_plan.json`、`ops/cutover_report.json`。
 
-3. **真实翻转流量（宿主机，operator 手工）**
-   - 部署 Rust 主服务二进制（须在主仓 `/home/user/shm-rs` 执行 `cargo build --release --bin shm-server`）+ systemd `--user` unit `deploy/systemd/shm-rs-server.service`（`WorkingDirectory` 硬编码数据父级 `/home/user/self-evolving-hypergraph-memory`）；数据备份见 `scripts/backup_data.py`。
-   - `systemctl stop shm-python.service`
-   - `systemctl start shm-rust.service`
+3. **真实翻转流量（宿主机，operator 执行 `flip_cutover.py`）**
+   - 部署 Rust 主服务二进制（须在主仓 `/home/user/shm-rs` 执行 `cargo build --release --bin shm-server`）+ systemd `--user` unit `deploy/systemd/shm-rs-server.service`（`WorkingDirectory` 硬编码数据父级 `/home/user/self-evolving-hypergraph-memory`）。
+   - 先 dry-run 预览（零副作用；打印备份 / stop / start / 冒烟 / 回滚命令）：
+     ```bash
+     python3 scripts/flip_cutover.py --source <data_dir> --backup-dir <backup_dir>
+     ```
+   - 真实切流（`--apply`：备份 `--force --clean` → stop `shm-server.service` → start `shm-rs-server.service` → 冒烟；失败自动回滚；退出码 0=成功 / 1=已回滚 / 3=运行时或回滚失败）：
+     ```bash
+     python3 scripts/flip_cutover.py --apply --source <data_dir> --backup-dir <backup_dir> \
+       --active-service shm-server.service --new-service shm-rs-server.service
+     ```
+     报告落 `ops/flip_report.json`（运行期产物，不入仓）；`--smoke-cmd` 可注入 MCP/Hermes 探活（未提供时报告 `smoke.mcp_hermes="manual"`，不假报通过）。
+   - operator 兜底（`flip_cutover.py` 不可用时的手工步骤）：
+     ```bash
+     systemctl --user stop shm-server.service
+     systemctl --user start shm-rs-server.service
+     ```
    - 确认 Rust 服务健康（真实端点冒烟、日志无致命错误）。
 
 4. **观察窗口**：保持回滚点可用一个发布周期，期间可随时执行第 5 步回滚。
@@ -42,10 +56,15 @@ python3 scripts/rollback.py   # 幂等：重复跑 exit 0 且状态不变
 ```
 
 - `rollback.py` 只做本地可判定检查（备份存在 + checksum 匹配 + 状态置 `rolled_back`）；
-  **不伪造真实服务健康**。健康确认由 operator 手工：
+  **不伪造真实服务健康**。服务级回滚由 `flip_rollback.py` 编排（`stop new → start old`，幂等；默认 dry-run，`--apply` 才执行）：
   ```bash
-  systemctl stop shm-rust.service
-  systemctl start shm-python.service   # 恢复原活动服务单元
+  python3 scripts/flip_rollback.py                                  # dry-run 预览
+  python3 scripts/flip_rollback.py --apply                          # stop shm-rs-server.service → start shm-server.service
+  ```
+  `flip_rollback.py` 不可用时的 operator 兜底（健康确认仍由 operator 手工）：
+  ```bash
+  systemctl --user stop shm-rs-server.service
+  systemctl --user start shm-server.service   # 恢复原活动服务单元
   # 校验数据目录备份已回填、端点健康
   ```
 
