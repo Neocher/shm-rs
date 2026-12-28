@@ -481,6 +481,7 @@ name = "shm-store-overgraph"
 version = "0.1.0"
 dependencies = [
  "overgraph",
+ "serde_json",
  "shm-store",
 ]
 

@@ -9,7 +9,7 @@ use overgraph::{
     NeighborOptions, PageRequest,
 };
 use shm_store::query::{EdgeRef, NodeRef, PropValue, Query, QueryResult, ReturnExpr};
-use shm_store::{Store, StoreError, StoreStats};
+use shm_store::{NodeLabel, Store, StoreError, StoreStats};
 
 use crate::dense::{
     DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits, validate_dense_vector,
@@ -114,6 +114,33 @@ impl OverGraphStore {
     /// fsync（WAL/segment 落盘，不新建段）。透传 `DatabaseEngine::sync`。
     pub fn sync(&self) -> Result<(), StoreError> {
         self.db()?.sync().map_err(to_store_error)
+    }
+
+    /// 密集向量 top-k（对齐 Python `graph/overgraph_store.py::vector_search_dense`）。
+    ///
+    /// - `label_filter` 为 `None`/空 → 默认 `[EpisodeNode]`（Python `labels = ... if
+    ///   label_filter else [LABEL_EPISODE]` 同语义）。
+    /// - `ef_search` 恒 `DENSE_EF_SEARCH`（对齐 `defaults.yaml:50`）。
+    /// - 命中经 `map_hits` 反查 key；`get_node` 缺失按 `str(node_id)` 兜底。
+    ///
+    /// 与冻结 `Query::VectorSearch`（`execute` 走 `build_vector_search_request(.., None, ..)`
+    /// label_filter=None）**有意不同**：本方法可显式传 `[EpisodeNode]`，对齐 Python 默认；
+    /// `execute(VectorSearch)` 无 label_filter（漂移 W5），作用在含 CommunityNode 向量的
+    /// 夹具上会与 Python 默认发散。生产检索路径走本 helper。
+    pub fn vector_search_dense(
+        &self,
+        query: &[f32],
+        k: usize,
+        label_filter: Option<&[NodeLabel]>,
+    ) -> Result<Vec<(String, f32)>, StoreError> {
+        let labels: Vec<NodeLabel> = match label_filter {
+            Some(l) if !l.is_empty() => l.to_vec(),
+            _ => vec![NodeLabel::EpisodeNode],
+        };
+        let req = build_vector_search_request(query, k, Some(&labels), DENSE_EF_SEARCH)
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        let hits = self.db()?.vector_search(&req).map_err(to_store_error)?;
+        map_hits(self.db()?, hits)
     }
 
     fn db(&self) -> Result<&DatabaseEngine, StoreError> {

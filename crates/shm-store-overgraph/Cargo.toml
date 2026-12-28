@@ -7,6 +7,12 @@ edition = "2024"
 overgraph = "0.18.2"
 shm-store = { path = "../shm-store" }
 
+# dev 依赖：example + integration test 读写对拍 JSON（`rw_parity`）。
+# serde_json 已是 overgraph 0.18.2 的传递依赖（Cargo.lock 已有，零新增外部 crate），
+# 且为 shm-http/shm-mcp 的直接依赖；此处仅作 dev-dep，库 `[dependencies]` 不变。
+[dev-dependencies]
+serde_json = "1.0"
+
 # 测试 helper 二进制 `hold_lock`（src/bin/hold_lock.rs）依赖 cargo 自动发现，
 # 不写显式 bin 目标声明：避免 task-36 的 cutover.py `check_g2`（按「bin 目标」子串判断）
 # 把测试 helper 误判为「Rust 可运行单元（shm-server）已就绪」。bin 名仍是 hold_lock，
