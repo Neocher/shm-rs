@@ -1,11 +1,12 @@
 //! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 22 条 `Implemented` 接 handler（12 契约 + `/metrics` `/api/health` `/api/version` +
-//! `/memories/visual` `/memories/multimodal` + `DELETE /memories/namespace/{namespace}` +
-//! `POST /batch/relations` + `working-memory` ×3）；其余 45 条
-//! `Placeholder` → `501 {"detail":"Not Implemented"}`；
-//! 表外未知路由 → `404 {"detail":"Not Found"}`。R4–R7 只需替换表项的 `target`。
+//! 24 条 `Implemented` 接 handler：12 契约、`/metrics`、`/api/health`、`/api/version`、
+//! `/memories/visual`、`/memories/multimodal`、`DELETE /memories/namespace/{namespace}`、
+//! `POST /batch/relations`、`working-memory` ×3、`GET /ontology/entity/{entity_id}/relations`
+//! 与 `GET /ontology/entity/{entity_id}/relations/neighbors`；其余 43 条 `Placeholder`
+//! → `501 {"detail":"Not Implemented"}`；表外未知路由 → `404 {"detail":"Not Found"}`。
+//! R4–R7 只需替换表项的 `target`。
 
 use crate::AppContext;
 use crate::handlers;
@@ -254,13 +255,13 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/ontology/entity/{entity_id}/relations",
         params: &["entity_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(entity_relations),
     },
     Route {
         method: "GET",
         template: "/ontology/entity/{entity_id}/relations/neighbors",
         params: &["entity_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(entity_relations_neighbors),
     },
     Route {
         method: "POST",
@@ -513,6 +514,22 @@ fn episode_restore(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 fn audit_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "node_id") {
         Some(id) => handlers::audit(id, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /ontology/entity/{entity_id}/relations`（R5-03）。
+fn entity_relations(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "entity_id") {
+        Some(id) => handlers::entity_relations(id, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /ontology/entity/{entity_id}/relations/neighbors`（R5-03）。
+fn entity_relations_neighbors(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "entity_id") {
+        Some(id) => handlers::entity_relations_neighbors(id, req, ctx),
         None => not_found(),
     }
 }

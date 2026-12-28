@@ -399,8 +399,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 22 条 Implemented / 45 条 Placeholder（R4-16 起 namespace delete / batch relations /
-    // working-memory ×3 接入）
+    // 24 条 Implemented / 43 条 Placeholder（R5-03 起 ontology entity relations / neighbors 接入）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -429,16 +428,18 @@ fn routes_table_equals_golden_exactly() {
         ("POST", "/sessions/{session_id}/working-memory"),
         ("GET", "/sessions/{session_id}/working-memory"),
         ("DELETE", "/sessions/{session_id}/working-memory"),
+        ("GET", "/ontology/entity/{entity_id}/relations"),
+        ("GET", "/ontology/entity/{entity_id}/relations/neighbors"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 22);
+    assert_eq!(implemented.len(), 24);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        45,
-        "the other 45 routes must be Placeholder"
+        43,
+        "the other 43 routes must be Placeholder"
     );
 }
 

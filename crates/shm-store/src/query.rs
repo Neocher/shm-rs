@@ -78,6 +78,14 @@ pub enum Query {
         node: NodeRef,
         label: Option<EdgeLabel>,
     },
+    /// 入边（R5-03，P2）：`Direction::Incoming`；结果复用 `QueryResult::Edges`。
+    ///
+    /// 方向语义：`EdgeRef.from` = 入边源端点（指向被查节点的边另一端），
+    /// `EdgeRef.to` = 被查节点（对齐 Python 入边 GQL `n.id AS dst_id` 的 `n`）。
+    IncomingEdges {
+        node: NodeRef,
+        label: Option<EdgeLabel>,
+    },
     VectorSearch {
         index: IndexId,
         query: Vec<f32>,

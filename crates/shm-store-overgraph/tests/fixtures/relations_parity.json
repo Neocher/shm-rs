@@ -1,0 +1,264 @@
+{
+  "captured_at": null,
+  "fixture_fingerprint": {
+    "manifest_sha256": "06fb1cfb591be791c2a75118225392ac88b877ba3ae93bb5aab9149443665a62",
+    "node_count_open": 4,
+    "node_count_segments": 1
+  },
+  "python_side": {
+    "neighbors": [
+      {
+        "entity_id": "ent_522b276a356bdf39",
+        "neighbors": [
+          {
+            "confidence": 0.4,
+            "dst_id": "ent_28b92b56ee64b92e",
+            "predicate": "LIKES"
+          },
+          {
+            "confidence": 0.9,
+            "dst_id": "ent_48181acd22b3edae",
+            "predicate": "LIKES"
+          }
+        ],
+        "predicates": null
+      },
+      {
+        "entity_id": "ent_522b276a356bdf39",
+        "neighbors": [
+          {
+            "confidence": 0.4,
+            "dst_id": "ent_28b92b56ee64b92e",
+            "predicate": "LIKES"
+          },
+          {
+            "confidence": 0.9,
+            "dst_id": "ent_48181acd22b3edae",
+            "predicate": "LIKES"
+          }
+        ],
+        "predicates": [
+          "LIKES"
+        ]
+      },
+      {
+        "entity_id": "ent_522b276a356bdf39",
+        "neighbors": [],
+        "predicates": [
+          "WORKS_WITH"
+        ]
+      },
+      {
+        "entity_id": "ent_48181acd22b3edae",
+        "neighbors": [
+          {
+            "confidence": 0.5,
+            "dst_id": "ent_28b92b56ee64b92e",
+            "predicate": "LIKES"
+          },
+          {
+            "confidence": 0.3,
+            "dst_id": "ent_522b276a356bdf39",
+            "predicate": "LIKES"
+          }
+        ],
+        "predicates": null
+      },
+      {
+        "entity_id": "ent_unknown",
+        "neighbors": [],
+        "predicates": null
+      }
+    ],
+    "relations": {
+      "ent_28b92b56ee64b92e": {
+        "LIKES": {
+          "ent_48181acd22b3edae": {
+            "confidence": 0.5,
+            "direction": "in",
+            "solidified": true
+          },
+          "ent_522b276a356bdf39": {
+            "confidence": 0.4,
+            "direction": "in",
+            "solidified": true
+          }
+        },
+        "WORKS_WITH": {
+          "ent_522b276a356bdf39": {
+            "confidence": 0.7,
+            "solidified": true
+          }
+        }
+      },
+      "ent_48181acd22b3edae": {
+        "LIKES": {
+          "ent_28b92b56ee64b92e": {
+            "confidence": 0.5,
+            "solidified": true
+          },
+          "ent_522b276a356bdf39": {
+            "confidence": 0.9,
+            "direction": "in",
+            "solidified": true
+          }
+        }
+      },
+      "ent_522b276a356bdf39": {
+        "LIKES": {
+          "ent_28b92b56ee64b92e": {
+            "confidence": 0.4,
+            "solidified": true
+          },
+          "ent_48181acd22b3edae": {
+            "confidence": 0.3,
+            "direction": "in",
+            "solidified": true
+          },
+          "ent_bfcdf3e6ca6cef45": {
+            "confidence": 0.2,
+            "direction": "in",
+            "solidified": true
+          }
+        },
+        "WORKS_WITH": {
+          "ent_28b92b56ee64b92e": {
+            "confidence": 0.7,
+            "direction": "in",
+            "solidified": true
+          }
+        }
+      },
+      "ent_bfcdf3e6ca6cef45": {
+        "LIKES": {
+          "ent_522b276a356bdf39": {
+            "confidence": 0.2,
+            "solidified": true
+          }
+        }
+      },
+      "ent_unknown": {}
+    }
+  },
+  "schema_version": 1,
+  "write_set": {
+    "edges": [
+      {
+        "from_key": "ent_522b276a356bdf39",
+        "from_label": "EntityNode",
+        "label": "REL_LIKES",
+        "props": {
+          "confidence": 0.9,
+          "predicate": "LIKES"
+        },
+        "to_key": "ent_48181acd22b3edae",
+        "to_label": "EntityNode"
+      },
+      {
+        "from_key": "ent_48181acd22b3edae",
+        "from_label": "EntityNode",
+        "label": "REL_LIKES",
+        "props": {
+          "confidence": 0.3,
+          "predicate": "LIKES"
+        },
+        "to_key": "ent_522b276a356bdf39",
+        "to_label": "EntityNode"
+      },
+      {
+        "from_key": "ent_522b276a356bdf39",
+        "from_label": "EntityNode",
+        "label": "REL_LIKES",
+        "props": {
+          "confidence": 0.4,
+          "predicate": "LIKES"
+        },
+        "to_key": "ent_28b92b56ee64b92e",
+        "to_label": "EntityNode"
+      },
+      {
+        "from_key": "ent_28b92b56ee64b92e",
+        "from_label": "EntityNode",
+        "label": "REL_WORKS_WITH",
+        "props": {
+          "confidence": 0.7,
+          "predicate": "WORKS_WITH"
+        },
+        "to_key": "ent_522b276a356bdf39",
+        "to_label": "EntityNode"
+      },
+      {
+        "from_key": "ent_bfcdf3e6ca6cef45",
+        "from_label": "EntityNode",
+        "label": "REL_LIKES",
+        "props": {
+          "confidence": 0.2,
+          "predicate": "LIKES"
+        },
+        "to_key": "ent_522b276a356bdf39",
+        "to_label": "EntityNode"
+      },
+      {
+        "from_key": "ent_48181acd22b3edae",
+        "from_label": "EntityNode",
+        "label": "REL_LIKES",
+        "props": {
+          "confidence": 0.5,
+          "predicate": "LIKES"
+        },
+        "to_key": "ent_28b92b56ee64b92e",
+        "to_label": "EntityNode"
+      }
+    ],
+    "nodes": [
+      {
+        "key": "ent_522b276a356bdf39",
+        "label": "EntityNode",
+        "props": {
+          "archived": false,
+          "created_at": 0.0,
+          "entity_type": "Person",
+          "id": "ent_522b276a356bdf39",
+          "name": "Alice",
+          "norm_name": "alice"
+        }
+      },
+      {
+        "key": "ent_48181acd22b3edae",
+        "label": "EntityNode",
+        "props": {
+          "archived": false,
+          "created_at": 0.0,
+          "entity_type": "Person",
+          "id": "ent_48181acd22b3edae",
+          "name": "Bob",
+          "norm_name": "bob"
+        }
+      },
+      {
+        "key": "ent_28b92b56ee64b92e",
+        "label": "EntityNode",
+        "props": {
+          "archived": false,
+          "created_at": 0.0,
+          "entity_type": "Person",
+          "id": "ent_28b92b56ee64b92e",
+          "name": "Carol",
+          "norm_name": "carol"
+        }
+      },
+      {
+        "key": "ent_bfcdf3e6ca6cef45",
+        "label": "EntityNode",
+        "props": {
+          "archived": false,
+          "created_at": 0.0,
+          "entity_type": "Person",
+          "id": "ent_bfcdf3e6ca6cef45",
+          "name": "Dave",
+          "norm_name": "dave"
+        }
+      }
+    ]
+  }
+}
