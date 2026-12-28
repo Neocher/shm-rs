@@ -24,6 +24,7 @@ pub mod router;
 pub mod vector_search;
 pub mod version;
 pub mod whitelist;
+pub mod working_memory;
 pub mod writer;
 
 pub use embed::{
@@ -41,6 +42,7 @@ pub use request::HttpRequest;
 pub use response::HttpResponse;
 pub use version::{VERSION, VERSION_NAME};
 pub use whitelist::{QueryBlock, validate_readonly_query};
+pub use working_memory::{MemoryItem, WORKING_MEMORY_MAX, WorkingMemory};
 pub use writer::{OverGraphWriterBackend, WriterOptions};
 
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
@@ -171,6 +173,50 @@ pub struct MultimodalResult {
     pub error: Option<String>,
 }
 
+/// restore 端点结果（`POST /episodes/{episode_id}/restore`；真实 unarchive）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestoreOutcome {
+    /// 读回 props 全文 + 置 `archived="false"` + flush 成功。
+    Restored,
+    /// Episode 不存在 → 404。
+    NotFound,
+    /// store 不可用 / backend 不支持 → 503。
+    Unavailable { message: String },
+}
+
+/// delete_namespace 端点结果（`DELETE /memories/namespace/{namespace}`）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteNamespaceOutcome {
+    /// DETACH DELETE 完成；`count` = 删除的 EpisodeNode 数。
+    Deleted { count: usize },
+    /// store 不可用 / backend 不支持 → 503。
+    Unavailable { message: String },
+}
+
+/// batch/relations 单项输入（handler 校验 edge_type 后传给 writer）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelationItem {
+    pub subject: String,
+    pub relation: String,
+    pub object: String,
+    /// 已通过白名单校验的边类型（`"RELATES_TO"` 或动态谓词名，如 `"CAUSES"`）。
+    pub edge_type: String,
+}
+
+/// batch/relations 结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelationsOutcome {
+    /// 逐三元组执行完毕（部分失败计入 `errors` / `error_details`）。
+    Applied {
+        total: usize,
+        created: usize,
+        errors: usize,
+        error_details: Vec<String>,
+    },
+    /// store 不可用 / backend 不支持 → 503。
+    Unavailable { message: String },
+}
+
 /// 写入后端（测试可注入占位；真实实现见 [`OverGraphWriterBackend`]）。
 ///
 /// P4：除 `run_pipeline` 外新增 `promote` / `media_store_available` / `save_media` /
@@ -206,6 +252,27 @@ pub trait WriterBackend {
             episode_id: String::new(),
             persisted: false,
             error: Some("multimodal not supported".to_string()),
+        }
+    }
+
+    /// Episode 恢复（真实 unarchive：`archived=false` 读改写；默认不支持 → 503）。
+    fn restore(&self, _episode_id: &str) -> RestoreOutcome {
+        RestoreOutcome::Unavailable {
+            message: "restore not supported".to_string(),
+        }
+    }
+
+    /// 按命名空间 DETACH DELETE（默认不支持 → 503）。
+    fn delete_namespace(&self, _namespace: &str) -> DeleteNamespaceOutcome {
+        DeleteNamespaceOutcome::Unavailable {
+            message: "delete_namespace not supported".to_string(),
+        }
+    }
+
+    /// 批量写关系三元组（默认不支持 → 503）。
+    fn write_relations(&self, _items: &[RelationItem]) -> RelationsOutcome {
+        RelationsOutcome::Unavailable {
+            message: "relations not supported".to_string(),
         }
     }
 }
@@ -317,14 +384,49 @@ impl WriterBackend for InMemoryWriterBackend {
             error: None,
         }
     }
+
+    /// 占位后端：restore 恒成功（真实 404/读改写由 OverGraph 后端实现）。
+    fn restore(&self, _episode_id: &str) -> RestoreOutcome {
+        RestoreOutcome::Restored
+    }
+
+    /// 占位后端：无真实 store → 恒删除 0 条。
+    fn delete_namespace(&self, _namespace: &str) -> DeleteNamespaceOutcome {
+        DeleteNamespaceOutcome::Deleted { count: 0 }
+    }
+
+    /// 占位后端：按三元组计算 created/errors（空串 → errors++），不落库。
+    fn write_relations(&self, items: &[RelationItem]) -> RelationsOutcome {
+        let total = items.len();
+        let mut created = 0usize;
+        let mut errors = 0usize;
+        for it in items {
+            if it.subject.trim().is_empty()
+                || it.relation.trim().is_empty()
+                || it.object.trim().is_empty()
+            {
+                errors += 1;
+            } else {
+                created += 1;
+            }
+        }
+        RelationsOutcome::Applied {
+            total,
+            created,
+            errors,
+            error_details: Vec::new(),
+        }
+    }
 }
 
-/// 应用上下文（占位 backend + 注入时钟）。
+/// 应用上下文（占位 backend + 注入时钟 + 进程内工作记忆）。
 pub struct AppContext {
     pub store: Box<dyn StoreBackend>,
     pub retrieval: Box<dyn RetrievalBackend>,
     pub writer: Box<dyn WriterBackend>,
     pub rate_limiter: RateLimiter,
+    /// 会话级工作记忆（进程内，不落 GraphLite、不持久化、不审计；P3）。
+    pub working_memory: WorkingMemory,
 }
 
 impl AppContext {
@@ -397,5 +499,6 @@ pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
             },
             clock,
         ),
+        working_memory: WorkingMemory::new(),
     }
 }

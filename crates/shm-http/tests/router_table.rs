@@ -27,6 +27,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         retrieval: Box::new(InMemoryRetrievalBackend),
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(rl, clock),
+        working_memory: shm_http::WorkingMemory::new(),
     }
 }
 
@@ -40,6 +41,7 @@ fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
         retrieval: Box::new(InMemoryRetrievalBackend),
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), clock),
+        working_memory: shm_http::WorkingMemory::new(),
     }
 }
 
@@ -397,7 +399,8 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 17 条 Implemented / 50 条 Placeholder（R4-15 起 POST /memories/visual、/memories/multimodal 接入）
+    // 22 条 Implemented / 45 条 Placeholder（R4-16 起 namespace delete / batch relations /
+    // working-memory ×3 接入）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -421,16 +424,21 @@ fn routes_table_equals_golden_exactly() {
         ("GET", "/api/version"),
         ("POST", "/memories/visual"),
         ("POST", "/memories/multimodal"),
+        ("DELETE", "/memories/namespace/{namespace}"),
+        ("POST", "/batch/relations"),
+        ("POST", "/sessions/{session_id}/working-memory"),
+        ("GET", "/sessions/{session_id}/working-memory"),
+        ("DELETE", "/sessions/{session_id}/working-memory"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 17);
+    assert_eq!(implemented.len(), 22);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        50,
-        "the other 50 routes must be Placeholder"
+        45,
+        "the other 45 routes must be Placeholder"
     );
 }
 

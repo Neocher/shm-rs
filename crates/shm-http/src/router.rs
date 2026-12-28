@@ -1,8 +1,9 @@
 //! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 17 条 `Implemented` 接 handler（12 契约 + `/metrics` `/api/health` `/api/version` +
-//! `/memories/visual` `/memories/multimodal`）；其余 50 条
+//! 22 条 `Implemented` 接 handler（12 契约 + `/metrics` `/api/health` `/api/version` +
+//! `/memories/visual` `/memories/multimodal` + `DELETE /memories/namespace/{namespace}` +
+//! `POST /batch/relations` + `working-memory` ×3）；其余 45 条
 //! `Placeholder` → `501 {"detail":"Not Implemented"}`；
 //! 表外未知路由 → `404 {"detail":"Not Found"}`。R4–R7 只需替换表项的 `target`。
 
@@ -217,7 +218,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/batch/relations",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::batch_relations),
     },
     Route {
         method: "GET",
@@ -271,7 +272,7 @@ pub const ROUTES: &[Route] = &[
         method: "DELETE",
         template: "/memories/namespace/{namespace}",
         params: &["namespace"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(namespace_delete),
     },
     Route {
         method: "POST",
@@ -289,19 +290,19 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/sessions/{session_id}/working-memory",
         params: &["session_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(working_memory_create),
     },
     Route {
         method: "GET",
         template: "/sessions/{session_id}/working-memory",
         params: &["session_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(working_memory_list),
     },
     Route {
         method: "DELETE",
         template: "/sessions/{session_id}/working-memory",
         params: &["session_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(working_memory_delete),
     },
     Route {
         method: "GET",
@@ -512,6 +513,38 @@ fn episode_restore(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 fn audit_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "node_id") {
         Some(id) => handlers::audit(id, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`DELETE /memories/namespace/{namespace}`。
+fn namespace_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "namespace") {
+        Some(ns) => handlers::delete_namespace(ns, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`POST /sessions/{session_id}/working-memory`。
+fn working_memory_create(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "session_id") {
+        Some(sid) => handlers::write_working_memory(sid, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /sessions/{session_id}/working-memory`。
+fn working_memory_list(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "session_id") {
+        Some(sid) => handlers::read_working_memory(sid, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`DELETE /sessions/{session_id}/working-memory`。
+fn working_memory_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "session_id") {
+        Some(sid) => handlers::delete_working_memory(sid, req, ctx),
         None => not_found(),
     }
 }

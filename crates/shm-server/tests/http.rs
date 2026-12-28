@@ -416,3 +416,59 @@ fn full_chain_over_port_zero_loopback() {
     flag.store(true, Ordering::SeqCst);
     join.join().expect("server thread joins");
 }
+
+// ------------------------------------------------------------------ #22 query 参通道（design §4.0）
+
+/// `parse_request` 解 `?query`：path 剥离 query（Router 按 path 匹配）、`%XX`/`+` 解码。
+#[test]
+fn parse_request_extracts_query_and_strips_path() {
+    let (mut client, server) = socket_pair();
+    client
+        .write_all(b"GET /sessions/s1/working-memory?limit=1&q=a%20b+c HTTP/1.1\r\nHost: x\r\n\r\n")
+        .expect("write request");
+    let req = parse_request(&server, MAX_BODY).expect("parse_request");
+    assert_eq!(req.method, "GET");
+    assert_eq!(
+        req.path, "/sessions/s1/working-memory",
+        "path must not include query string"
+    );
+    assert_eq!(req.query.get("limit").map(String::as_str), Some("1"));
+    assert_eq!(
+        req.query.get("q").map(String::as_str),
+        Some("a b c"),
+        "%20 and + must decode to space"
+    );
+}
+
+/// 全链路：`GET /sessions/s1/working-memory?limit=1` 经 parse→handle 到达 handler（query 生效）。
+#[test]
+fn query_flows_end_to_end_to_working_memory_handler() {
+    let mut cfg = shm_http::HttpConfig::default();
+    cfg.auth.dev_mode = true; // 免 token（本测试只验 query 通道）
+    let (addr, flag, join) = spawn_server(cfg);
+
+    // 写两条 → GET limit=1 只回 1 条（total 仍 2）。
+    for content in ["q1", "q2"] {
+        let body = format!("{{\"content\":\"{content}\"}}");
+        let raw = format!(
+            "POST /sessions/qs/working-memory HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = roundtrip(addr, &raw);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp:?}");
+    }
+    let resp = roundtrip(
+        addr,
+        "GET /sessions/qs/working-memory?limit=1 HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp:?}");
+    assert!(resp.contains("\"total\":2"), "{resp:?}");
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    assert!(
+        body.contains("\"content\":\"q2\"") && !body.contains("\"content\":\"q1\""),
+        "limit=1 via query string must return the newest item only: {body}"
+    );
+
+    flag.store(true, Ordering::SeqCst);
+    join.join().expect("server thread joins");
+}

@@ -219,6 +219,20 @@ impl Store for OverGraphStore {
                 )])),
                 None => Ok(QueryResult::Empty),
             },
+            Query::DeleteNode { label, key } => {
+                // DETACH：overgraph `delete_node` 先删全部关联边再删节点（tombstone）。
+                // 不存在 → no-op（对齐 Python DETACH DELETE 不报错，不返回 404）。
+                match db
+                    .get_node_by_key(label.as_str(), key)
+                    .map_err(to_store_error)?
+                {
+                    Some(node) => {
+                        db.delete_node(node.id).map_err(to_store_error)?;
+                        Ok(QueryResult::Empty)
+                    }
+                    None => Ok(QueryResult::Empty),
+                }
+            }
             Query::CountNodes { label } => match label {
                 Some(l) => Ok(QueryResult::Count(
                     db.count_nodes_by_labels(l.as_str())

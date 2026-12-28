@@ -60,6 +60,11 @@ pub enum Query {
         label: NodeLabel,
         key: String,
     },
+    /// 删除节点（overgraph `delete_node`：DETACH 语义，关联边一并 tombstone；不存在 → no-op）。
+    DeleteNode {
+        label: NodeLabel,
+        key: String,
+    },
     CountNodes {
         label: Option<NodeLabel>,
     },

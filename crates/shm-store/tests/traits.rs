@@ -102,6 +102,15 @@ impl Store for InMemoryStore {
                     .collect();
                 Ok(QueryResult::Edges(out))
             }
+            Query::DeleteNode { label, key } => {
+                inner.nodes.remove(&(*label, key.clone()));
+                let nref = NodeRef {
+                    label: *label,
+                    key: key.clone(),
+                };
+                inner.edges.retain(|e| e.from != nref && e.to != nref);
+                Ok(QueryResult::Empty)
+            }
             Query::VectorSearch { .. } | Query::BareReturn { .. } => Err(StoreError::Other(
                 "not supported by InMemoryStore".to_string(),
             )),

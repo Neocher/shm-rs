@@ -196,6 +196,7 @@ fn run_real_shadow() -> ShadowReport {
         retrieval: Box::new(real_backend()),
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), clock),
+        working_memory: shm_http::WorkingMemory::new(),
     };
 
     let mut matched = 0usize;
