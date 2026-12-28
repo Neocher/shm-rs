@@ -143,12 +143,23 @@ fn skip_paths_reach_handler_without_token() {
     assert!(resp.body.contains("\"status\":\"ok\""), "{}", resp.body);
     assert!(resp.body.contains("\"timestamp\":0"), "{}", resp.body);
 
-    // 其余 skip_paths 直达 Router（占位 → 501，不是 401）
-    for path in ["/metrics", "/api/health", "/api/version"] {
-        let resp = handle(HttpRequest::new("GET", path), &cfg, &ctx);
-        assert_eq!(resp.status, 501, "{path}: {}", resp.body);
-        assert_eq!(resp.body, "{\"detail\":\"Not Implemented\"}", "{path}");
-    }
+    // 其余 skip_paths 直达 Router（R3-13 起三路径已 Implemented → 200，不是 401/501）
+    let resp = handle(HttpRequest::new("GET", "/metrics"), &cfg, &ctx);
+    assert_eq!(resp.status, 200, "/metrics: {}", resp.body);
+    assert_eq!(
+        resp.headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8")
+    );
+    let resp = handle(HttpRequest::new("GET", "/api/health"), &cfg, &ctx);
+    assert_eq!(resp.status, 200, "/api/health: {}", resp.body);
+    assert!(resp.body.contains("\"status\":\"ok\""), "{}", resp.body);
+    let resp = handle(HttpRequest::new("GET", "/api/version"), &cfg, &ctx);
+    assert_eq!(resp.status, 200, "/api/version: {}", resp.body);
+    assert!(
+        resp.body.contains("\"version\":\"6.28.2\""),
+        "{}",
+        resp.body
+    );
 
     // 非 skip 路由仍需鉴权（证明 skip_paths 不是「全放行」）
     let resp = handle(HttpRequest::new("GET", "/communities"), &cfg, &ctx);
@@ -386,7 +397,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 12 条 Implemented / 55 条 Placeholder（design §4.1 的 12 条实现清单，锁死防漂移）
+    // 15 条 Implemented / 52 条 Placeholder（R3-13 起 /metrics、/api/health、/api/version 接入）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -405,16 +416,19 @@ fn routes_table_equals_golden_exactly() {
         ("POST", "/dream/notify"),
         ("POST", "/episodes/{episode_id}/restore"),
         ("GET", "/memories/audit/{node_id}"),
+        ("GET", "/metrics"),
+        ("GET", "/api/health"),
+        ("GET", "/api/version"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 12);
+    assert_eq!(implemented.len(), 15);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        55,
-        "the other 55 routes must be Placeholder"
+        52,
+        "the other 52 routes must be Placeholder"
     );
 }
 
@@ -431,7 +445,7 @@ fn placeholder_routes_return_501() {
         HttpRequest::new("GET", "/communities").header("Authorization", "Bearer secret"),
         HttpRequest::new("GET", "/hyperedges").header("Authorization", "Bearer secret"),
         HttpRequest::new("POST", "/ontology/evolve").header("Authorization", "Bearer secret"),
-        HttpRequest::new("GET", "/api/version"), // skip_paths（无 token 也直达 Router）
+        HttpRequest::new("POST", "/dream/reset").header("Authorization", "Bearer secret"),
     ] {
         let path = req.path.clone();
         let resp = handle(req, &cfg, &ctx);

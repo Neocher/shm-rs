@@ -39,7 +39,9 @@ fn run() -> Result<(), String> {
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    server.serve().map_err(|e| format!("serve failed: {e}"))?;
+    server
+        .serve(None)
+        .map_err(|e| format!("serve failed: {e}"))?;
     Ok(())
 }
 

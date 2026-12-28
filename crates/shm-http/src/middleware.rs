@@ -164,7 +164,12 @@ pub fn auth_error(req: &HttpRequest, cfg: &AuthConfig) -> Option<HttpResponse> {
     if token.is_empty() {
         return Some(HttpResponse::json(401, "{\"error\":\"unauthorized\"}"));
     }
-    let info = cfg.tokens.get(token)?;
+    // 未知 token 必须 401（原先 `cfg.tokens.get(token)?` 在 `Option` 上 `?` 会返回 `None`
+    // = 放行，等于「任何伪造 Bearer 串都通过鉴权」；R3-13 #8 要求带错误 token → 401）。
+    let info = match cfg.tokens.get(token) {
+        Some(info) => info,
+        None => return Some(HttpResponse::json(401, "{\"error\":\"unauthorized\"}")),
+    };
     let safe = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     if info.scope != "admin" && !safe {
         return Some(HttpResponse::json(

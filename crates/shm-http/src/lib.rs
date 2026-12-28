@@ -20,6 +20,7 @@ pub mod request;
 pub mod response;
 pub mod router;
 pub mod vector_search;
+pub mod version;
 pub mod whitelist;
 
 pub use embed::{
@@ -35,6 +36,7 @@ pub use middleware::{
 };
 pub use request::HttpRequest;
 pub use response::HttpResponse;
+pub use version::{VERSION, VERSION_NAME};
 pub use whitelist::{QueryBlock, validate_readonly_query};
 
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。

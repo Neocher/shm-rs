@@ -6,6 +6,7 @@ use shm_retrieval::FusedItem;
 
 use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
+use crate::version::{VERSION, VERSION_NAME};
 use crate::whitelist::{QueryBlock, validate_readonly_query};
 
 /// 请求体 JSON 解析失败 → 422（`{"detail":...}` 形状）。
@@ -229,23 +230,119 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
     )
 }
 
-/// GET /health（全部 golden 键，占位值；`status` ∈ {ok,degraded,error}）。
+/// GET /health（golden 必现 18 键，占位值；`status` ∈ {ok,degraded,error}）。
+///
+/// `golden/health.json` 的 `record_if_present: ["community_metrics.*"]`：R3 无 community
+/// 后端 → 三个 `community_metrics.*` 键按「有值才录」省略（P2=A，与 live 实况一致）。
+/// `graph_connected` / `faiss_loaded` 仍为占位 `true`（既有 12 契约类型/live 形状锁定，P3）；
+/// 真实值接入归 R4–R7。`stats.version` / `stats.version_name` 取自 [`VERSION`] / [`VERSION_NAME`]。
 pub fn health(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let now = ctx.now() as f64;
     let body = format!(
         concat!(
             "{{\"status\":\"ok\",\"graph_connected\":true,\"faiss_loaded\":true,",
             "\"dream_scheduler_running\":false,\"timestamp\":{},",
-            "\"stats\":{{\"version\":\"0.0.0\",\"version_name\":\"placeholder\",\"uptime_seconds\":0.0,",
+            "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":0.0,",
             "\"vector_index_size\":0,\"faiss_index_size\":0,\"chain_verified\":true,",
             "\"node_count\":0,\"hyperedge_count\":0,\"last_dream_time\":null,\"dream_run_count\":0,",
             "\"circuit_breaker\":{{\"state\":\"not_configured\"}},",
-            "\"memory\":{{\"memory_status\":\"unknown\"}},\"write_queue\":{{}}}},",
-            "\"community_metrics\":{{\"total\":0,\"placeholder_summary_ratio\":0.0,\"single_node_ratio\":0.0}}}}"
+            "\"memory\":{{\"memory_status\":\"unknown\"}},\"write_queue\":{{}}}}}}"
         ),
-        now
+        now, VERSION, VERSION_NAME
     );
     HttpResponse::json(200, body)
+}
+
+/// GET /api/health（轻量探活，恒 200；恰好 3 键）。
+///
+/// R3 无 graph/faiss 后端 → `graph_connected` / `faiss_loaded` 回退 `false`
+/// （忠实 Python「未初始化回退 False」，P3=False）。不因未初始化返 503。
+pub fn api_health(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    HttpResponse::json(
+        200,
+        "{\"status\":\"ok\",\"graph_connected\":false,\"faiss_loaded\":false}",
+    )
+}
+
+/// GET /api/version（恰好 2 键；版本取自 [`crate::version`] 单一常量，P4）。
+pub fn api_version(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"version\":\"{}\",\"version_name\":\"{}\"}}",
+            json_escape(VERSION),
+            json_escape(VERSION_NAME)
+        ),
+    )
+}
+
+/// `/metrics` 的 `content-type`（逐字节对齐 Python `text/plain; charset=utf-8`）。
+const METRICS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// `/metrics` 输出的 7 个 metric family（P5）：`(name, type, help, zero_sample)`。
+///
+/// 与 Python `observability/metrics.py` 的 7 个 `shm_*` 家族同名同 HELP/TYPE；不输出
+/// `process_*` / `python_*` 家族。R3 无累计器 → 全部零值占位（真实累计归 R4–R7）。
+const METRICS_FAMILIES: &[(&str, &str, &str, &str)] = &[
+    (
+        "shm_requests_total",
+        "counter",
+        "Total number of API requests",
+        "shm_requests_total 0",
+    ),
+    (
+        "shm_request_latency_seconds",
+        "histogram",
+        "Request latency distribution",
+        "shm_request_latency_seconds_bucket{le=\"+Inf\"} 0\nshm_request_latency_seconds_sum 0\nshm_request_latency_seconds_count 0",
+    ),
+    (
+        "shm_errors_total",
+        "counter",
+        "Total number of errors",
+        "shm_errors_total 0",
+    ),
+    (
+        "shm_circuit_breaker_state",
+        "gauge",
+        "Circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)",
+        "shm_circuit_breaker_state 0",
+    ),
+    (
+        "shm_dream_cycles_total",
+        "counter",
+        "Total number of dream cycles",
+        "shm_dream_cycles_total 0",
+    ),
+    (
+        "shm_dream_duration_seconds",
+        "histogram",
+        "Dream cycle duration distribution",
+        "shm_dream_duration_seconds_bucket{le=\"+Inf\"} 0\nshm_dream_duration_seconds_sum 0\nshm_dream_duration_seconds_count 0",
+    ),
+    (
+        "shm_index_size",
+        "gauge",
+        "Number of vectors in FAISS index",
+        "shm_index_size 0",
+    ),
+];
+
+/// 渲染 Prometheus 文本（7 family，每个 `# HELP` + `# TYPE` + 零值样本，末尾换行）。
+pub fn render_metrics() -> String {
+    let mut out = String::new();
+    for (name, kind, help, sample) in METRICS_FAMILIES {
+        out.push_str(&format!("# HELP {name} {help}\n"));
+        out.push_str(&format!("# TYPE {name} {kind}\n"));
+        out.push_str(sample);
+        out.push('\n');
+    }
+    out
+}
+
+/// GET /metrics（Prometheus 文本，`text/plain; charset=utf-8`）。
+pub fn metrics(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+    HttpResponse::text(200, render_metrics(), METRICS_CONTENT_TYPE)
 }
 
 /// POST /episodes/{episode_id}/restore

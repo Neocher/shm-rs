@@ -29,7 +29,7 @@ fn sigterm_and_sigint_set_flag_and_stop_serve() {
     let server = Server::bind("127.0.0.1", 0).expect("bind");
     let addr = server.local_addr().expect("addr");
     let start = std::time::Instant::now();
-    server.serve().expect("serve exits on signal flag");
+    server.serve(None).expect("serve exits on signal flag");
     assert!(start.elapsed() < Duration::from_secs(1));
     drop(server);
     // listener 已关闭：后续连接失败（不再 accept），端口可重绑
