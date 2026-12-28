@@ -13,11 +13,16 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
-use shm_retrieval::{FusedItem, SRC_VECTOR};
+use shm_retrieval::{Candidate, FusedItem, SRC_VECTOR};
 use shm_store::{FlatVectorIndex, IndexError, VectorIndex};
 
 use crate::embed::{Embed, FixedEmbedder};
-use crate::{RetrievalBackend, RetrieveResult, SearchError, VectorResult};
+use crate::{
+    CandidateSource, RetrievalBackend, RetrieveRequest, RetrieveResult, SearchError, VectorResult,
+};
+
+/// FUSION 向量候选深度（对齐 Python `fusion_vector_topk=100`，非默认 top_k）。
+pub const FUSION_VECTOR_TOPK: usize = 100;
 
 /// 快照加载错误（IO / JSON 解析 / 索引插入）。
 #[derive(Debug)]
@@ -165,11 +170,11 @@ impl FlatVectorRetrievalBackend {
 }
 
 impl RetrievalBackend for FlatVectorRetrievalBackend {
-    fn retrieve(&self, _query: &str) -> RetrieveResult {
+    fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
         RetrieveResult {
             results: Vec::new(),
             degraded: false,
-            strategy: "auto".to_string(),
+            strategy: req.strategy.as_str().to_string(),
         }
     }
 
@@ -189,5 +194,57 @@ impl RetrievalBackend for FlatVectorRetrievalBackend {
             results,
             faiss_id: 0,
         })
+    }
+}
+
+/// 仅 vector 通道真实的候选源（`embed(query)` → `FlatVectorIndex::search(100)`）。
+///
+/// - vector 通道：真实候选（cosine ∈ [-1,1]，经 fusion clamp 进 [0,1]）。
+/// - bm25 / entity 通道：Rust 无 BM25 索引、`StoreBackend` 无节点/边读 API → 空贡献（D2/D3）。
+/// - embed 失败（未知 key / 维度不匹配）→ 该通道贡献空（软降级，不 5xx）。
+pub struct VectorOnlyCandidateSource {
+    index: FlatVectorIndex,
+    embed: Box<dyn Embed>,
+}
+
+impl VectorOnlyCandidateSource {
+    /// 由索引 + 查询向量来源构造。
+    pub fn new(index: FlatVectorIndex, embed: Box<dyn Embed>) -> Self {
+        Self { index, embed }
+    }
+
+    /// 空索引 + 空 embedder（默认空候选语义）。
+    pub fn empty(dim: usize) -> Self {
+        Self::new(
+            FlatVectorIndex::new(dim),
+            Box::new(FixedEmbedder::default()),
+        )
+    }
+}
+
+impl CandidateSource for VectorOnlyCandidateSource {
+    fn vector(&self, query: &str) -> Vec<Candidate> {
+        let v = match self.embed.embed(query) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        match self.index.search(&v, FUSION_VECTOR_TOPK) {
+            Ok(hits) => hits
+                .into_iter()
+                .map(|(id, score)| Candidate {
+                    node_id: id,
+                    score: score as f64,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn bm25(&self, _query: &str) -> Vec<Candidate> {
+        Vec::new()
+    }
+
+    fn entity(&self, _query: &str) -> Vec<Candidate> {
+        Vec::new()
     }
 }

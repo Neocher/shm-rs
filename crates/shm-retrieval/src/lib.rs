@@ -6,6 +6,7 @@
 pub mod budget;
 pub mod expansion;
 pub mod fusion;
+pub mod pipeline;
 pub mod rerank;
 
 pub use budget::{
@@ -20,4 +21,5 @@ pub use fusion::{
     Candidate, Channel, FusedItem, FusionError, FusionWeights, SRC_BM25, SRC_ENTITY, SRC_EXPANSION,
     SRC_VECTOR, fuse, normalize,
 };
+pub use pipeline::{CandidateSource, RetrievePipeline, run_retrieve_pipeline};
 pub use rerank::{IdentityReranker, RERANK_INPUT_K, Reranker, rerank_head};
