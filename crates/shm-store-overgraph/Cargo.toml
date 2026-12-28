@@ -1,0 +1,8 @@
+[package]
+name = "shm-store-overgraph"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+overgraph = "0.18.2"
+shm-store = { path = "../shm-store" }

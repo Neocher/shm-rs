@@ -1,0 +1,269 @@
+//! OverGraph 后端：`Store` trait 实现（open/close/connect + execute/stats/begin_tx）。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use overgraph::{
+    DEFAULT_DENSE_EF_SEARCH, DatabaseEngine, DbOptions, Direction, NeighborOptions, PageRequest,
+    VectorSearchMode, VectorSearchRequest,
+};
+use shm_store::query::{EdgeRef, NodeRef, PropValue, Query, QueryResult, ReturnExpr};
+use shm_store::{Store, StoreError, StoreStats};
+
+use crate::error::{edge_label, node_label, to_store_error};
+use crate::tx::OverGraphTx;
+use crate::value::{props_from_overgraph, props_to_overgraph};
+
+/// OverGraph `Store` 后端（持 `Option<DatabaseEngine>`，open 后 Some、close 后 None）。
+pub struct OverGraphStore {
+    db: Option<DatabaseEngine>,
+}
+
+impl OverGraphStore {
+    /// 打开（`create_if_missing=true`）指定路径。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let db =
+            DatabaseEngine::open(path.as_ref(), &DbOptions::default()).map_err(to_store_error)?;
+        Ok(Self { db: Some(db) })
+    }
+
+    /// 连接（`create_if_missing=false`）：DB 不存在则报错。
+    pub fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let opts = DbOptions {
+            create_if_missing: false,
+            ..Default::default()
+        };
+        let db = DatabaseEngine::open(path.as_ref(), &opts).map_err(to_store_error)?;
+        Ok(Self { db: Some(db) })
+    }
+
+    /// 关闭（flush 落盘，close 后 db=None）。
+    pub fn close(&mut self) -> Result<(), StoreError> {
+        if let Some(db) = self.db.take() {
+            db.close().map_err(to_store_error)?;
+        }
+        Ok(())
+    }
+
+    fn db(&self) -> Result<&DatabaseEngine, StoreError> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| StoreError::Other("database is closed".to_string()))
+    }
+}
+
+/// 解析边端点 → node id；缺失 → `StoreError::NotFound`（不静默跳过）。
+fn resolve_node_id(db: &DatabaseEngine, r: &NodeRef) -> Result<u64, StoreError> {
+    match db
+        .get_node_by_key(r.label.as_str(), &r.key)
+        .map_err(to_store_error)?
+    {
+        Some(n) => Ok(n.id),
+        None => Err(StoreError::NotFound(format!(
+            "{}:{}",
+            r.label.as_str(),
+            r.key
+        ))),
+    }
+}
+
+impl Store for OverGraphStore {
+    type Tx = OverGraphTx;
+
+    fn begin_tx(&mut self) -> Result<Self::Tx, StoreError> {
+        let db = self.db()?;
+        let txn = db.begin_write_txn().map_err(to_store_error)?;
+        Ok(OverGraphTx::new(txn))
+    }
+
+    fn execute(&mut self, query: &Query) -> Result<QueryResult, StoreError> {
+        let db = self.db()?;
+        match query {
+            Query::UpsertNode { label, key, props } => {
+                let opts = overgraph::UpsertNodeOptions {
+                    props: props_to_overgraph(props),
+                    ..Default::default()
+                };
+                db.upsert_node(label.as_str(), key, opts)
+                    .map_err(to_store_error)?;
+                Ok(QueryResult::Empty)
+            }
+            Query::GetNode { label, key } => match db
+                .get_node_by_key(label.as_str(), key)
+                .map_err(to_store_error)?
+            {
+                Some(node) => Ok(QueryResult::Nodes(vec![(
+                    NodeRef {
+                        label: *label,
+                        key: node.key.clone(),
+                    },
+                    props_from_overgraph(&node.props),
+                )])),
+                None => Ok(QueryResult::Empty),
+            },
+            Query::CountNodes { label } => match label {
+                Some(l) => Ok(QueryResult::Count(
+                    db.count_nodes_by_labels(l.as_str())
+                        .map_err(to_store_error)? as usize,
+                )),
+                // D1：近似 live 计数（memtable+segments−tombstones），≠ per-label 求和。
+                None => Ok(QueryResult::Count(db.node_count().map_err(to_store_error)?)),
+            },
+            Query::UpsertEdge {
+                from,
+                to,
+                label,
+                props,
+            } => {
+                let from_id = resolve_node_id(db, from)?;
+                let to_id = resolve_node_id(db, to)?;
+                let label_str = label.as_str();
+                // P5：对齐 Python `_ensure_edge`——存在则 no-op（不更新 props、不重复创建）。
+                if db
+                    .get_edge_by_triple(from_id, to_id, &label_str)
+                    .map_err(to_store_error)?
+                    .is_some()
+                {
+                    return Ok(QueryResult::Empty);
+                }
+                let opts = overgraph::UpsertEdgeOptions {
+                    props: props_to_overgraph(props),
+                    ..Default::default()
+                };
+                db.upsert_edge(from_id, to_id, &label_str, opts)
+                    .map_err(to_store_error)?;
+                Ok(QueryResult::Empty)
+            }
+            Query::GetEdges { node, label } => {
+                let node_id = resolve_node_id(db, node)?;
+                let filter = label.as_ref().map(|l| vec![l.as_str()]);
+                let opts = NeighborOptions {
+                    direction: Direction::Outgoing,
+                    edge_label_filter: filter,
+                    ..Default::default()
+                };
+                let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
+                let mut edges = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    // 读侧 label 无法解析 → UnknownLabel（不静默丢）。
+                    let edge_label = edge_label(&entry.label)?;
+                    let to_view = db
+                        .get_node(entry.node_id)
+                        .map_err(to_store_error)?
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!("neighbor node {}", entry.node_id))
+                        })?;
+                    let to_label =
+                        node_label(to_view.labels.first().map(String::as_str).unwrap_or(""))?;
+                    let edge = db
+                        .get_edge(entry.edge_id)
+                        .map_err(to_store_error)?
+                        .ok_or_else(|| StoreError::NotFound(format!("edge {}", entry.edge_id)))?;
+                    edges.push(EdgeRef {
+                        from: node.clone(),
+                        to: NodeRef {
+                            label: to_label,
+                            key: to_view.key,
+                        },
+                        label: edge_label,
+                        props: props_from_overgraph(&edge.props),
+                    });
+                }
+                Ok(QueryResult::Edges(edges))
+            }
+            Query::VectorSearch { index: _, query, k } => {
+                // P6/D6：index 忽略（OverGraph 单 DB 级 dense 索引，无命名索引）；dense_query 直传。
+                let req = VectorSearchRequest {
+                    mode: VectorSearchMode::Dense,
+                    dense_query: Some(query.clone()),
+                    sparse_query: None,
+                    k: *k,
+                    label_filter: None,
+                    ef_search: Some(DEFAULT_DENSE_EF_SEARCH),
+                    scope: None,
+                    dense_weight: None,
+                    sparse_weight: None,
+                    fusion_mode: None,
+                };
+                let hits = db.vector_search(&req).map_err(to_store_error)?;
+                let mut out = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    if let Some(node) = db.get_node(hit.node_id).map_err(to_store_error)? {
+                        out.push((node.key, hit.score));
+                    }
+                }
+                Ok(QueryResult::VectorHits(out))
+            }
+            Query::BareReturn { exprs } => {
+                let mut rows: Vec<BTreeMap<String, PropValue>> = Vec::new();
+                for expr in exprs {
+                    match expr {
+                        ReturnExpr::Count(Some(l)) => {
+                            let n = db
+                                .count_nodes_by_labels(l.as_str())
+                                .map_err(to_store_error)?
+                                as usize;
+                            rows.push(count_row(n));
+                        }
+                        ReturnExpr::Count(None) => {
+                            let n = db.node_count().map_err(to_store_error)?;
+                            rows.push(count_row(n));
+                        }
+                        ReturnExpr::Sample(limit) => {
+                            // 跨所有 label 抽样（至多 limit 个节点）。
+                            let labels = db.list_node_labels().map_err(to_store_error)?;
+                            let mut remaining = *limit;
+                            'outer: for li in &labels {
+                                let page = db
+                                    .get_nodes_by_labels_paged(
+                                        li.label.as_str(),
+                                        &PageRequest {
+                                            limit: Some(remaining),
+                                            after: None,
+                                        },
+                                    )
+                                    .map_err(to_store_error)?;
+                                for node in &page.items {
+                                    if remaining == 0 {
+                                        break 'outer;
+                                    }
+                                    let mut row = BTreeMap::new();
+                                    row.insert(
+                                        "label".to_string(),
+                                        PropValue::Str(li.label.clone()),
+                                    );
+                                    row.insert("key".to_string(), PropValue::Str(node.key.clone()));
+                                    rows.push(row);
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(QueryResult::Rows(rows))
+            }
+        }
+    }
+
+    fn stats(&self) -> Result<StoreStats, StoreError> {
+        let db = self.db()?;
+        let node_count = db.node_count().map_err(to_store_error)?;
+        let mut edge_count = 0usize;
+        for li in db.list_edge_labels().map_err(to_store_error)? {
+            edge_count += db.count_edges_by_label(&li.label).map_err(to_store_error)? as usize;
+        }
+        // D5：index_size 无直接 API → 0（不造假值）。
+        Ok(StoreStats {
+            node_count,
+            edge_count,
+            index_size: 0,
+        })
+    }
+}
+
+/// 计数行 `{"count": Int(n)}`。
+fn count_row(n: usize) -> BTreeMap<String, PropValue> {
+    let mut row = BTreeMap::new();
+    row.insert("count".to_string(), PropValue::Int(n as i64));
+    row
+}
