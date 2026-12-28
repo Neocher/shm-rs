@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shm_http::DreamShared;
+use shm_http::{DreamShared, EmptyDreamDataSource};
 use shm_server::config::{Config, process_env, process_env_with_dev_mode};
-use shm_server::scheduler::{self, NoopDreamRunner, spawn_scheduler};
+use shm_server::scheduler::{self, PipelineDreamRunner, spawn_scheduler};
 use shm_server::{Server, signal};
 
 /// 调度线程 tick 间隔（生产默认 1000ms；测试用短 tick 经 [`spawn_scheduler`] 直调）。
@@ -64,7 +64,7 @@ fn run() -> Result<(), String> {
         dream_cfg,
         SCHEDULER_TICK,
         now_fn,
-        Box::new(NoopDreamRunner),
+        Box::new(PipelineDreamRunner::new(Box::new(EmptyDreamDataSource))),
     );
 
     let env = process_env_with_dev_mode();

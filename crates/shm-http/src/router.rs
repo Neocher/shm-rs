@@ -99,25 +99,25 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/dream/candidates",
         params: &[],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(handlers::dream_candidates_list),
     },
     Route {
         method: "GET",
         template: "/dream/candidates/{dream_id}",
         params: &["dream_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(dream_candidate_get),
     },
     Route {
         method: "POST",
         template: "/dream/candidates/{dream_id}/apply",
         params: &["dream_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(dream_candidate_apply),
     },
     Route {
         method: "POST",
         template: "/dream/candidates/{dream_id}/discard",
         params: &["dream_id"],
-        target: RouteTarget::Placeholder,
+        target: RouteTarget::Implemented(dream_candidate_discard),
     },
     Route {
         method: "POST",
@@ -514,6 +514,30 @@ fn episode_restore(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 fn audit_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "node_id") {
         Some(id) => handlers::audit(id, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`GET /dream/candidates/{dream_id}`（R6-22）。
+fn dream_candidate_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "dream_id") {
+        Some(id) => handlers::dream_candidate_get(id, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`POST /dream/candidates/{dream_id}/apply`（R6-22）。
+fn dream_candidate_apply(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "dream_id") {
+        Some(id) => handlers::dream_candidate_apply(id, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`POST /dream/candidates/{dream_id}/discard`（R6-22）。
+fn dream_candidate_discard(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "dream_id") {
+        Some(id) => handlers::dream_candidate_discard(id, ctx),
         None => not_found(),
     }
 }

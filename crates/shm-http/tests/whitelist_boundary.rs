@@ -45,6 +45,7 @@ fn call(body: &Value) -> (u16, String) {
         rate_limiter: RateLimiter::new(default_rl(), clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     };
     let req = HttpRequest::new("POST", "/query")
         .json(&body.to_string())

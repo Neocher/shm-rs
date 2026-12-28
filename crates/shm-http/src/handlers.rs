@@ -1196,7 +1196,7 @@ pub fn dream_trigger(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespons
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let result =
         crate::dream_run::run_dream_pipeline(now, &crate::dream_run::EmptyDreamDataSource, &sink);
-    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now)
+    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now, &*ctx.candidates)
 }
 
 /// POST /dream/reset
@@ -1215,7 +1215,80 @@ pub fn dream_reset(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse 
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let result =
         crate::dream_run::run_dream_pipeline(now, &crate::dream_run::EmptyDreamDataSource, &sink);
-    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now)
+    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now, &*ctx.candidates)
+}
+
+/// GET /dream/candidates
+///
+/// 待审查候选（`!applied && !discarded`），`dream_id` 字典序倒序，`list(50)` 截断；
+/// `total == candidates.len()`（对齐 Python `total=len(candidates)`）。恒 200（D1）。
+pub fn dream_candidates_list(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let list = ctx.candidates.list(50);
+    let total = list.len();
+    let mut out = String::from("{\"candidates\":[");
+    for (i, s) in list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&crate::dream_candidate::summary_json(s));
+    }
+    out.push_str(&format!("],\"total\":{total}}}"));
+    HttpResponse::json(200, out)
+}
+
+/// GET /dream/candidates/{dream_id}
+///
+/// 命中 → 200 详情（`DreamCandidateDetail` 12 字段）；缺失 → 404
+/// `{"detail":"Dream candidate <id> not found"}`。
+pub fn dream_candidate_get(dream_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.candidates.get(dream_id) {
+        Some(rec) => HttpResponse::json(200, crate::dream_candidate::detail_json(&rec)),
+        None => not_found(&format!("Dream candidate {dream_id} not found")),
+    }
+}
+
+/// POST /dream/candidates/{dream_id}/apply
+///
+/// `apply` 成功 → 200 `{"success":true,...}` `"Dream applied to production"`；
+/// 其余（缺失 / 已 applied / 已 discarded）→ 200 `{"success":false,...}`
+/// `"Apply failed (see logs)"`（**恒不 404**，P6/D3）。只标 applied，不落库（D3）。
+pub fn dream_candidate_apply(dream_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    if ctx.candidates.apply(dream_id) {
+        HttpResponse::json(
+            200,
+            format!(
+                "{{\"success\":true,\"dream_id\":\"{}\",\"message\":\"Dream applied to production\"}}",
+                json_escape(dream_id)
+            ),
+        )
+    } else {
+        HttpResponse::json(
+            200,
+            format!(
+                "{{\"success\":false,\"dream_id\":\"{}\",\"message\":\"Apply failed (see logs)\"}}",
+                json_escape(dream_id)
+            ),
+        )
+    }
+}
+
+/// POST /dream/candidates/{dream_id}/discard
+///
+/// `discard` 成功（含二次 discard 幂等，P6/D10）→ 200
+/// `{"status":"ok","dream_id":..,"message":"Dream candidate discarded"}`；
+/// 缺失 → 404 `{"detail":"Dream candidate <id> not found"}`。
+pub fn dream_candidate_discard(dream_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    if ctx.candidates.discard(dream_id) {
+        HttpResponse::json(
+            200,
+            format!(
+                "{{\"status\":\"ok\",\"dream_id\":\"{}\",\"message\":\"Dream candidate discarded\"}}",
+                json_escape(dream_id)
+            ),
+        )
+    } else {
+        not_found(&format!("Dream candidate {dream_id} not found"))
+    }
 }
 
 /// POST /dream/notify

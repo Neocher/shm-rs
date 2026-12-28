@@ -375,6 +375,7 @@ pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) 
         rate_limiter: RateLimiter::new(cfg.rate_limit, clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream,
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 

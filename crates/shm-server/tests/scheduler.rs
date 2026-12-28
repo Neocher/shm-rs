@@ -8,13 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use shm_engine::dream::{DreamSchedulerConfig, TriggerMode};
+use shm_engine::MemberNode;
+use shm_engine::dream::{DREAM_ORDER, DreamSchedulerConfig, TriggerMode};
 use shm_http::{
-    AppContext, Clock, DreamShared, FixedClock, HttpConfig, HttpRequest, InMemoryRetrievalBackend,
-    InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig, RateLimiter, WorkingMemory,
-    handle, test_context,
+    AppContext, Clock, DreamDataSource, DreamShared, FixedClock, HttpConfig, HttpRequest,
+    InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig,
+    RateLimiter, WorkingMemory, handle, test_context,
 };
-use shm_server::scheduler::{self, DreamRunner, NoopDreamRunner, NowFn, spawn_scheduler};
+use shm_server::scheduler::{
+    self, DreamRunner, NoopDreamRunner, NowFn, PipelineDreamRunner, spawn_scheduler,
+};
 
 fn default_cfg() -> DreamSchedulerConfig {
     DreamSchedulerConfig::default()
@@ -59,6 +62,7 @@ fn ctx_with_dream(dream: DreamShared) -> AppContext {
         ),
         working_memory: WorkingMemory::new(),
         dream,
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 
@@ -286,12 +290,95 @@ struct PanicOnceRunner {
 }
 
 impl DreamRunner for PanicOnceRunner {
-    fn run(&mut self, _mode: TriggerMode) {
+    fn run(&mut self, _mode: TriggerMode, _now: f64) {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         if n == 0 {
             panic!("injected runner panic");
         }
     }
+}
+
+/// 计数数据源（#16/#17）：记录 `load_nodes` 调用次数，返回 1 个受保护节点。
+struct CountingSource {
+    loads: Arc<AtomicUsize>,
+    now: f64,
+}
+
+impl DreamDataSource for CountingSource {
+    fn load_nodes(&self) -> Vec<MemberNode> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        vec![MemberNode {
+            id: "n1".to_string(),
+            content: "alpha".to_string(),
+            created_at: self.now,
+            tau_value: 1.0,
+            protected: true,
+            quarantine: false,
+        }]
+    }
+}
+
+// ── #16 PipelineDreamRunner::run → 真跑 8 步 + last_report Some + load_nodes 被调 ──
+#[test]
+fn pipeline_runner_runs_eight_steps_and_records_last_report() {
+    let loads = Arc::new(AtomicUsize::new(0));
+    let mut runner = PipelineDreamRunner::new(Box::new(CountingSource {
+        loads: loads.clone(),
+        now: 600.0,
+    }));
+    let handle = runner.last_report_handle();
+    assert!(
+        handle.lock().expect("lock").is_none(),
+        "初始 last_report 必须为 None"
+    );
+    runner.run(TriggerMode::Idle, 600.0);
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "PipelineDreamRunner::run 必须调 load_nodes"
+    );
+    let slot = handle.lock().expect("lock");
+    let run = slot.as_ref().expect("Ok 后 last_report 必须 Some");
+    assert_eq!(run.report.executed, DREAM_ORDER.to_vec(), "8 步全序");
+    assert_eq!(run.ctx.nodes.len(), 1, "数据源节点进入 ctx");
+}
+
+// ── #17 idle 触发 → tick→run→complete → run_count+1 + last_dream_time Some ──
+#[test]
+fn scheduler_thread_with_pipeline_runner_counts_and_records_time() {
+    let cfg = default_cfg();
+    let clock = ManualClock::new(0.0);
+    let shared = DreamShared::new(0.0);
+    let loads = Arc::new(AtomicUsize::new(0));
+    clock.set(600.0);
+    let runner = PipelineDreamRunner::new(Box::new(CountingSource {
+        loads: loads.clone(),
+        now: 0.0,
+    }));
+    let handle = spawn_scheduler(
+        shared.clone(),
+        cfg,
+        Duration::from_millis(2),
+        clock.now_fn(),
+        Box::new(runner),
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || shared.snapshot().run_count >= 1),
+        "scheduler thread never completed a pipeline run"
+    );
+    let started = Instant::now();
+    handle.stop_and_join();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "stop_and_join must be bounded"
+    );
+    let snap = shared.snapshot();
+    assert!(
+        loads.load(Ordering::SeqCst) >= 1,
+        "load_nodes 必须被调度线程调用"
+    );
+    assert!(snap.run_count >= 1, "idle 触发后 run_count 自增");
+    assert_eq!(snap.last_dream_time, Some(600.0), "last_dream_time 变 Some");
 }
 
 #[test]

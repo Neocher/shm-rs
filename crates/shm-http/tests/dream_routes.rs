@@ -3,17 +3,18 @@
 //!
 //! hermetic：`FixedClock` 驱动、无真 sleep、不读 `$HOME`、不写 `data/`、不联网。
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use shm_engine::dream::DREAM_ORDER;
-use shm_engine::{DreamError, DreamStep};
+use shm_engine::{DreamError, DreamStep, MemberNode};
 use shm_http::router::{ROUTES, RouteTarget};
 use shm_http::{
-    AppContext, Clock, DreamShared, EmptyDreamDataSource, FixedClock, HttpConfig, HttpRequest,
-    InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig,
-    RateLimiter, TokenInfo, finalize_dream_run, handle, run_dream_pipeline,
+    AppContext, Clock, DreamDataSource, DreamShared, EmptyDreamDataSource, FixedClock, HttpConfig,
+    HttpRequest, InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend,
+    RateLimitConfig, RateLimiter, TokenInfo, finalize_dream_run, handle, run_dream_pipeline,
 };
 
 fn admin_cfg() -> HttpConfig {
@@ -42,6 +43,7 @@ fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared) -> AppContext {
         ),
         working_memory: shm_http::WorkingMemory::new(),
         dream,
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 
@@ -117,7 +119,8 @@ fn trigger_unavailable_returns_503() {
 #[test]
 fn pipeline_executes_all_eight_steps_in_dream_order() {
     let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
-    let report = run_dream_pipeline(0.0, &EmptyDreamDataSource, &sink).expect("8 步必须成功");
+    let run = run_dream_pipeline(0.0, &EmptyDreamDataSource, &sink).expect("8 步必须成功");
+    let report = &run.report;
     assert_eq!(
         report.executed,
         DREAM_ORDER.to_vec(),
@@ -326,6 +329,7 @@ fn pipeline_error_aborts_without_counting() {
         &ctx.dream,
         0,
         0.0,
+        &*ctx.candidates,
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
@@ -336,4 +340,156 @@ fn pipeline_error_aborts_without_counting() {
     assert!(!snap.running, "abort 必须释放 is_running");
     assert_eq!(snap.run_count, 0, "失败不得计数");
     assert_eq!(snap.last_dream_time, None, "失败不得算作已跑过");
+}
+
+// ───────────────────────── #14 假源空 → 仍 Ok（run.report.created==1）────
+struct EmptyFakeSource;
+
+impl DreamDataSource for EmptyFakeSource {
+    fn load_nodes(&self) -> Vec<MemberNode> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn empty_fake_source_still_yields_ok_single_community() {
+    let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
+    let run = run_dream_pipeline(0.0, &EmptyFakeSource, &sink).expect("空源必须 Ok");
+    assert_eq!(run.report.created, 1, "空集仍按单社区 c0 基线");
+    assert_eq!(run.report.executed, DREAM_ORDER.to_vec());
+}
+
+// ───────────────────────── #12 GATHER τ 衰减真实生效 ──────────────────
+struct TwoOldNodesSource {
+    now: f64,
+}
+
+impl DreamDataSource for TwoOldNodesSource {
+    fn load_nodes(&self) -> Vec<MemberNode> {
+        // 2 节点、距 now 900s（tau = exp(-0.5) ≈ 0.6065，age<7200 → 受保护保留）。
+        let created_at = self.now - 900.0;
+        vec![
+            MemberNode {
+                id: "n1".to_string(),
+                content: "alpha".to_string(),
+                created_at,
+                tau_value: 1.0,
+                protected: true,
+                quarantine: false,
+            },
+            MemberNode {
+                id: "n2".to_string(),
+                content: "beta".to_string(),
+                created_at,
+                tau_value: 1.0,
+                protected: true,
+                quarantine: false,
+            },
+        ]
+    }
+}
+
+#[test]
+fn gather_applies_tau_decay_from_source_nodes() {
+    let now = 10_000.0;
+    let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
+    let run = run_dream_pipeline(now, &TwoOldNodesSource { now }, &sink).expect("8 步成功");
+    assert_eq!(run.ctx.nodes.len(), 2, "受保护节点保留在终态 ctx");
+    let expected = (-900.0_f64 / 1800.0).exp();
+    for n in &run.ctx.nodes {
+        assert!(
+            n.tau_value < 1.0,
+            "GATHER 必须用 tau_value(now, created_at) 覆盖初始 τ: {}",
+            n.tau_value
+        );
+        assert!(
+            (n.tau_value - expected).abs() < 1e-9,
+            "tau={} expected={expected}",
+            n.tau_value
+        );
+    }
+}
+
+// ───────────────────────── #13 PRUNE Hebbian/tau 衰减真实接线 ──────────
+struct LowTauConnectionSource {
+    now: f64,
+}
+
+impl DreamDataSource for LowTauConnectionSource {
+    fn load_nodes(&self) -> Vec<MemberNode> {
+        // a：极老（tau≈0，<0.1，靠 protected 保留）；b：新（tau=1.0）。
+        vec![
+            MemberNode {
+                id: "a".to_string(),
+                content: "old".to_string(),
+                created_at: self.now - 100_000.0,
+                tau_value: 1.0,
+                protected: true,
+                quarantine: false,
+            },
+            MemberNode {
+                id: "b".to_string(),
+                content: "new".to_string(),
+                created_at: self.now,
+                tau_value: 1.0,
+                protected: true,
+                quarantine: false,
+            },
+        ]
+    }
+
+    fn load_connections(&self) -> BTreeMap<String, BTreeMap<String, f64>> {
+        let mut map: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        let mut a_conns: BTreeMap<String, f64> = BTreeMap::new();
+        a_conns.insert("b".to_string(), 0.5);
+        map.insert("a".to_string(), a_conns);
+        map
+    }
+}
+
+#[test]
+fn prune_applies_hebbian_tau_decay_to_connections() {
+    let now = 10_000.0;
+    let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
+    let run = run_dream_pipeline(now, &LowTauConnectionSource { now }, &sink).expect("8 步成功");
+    let w = run
+        .ctx
+        .connections
+        .get("a")
+        .and_then(|c| c.get("b"))
+        .copied()
+        .expect("a→b 连接在 PRUNE 后仍存在");
+    assert!(
+        w < 0.5 && w > 0.0,
+        "低 τ 节点连接必须被 tau_decay_connections 衰减（weight={w}，原 0.5）"
+    );
+    // 衰减因子 = tau_a / 0.1（tau_a = exp(-100000/1800) ≈ 0）。
+    let tau_a = (-100_000.0_f64 / 1800.0).exp();
+    assert!((w - 0.5 * tau_a / 0.1).abs() < 1e-12, "weight={w}");
+}
+
+// ───────────────────────── #15 finalize Ok → 候选落库 id 一致 ─────────
+#[test]
+fn finalize_ok_saves_candidate_with_matching_dream_id() {
+    let (_c, clock) = clock_at(0);
+    let ctx = make_ctx(clock, DreamShared::new(0.0));
+    assert!(
+        ctx.dream.trigger_explicit().is_some(),
+        "预置 running（finalize 只收口）"
+    );
+    let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
+    let run = run_dream_pipeline(0.0, &EmptyDreamDataSource, &sink).expect("8 步成功");
+    let resp = finalize_dream_run(Ok(run), &ctx.dream, 0, 0.0, &*ctx.candidates);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let body: Value = serde_json::from_str(&resp.body).expect("json");
+    let id = body["dream_id"].as_str().expect("dream_id");
+    assert_eq!(id, "dream_0_1");
+    let list = ctx.candidates.list(10);
+    assert_eq!(list.len(), 1, "finalize Ok 必须落 1 条候选");
+    assert_eq!(list[0].dream_id, id, "候选 dream_id == 响应 id");
+    let rec = ctx.candidates.get(id).expect("候选可 get");
+    assert!(!rec.applied && !rec.discarded);
+    assert_eq!(rec.trigger_mode, "explicit");
+    assert_eq!(rec.stats.get("created").copied(), Some(1));
+    assert_eq!(ctx.dream.snapshot().run_count, 1);
 }

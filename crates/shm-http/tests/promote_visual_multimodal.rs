@@ -80,6 +80,7 @@ fn make_ctx(writer: Box<dyn WriterBackend>) -> AppContext {
         ),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 

@@ -25,17 +25,47 @@ pub fn system_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 触发后执行体（默认 no-op；真实 8 步 `DreamPipeline` 留 -21/-22，D3）。
+/// 触发后执行体（`now` 由调度线程注入，P3）。
 pub trait DreamRunner: Send + Sync {
-    fn run(&mut self, mode: TriggerMode);
+    fn run(&mut self, mode: TriggerMode, now: f64);
 }
 
 /// 默认执行体：只打日志，不执行业务。
 pub struct NoopDreamRunner;
 
 impl DreamRunner for NoopDreamRunner {
-    fn run(&mut self, mode: TriggerMode) {
+    fn run(&mut self, mode: TriggerMode, _now: f64) {
         eprintln!("dream: trigger mode={mode:?} (noop runner; pipeline not wired yet)");
+    }
+}
+
+/// 真实执行体（P5）：跑 8 步管线（τ 衰减 GATHER + Hebbian PRUNE），只记录 `last_report`，
+/// **不产候选**（D4：后台 idle/accum 不写 `/dream/candidates`）。
+pub struct PipelineDreamRunner {
+    source: Box<dyn shm_http::DreamDataSource>,
+    last_report: Arc<std::sync::Mutex<Option<shm_http::DreamRun>>>,
+}
+
+impl PipelineDreamRunner {
+    /// 用数据源构造；`last_report` 初始 `None`。
+    pub fn new(source: Box<dyn shm_http::DreamDataSource>) -> Self {
+        Self {
+            source,
+            last_report: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// 最近一次运行的 `DreamRun`（`Some` = 上次 `Ok`；`None` = 未跑 / 上次 `Err`）。
+    pub fn last_report_handle(&self) -> Arc<std::sync::Mutex<Option<shm_http::DreamRun>>> {
+        Arc::clone(&self.last_report)
+    }
+}
+
+impl DreamRunner for PipelineDreamRunner {
+    fn run(&mut self, _mode: TriggerMode, now: f64) {
+        let result = shm_http::run_dream_pipeline_default(now, self.source.as_ref());
+        let mut slot = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = result.ok();
     }
 }
 
@@ -93,7 +123,7 @@ pub fn spawn_scheduler(
             let now = now_fn();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(mode) = shared.tick(now, &cfg) {
-                    runner.run(mode);
+                    runner.run(mode, now);
                     shared.complete(now);
                 }
             }));

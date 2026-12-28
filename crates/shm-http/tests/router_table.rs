@@ -29,6 +29,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         rate_limiter: RateLimiter::new(rl, clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 
@@ -44,6 +45,7 @@ fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
         rate_limiter: RateLimiter::new(default_rl(), clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
     }
 }
 
@@ -401,7 +403,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 25 条 Implemented / 42 条 Placeholder（R6-21 起 /dream/reset 接入）
+    // 29 条 Implemented / 38 条 Placeholder（R6-22 起 /dream/candidates* 接入）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -419,6 +421,10 @@ fn routes_table_equals_golden_exactly() {
         ("POST", "/memories/dream/trigger"),
         ("POST", "/dream/reset"),
         ("POST", "/dream/notify"),
+        ("GET", "/dream/candidates"),
+        ("GET", "/dream/candidates/{dream_id}"),
+        ("POST", "/dream/candidates/{dream_id}/apply"),
+        ("POST", "/dream/candidates/{dream_id}/discard"),
         ("POST", "/episodes/{episode_id}/restore"),
         ("GET", "/memories/audit/{node_id}"),
         ("GET", "/metrics"),
@@ -438,11 +444,11 @@ fn routes_table_equals_golden_exactly() {
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 25);
+    assert_eq!(implemented.len(), 29);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        42,
-        "the other 42 routes must be Placeholder"
+        38,
+        "the other 38 routes must be Placeholder"
     );
 }
 
