@@ -296,7 +296,9 @@ fn register_edge_type_unknown_source_or_target_400() {
 // ---------------------------------------------------------------- #11 edges 响应不含 attributes 键
 
 #[test]
-fn edge_responses_have_no_attributes_key() {
+fn edge_responses_have_empty_attributes_array() {
+    // B1（孔明返修裁定）：对齐 Python `EdgeTypeDefModel.attributes = []` —— register / list / get
+    // 均输出 `"attributes": []`（不回显请求里的 attributes）。
     let ctx = ctx();
     let resp = post_json(
         &ctx,
@@ -312,9 +314,10 @@ fn edge_responses_have_no_attributes_key() {
     );
     assert_eq!(resp.status, 200, "body={}", resp.body);
     let v = json_body(&resp);
-    assert!(
-        v.get("attributes").is_none(),
-        "register edge must not echo attributes: {}",
+    assert_eq!(
+        v.get("attributes"),
+        Some(&json!([])),
+        "register edge must echo attributes as []: {}",
         resp.body
     );
     assert_eq!(v["symmetry"], true);
@@ -324,9 +327,10 @@ fn edge_responses_have_no_attributes_key() {
     let v = json_body(&resp);
     let arr = v["edge_types"].as_array().expect("edge_types array");
     for item in arr {
-        assert!(
-            item.get("attributes").is_none(),
-            "edge type item must not have attributes key: {item}"
+        assert_eq!(
+            item.get("attributes"),
+            Some(&json!([])),
+            "edge type item must have attributes == []: {item}"
         );
     }
     let weighted = arr
@@ -339,13 +343,14 @@ fn edge_responses_have_no_attributes_key() {
     assert_eq!(weighted["symmetry"], true);
     assert_eq!(v["total"], 8);
 
-    // get 单个也不含 attributes
+    // get 单个同样 `"attributes": []`
     let resp = get(&ctx, "/ontology/edges/Weighted");
     assert_eq!(resp.status, 200, "body={}", resp.body);
     let v = json_body(&resp);
-    assert!(
-        v.get("attributes").is_none(),
-        "get edge must not have attributes: {}",
+    assert_eq!(
+        v.get("attributes"),
+        Some(&json!([])),
+        "get edge must have attributes == []: {}",
         resp.body
     );
     assert_eq!(v["name"], "Weighted");

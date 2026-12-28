@@ -1668,7 +1668,8 @@ fn entity_type_item_json(t: &EntityTypeDef) -> Value {
     Value::Object(m)
 }
 
-/// `EdgeTypeDef` → 响应 JSON（不含 `attributes` 键，对齐 design §2 A5 / 硬要求 #2）。
+/// `EdgeTypeDef` → 响应 JSON（对齐 Python `EdgeTypeDefModel`：`attributes` 恒为 `[]`，
+/// 不回显请求里的 attributes —— register/list/get 均同，孔明返修裁定 B1）。
 fn edge_type_item_json(e: &EdgeTypeDef) -> Value {
     let mut m = serde_json::Map::new();
     m.insert("name".to_string(), Value::String(e.name.clone()));
@@ -1684,6 +1685,7 @@ fn edge_type_item_json(e: &EdgeTypeDef) -> Value {
         "target_types".to_string(),
         Value::Array(e.target_types.iter().cloned().map(Value::String).collect()),
     );
+    m.insert("attributes".to_string(), Value::Array(Vec::new()));
     m.insert("symmetry".to_string(), Value::Bool(e.symmetry));
     Value::Object(m)
 }
