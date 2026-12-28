@@ -104,15 +104,16 @@ class CutoverTests(unittest.TestCase):
         after = dir_tree_hash(root)
         self.assertEqual(before, after, "dry-run 不得写/改任何文件")
 
-    # §6 #2 —— 当前真实状态必须 BLOCKED 且列 G1+G2
-    def test_real_state_blocked_g1_g2(self):
+    # §6 #2 —— 当前真实状态必须 BLOCKED：G1 仍 False（offline shadow），G2 因 R3 引入
+    # crates/shm-server [[bin]] 已转 True（TASK-20261228-11 同步更新）
+    def test_real_state_blocked_g1(self):
         proc = run(CUTOVER, ["--root", str(REAL_ROOT), "--json"])
         self.assertEqual(proc.returncode, 2, proc.stderr)
         rpt = self._json_report(proc)
         self.assertEqual(rpt["status"], "blocked")
         by_id = {c["id"]: c for c in rpt["checks"]}
         self.assertFalse(by_id["G1"]["ok"])
-        self.assertFalse(by_id["G2"]["ok"])
+        self.assertTrue(by_id["G2"]["ok"])
         self.assertIn("live", by_id["G1"]["detail"])  # offline 不能作切主闸
 
     # §6 #3a —— live + 全 comparable + passed + rate>=阈值 → G1 ok（exit 0）

@@ -1,0 +1,337 @@
+//! 配置加载契约测试（hermetic：tmp YAML + 注入 env map，不读真实进程 env）。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use shm_server::config::{
+    ApiConfig, Config, ConfigError, Value, coerce_value, parse_yaml, process_env,
+};
+
+fn repo_defaults_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/defaults.yaml")
+}
+
+fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn no_env() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+// ------------------------------------------------------------------ 断言 #1
+
+#[test]
+fn parses_full_defaults_yaml_227_lines() {
+    let path = repo_defaults_path();
+    let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
+    assert_eq!(
+        text.lines().count(),
+        227,
+        "true defaults.yaml must be 227 lines"
+    );
+
+    let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");
+    let api = config.api().expect("api section");
+    assert_eq!(api.host, "127.0.0.1");
+    assert_eq!(api.port, 8000);
+    assert_eq!(api.log_level, "INFO");
+    assert_eq!(api.cors_origins, vec!["*".to_string()]);
+
+    // 嵌套 + 类型（3 层 / bool / float / int / inline list）
+    assert!(
+        config
+            .get("graph", "hnsw")
+            .and_then(|v| v.as_map())
+            .is_some()
+    );
+    let ef = config
+        .get("graph", "hnsw")
+        .and_then(|v| v.as_map())
+        .and_then(|m| m.get("ef_search"))
+        .and_then(|v| v.as_i64());
+    assert_eq!(ef, Some(64));
+    assert_eq!(
+        config
+            .get("retrieval", "community_expansion")
+            .and_then(|v| v.as_map())
+            .and_then(|m| m.get("enabled"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        config
+            .get("retrieval", "community_expansion")
+            .and_then(|v| v.as_map())
+            .and_then(|m| m.get("budget_s"))
+            .and_then(|v| v.as_f64()),
+        Some(2.0)
+    );
+    assert_eq!(
+        config.get("tau", "alpha").and_then(|v| v.as_f64()),
+        Some(0.5)
+    );
+    assert_eq!(
+        config.get("tau", "tau_form"),
+        Some(&Value::Str("exp".to_string()))
+    );
+    assert_eq!(
+        config.get("llm", "fallback_endpoints"),
+        Some(&Value::List(Vec::new()))
+    );
+    assert_eq!(
+        config.get("llm", "api_key"),
+        Some(&Value::Str(String::new()))
+    );
+    assert_eq!(
+        config
+            .get("defense", "initial_trust")
+            .and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+    assert!(config.raw().len() >= 15, "all sections parsed");
+}
+
+// ------------------------------------------------------------------ 断言 #2
+
+#[test]
+fn api_defaults_when_section_missing() {
+    let config = Config::from_yaml_str("tau:\n  alpha: 0.5\n", &no_env()).expect("parse");
+    let api = config.api().expect("api defaults");
+    assert_eq!(api, ApiConfig::default());
+    assert_eq!(api.host, "127.0.0.1");
+    assert_eq!(api.port, 8000);
+    assert_eq!(api.log_level, "WARNING");
+    assert_eq!(
+        api.cors_origins,
+        vec![
+            "http://127.0.0.1:8000".to_string(),
+            "http://localhost:8000".to_string()
+        ]
+    );
+    // 空 YAML 也合法
+    let empty = Config::from_yaml_str("", &no_env()).expect("empty parse");
+    assert_eq!(empty.api().expect("defaults"), ApiConfig::default());
+}
+
+// ------------------------------------------------------------------ 断言 #3 / #5
+
+#[test]
+fn env_overrides_api_port_and_host() {
+    let config = Config::from_yaml_str(
+        "api:\n  host: \"127.0.0.1\"\n  port: 8000\n",
+        &env(&[("SHM_API__PORT", "8080"), ("SHM_API__HOST", "0.0.0.0")]),
+    )
+    .expect("parse");
+    let api = config.api().expect("api");
+    assert_eq!(api.port, 8080);
+    assert_eq!(api.host, "0.0.0.0");
+}
+
+#[test]
+fn env_section_key_is_lowercased() {
+    // 大写 KEY 也能命中 api.port
+    let config = Config::from_yaml_str("api:\n  port: 8000\n", &env(&[("SHM_API__PORT", "9001")]))
+        .expect("parse");
+    assert_eq!(config.api().expect("api").port, 9001);
+}
+
+// ------------------------------------------------------------------ 断言 #4
+
+#[test]
+fn env_type_coercion_matches_python() {
+    assert_eq!(coerce_value("true"), Value::Bool(true));
+    assert_eq!(coerce_value("YES"), Value::Bool(true));
+    assert_eq!(coerce_value("1"), Value::Bool(true));
+    assert_eq!(coerce_value("false"), Value::Bool(false));
+    assert_eq!(coerce_value("No"), Value::Bool(false));
+    assert_eq!(coerce_value("0"), Value::Bool(false));
+    assert_eq!(coerce_value("3600"), Value::Int(3600));
+    assert_eq!(coerce_value("-5"), Value::Int(-5));
+    assert_eq!(coerce_value("0.5"), Value::Float(0.5));
+    assert_eq!(coerce_value("0.0.0.0"), Value::Str("0.0.0.0".to_string()));
+    assert_eq!(coerce_value("exp"), Value::Str("exp".to_string()));
+
+    let config = Config::from_yaml_str(
+        "tau:\n  tau_decay_seconds: 1800\nretrieval:\n  rerank_enabled: false\n",
+        &env(&[
+            ("SHM_TAU__TAU_DECAY_SECONDS", "3600"),
+            ("SHM_RETRIEVAL__RERANK_ENABLED", "true"),
+            ("SHM_TAU__ALPHA", "0.5"),
+            ("SHM_API__HOST", "0.0.0.0"),
+        ]),
+    )
+    .expect("parse");
+    assert_eq!(
+        config.get("tau", "tau_decay_seconds"),
+        Some(&Value::Int(3600))
+    );
+    assert_eq!(
+        config.get("retrieval", "rerank_enabled"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(config.get("tau", "alpha"), Some(&Value::Float(0.5)));
+    assert_eq!(
+        config.get("api", "host"),
+        Some(&Value::Str("0.0.0.0".to_string()))
+    );
+}
+
+// ------------------------------------------------------------------ 断言 #6
+
+#[test]
+fn inline_lists_parse() {
+    let config = Config::from_yaml_str(
+        "api:\n  cors_origins: [\"*\"]\nllm:\n  fallback_endpoints: []\nother:\n  xs: [a, 2, \"c d\"]\n",
+        &no_env(),
+    )
+    .expect("parse");
+    assert_eq!(
+        config.get("api", "cors_origins"),
+        Some(&Value::List(vec![Value::Str("*".to_string())]))
+    );
+    assert_eq!(
+        config.get("llm", "fallback_endpoints"),
+        Some(&Value::List(Vec::new()))
+    );
+    assert_eq!(
+        config.get("other", "xs"),
+        Some(&Value::List(vec![
+            Value::Str("a".to_string()),
+            Value::Int(2),
+            Value::Str("c d".to_string()),
+        ]))
+    );
+}
+
+// ------------------------------------------------------------------ 断言 #7
+
+#[test]
+fn unknown_section_and_key_are_ignored() {
+    let config = Config::from_yaml_str(
+        "api:\n  port: 8000\n  unknown_key: 1\n",
+        &env(&[("SHM_FOO__BAR", "xyz"), ("SHM_API__WHATEVER", "x")]),
+    )
+    .expect("parse");
+    // Python: 未知 section 写进 raw 但读取方不认；未知 key 被过滤 → api() 只读四键，不报错
+    let api = config.api().expect("api still ok");
+    assert_eq!(api.port, 8000);
+    assert_eq!(
+        config.get("foo", "bar"),
+        Some(&Value::Str("xyz".to_string()))
+    );
+    assert_eq!(
+        config.get("api", "whatever"),
+        Some(&Value::Str("x".to_string()))
+    );
+}
+
+// ------------------------------------------------------------------ 断言 #8
+
+#[test]
+fn invalid_port_is_rejected() {
+    // env 非数字 → Str → InvalidApiPort
+    let config = Config::from_yaml_str("api:\n  port: 8000\n", &env(&[("SHM_API__PORT", "abc")]))
+        .expect("parse");
+    let err = config.api().expect_err("must reject non-int port");
+    assert!(matches!(err, ConfigError::InvalidApiPort(_)), "got {err:?}");
+    assert!(format!("{err}").contains("api.port"));
+
+    // YAML 越界整数 → InvalidApiPort
+    let config = Config::from_yaml_str("api:\n  port: 70000\n", &no_env()).expect("parse");
+    let err = config.api().expect_err("must reject out of range");
+    assert!(matches!(err, ConfigError::InvalidApiPort(_)), "got {err:?}");
+}
+
+// ------------------------------------------------------------------ 断言 #9
+
+#[test]
+fn missing_config_file_is_error() {
+    let path = PathBuf::from("/tmp/shm-server-definitely-missing-config-xyz/defaults.yaml");
+    let err = Config::load(&path, &no_env()).expect_err("missing file must error");
+    assert!(matches!(err, ConfigError::Io(_)), "got {err:?}");
+}
+
+// ------------------------------------------------------------------ env 段数（硬要求 4：只认恰好两段）
+
+#[test]
+fn env_requires_exactly_two_segments() {
+    let config = Config::from_yaml_str(
+        "api:\n  port: 8000\n",
+        &env(&[
+            ("SHM_ONLY", "1"),
+            ("SHM_A__B__C", "1"),
+            ("SHM___X", "1"),
+            ("NOT_SHM__API__PORT", "9999"),
+        ]),
+    )
+    .expect("parse");
+    assert_eq!(
+        config.api().expect("api").port,
+        8000,
+        "malformed / non-SHM env keys must not override api.port"
+    );
+    assert!(config.raw().get("only").is_none());
+    assert!(config.raw().get("a").is_none());
+    assert!(config.raw().get("not_shm__api").is_none());
+}
+
+// ------------------------------------------------------------------ 解析健壮性（硬要求 2）
+
+#[test]
+fn yaml_scalars_quotes_null_negative_and_comments() {
+    let text = "\
+# top comment
+a: \"x # y\"          # trailing comment with \"quotes\"
+b: 'single quoted'
+c: -5
+d: null
+e: ~
+f: \"\"
+g: true
+h: 1.5
+i: plain # comment
+";
+    let config = Config::from_yaml_str(text, &no_env()).expect("parse");
+    assert_eq!(config.get("a", "x"), None); // section a 不是 map
+    let raw = config.raw();
+    assert_eq!(raw.get("a"), Some(&Value::Str("x # y".to_string())));
+    assert_eq!(raw.get("b"), Some(&Value::Str("single quoted".to_string())));
+    assert_eq!(raw.get("c"), Some(&Value::Int(-5)));
+    assert_eq!(raw.get("d"), Some(&Value::Null));
+    assert_eq!(raw.get("e"), Some(&Value::Null));
+    assert_eq!(raw.get("f"), Some(&Value::Str(String::new())));
+    assert_eq!(raw.get("g"), Some(&Value::Bool(true)));
+    assert_eq!(raw.get("h"), Some(&Value::Float(1.5)));
+    assert_eq!(raw.get("i"), Some(&Value::Str("plain".to_string())));
+}
+
+#[test]
+fn yaml_unsupported_syntax_fails_fast() {
+    let cases = [
+        ("anchor", "a: &anc\n  b: 1\n"),
+        ("alias", "a: *anc\n"),
+        ("block scalar", "a: |\n  text\n"),
+        ("folded scalar", "a: >\n  text\n"),
+        ("flow map", "a: {b: 1}\n"),
+        ("multi-line scalar", "a: hello\n  world\n"),
+        ("tab indent", "a:\n\tb: 1\n"),
+        ("bad indent", "a:\n  b: 1\n c: 2\n"),
+        ("block sequence", "- item\n"),
+        ("no colon", "justtext\n"),
+    ];
+    for (name, text) in cases {
+        let res = parse_yaml(text);
+        assert!(res.is_err(), "{name} must be rejected, got {res:?}");
+    }
+}
+
+#[test]
+fn process_env_only_collects_shm_prefixed() {
+    // 只检查过滤逻辑（不写进程 env）：结果中每个 key 都以 SHM_ 开头
+    let env = process_env();
+    assert!(env.keys().all(|k| k.starts_with("SHM_")));
+}
