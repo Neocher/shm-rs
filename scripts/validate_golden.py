@@ -73,6 +73,7 @@ def main() -> int:
     sdk = load("sdk.json")
     health = load("health.json")
     drift = load("drift.json")
+    live_responses = load("live_responses.json")
 
     errors: list[str] = []
 
@@ -95,6 +96,7 @@ def main() -> int:
         "sdk": len(sdk),
         "health_keys": len(health.get("keys", [])),
         "drift": len(drift),
+        "live_responses": len(live_responses.get("endpoints", [])),
     }
     for k, v in expected_counts.items():
         if counts.get(k) != v:

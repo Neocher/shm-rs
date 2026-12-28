@@ -17,6 +17,7 @@
     "cli": 9,
     "sdk": 19,
     "health_keys": 21,
-    "drift": 10
+    "drift": 10,
+    "live_responses": 3
   }
 }

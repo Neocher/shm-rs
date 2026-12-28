@@ -1,0 +1,268 @@
+{
+  "captured_at": null,
+  "endpoints": [
+    {
+      "error_shapes": {
+        "503": {
+          "not_captured": true
+        }
+      },
+      "fields": {
+        "dream_scheduler_running": {
+          "type": "bool",
+          "volatile": false
+        },
+        "faiss_loaded": {
+          "type": "bool",
+          "volatile": false
+        },
+        "graph_connected": {
+          "type": "bool",
+          "volatile": false
+        },
+        "stats.chain_verified": {
+          "type": "bool",
+          "volatile": false
+        },
+        "stats.circuit_breaker": {
+          "type": "object",
+          "volatile": true
+        },
+        "stats.dream_run_count": {
+          "type": "int",
+          "volatile": true
+        },
+        "stats.faiss_index_size": {
+          "type": "int",
+          "volatile": true
+        },
+        "stats.hyperedge_count": {
+          "type": "int",
+          "volatile": true
+        },
+        "stats.last_dream_time": {
+          "type": "float",
+          "volatile": true
+        },
+        "stats.memory": {
+          "type": "object",
+          "volatile": true
+        },
+        "stats.node_count": {
+          "type": "int",
+          "volatile": true
+        },
+        "stats.uptime_seconds": {
+          "type": "float",
+          "volatile": true
+        },
+        "stats.vector_index_size": {
+          "type": "int",
+          "volatile": true
+        },
+        "stats.version": {
+          "type": "string",
+          "volatile": false
+        },
+        "stats.version_name": {
+          "type": "string",
+          "volatile": false
+        },
+        "stats.write_queue": {
+          "type": "object",
+          "volatile": true
+        },
+        "status": {
+          "type": "string",
+          "volatile": false
+        },
+        "timestamp": {
+          "type": "float",
+          "volatile": true
+        }
+      },
+      "method": "GET",
+      "path": "/health",
+      "success_status": 200
+    },
+    {
+      "error_shapes": {
+        "401": {
+          "not_captured": true,
+          "reason": "no API key on this box; unauth request returns 200"
+        },
+        "422": {
+          "fields": {
+            "detail": {
+              "item_fields": {
+                "input": {
+                  "type": "object"
+                },
+                "loc": {
+                  "type": "list"
+                },
+                "msg": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "type": "list",
+              "volatile": false
+            }
+          },
+          "status": 422
+        },
+        "429": {
+          "not_captured": true
+        },
+        "503": {
+          "not_captured": true
+        }
+      },
+      "fields": {
+        "degraded": {
+          "type": "bool",
+          "volatile": false
+        },
+        "latency_ms": {
+          "type": "float",
+          "volatile": true
+        },
+        "profile_context": {
+          "type": "null",
+          "volatile": true
+        },
+        "query": {
+          "type": "string",
+          "volatile": false
+        },
+        "results": {
+          "item_fields": {
+            "community_id": {
+              "type": "null"
+            },
+            "content": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "float"
+            },
+            "hyperedge_id": {
+              "type": "null"
+            },
+            "modality": {
+              "type": "null"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "retrieval_level": {
+              "type": "string"
+            },
+            "risk_level": {
+              "type": "string"
+            },
+            "score": {
+              "type": "float"
+            },
+            "source": {
+              "type": "string"
+            },
+            "tau_value": {
+              "type": "float"
+            }
+          },
+          "type": "list",
+          "volatile": true
+        },
+        "strategy_used": {
+          "type": "string",
+          "volatile": false
+        },
+        "total_found": {
+          "type": "int",
+          "volatile": true
+        }
+      },
+      "method": "POST",
+      "path": "/memories/retrieve",
+      "success_status": 200
+    },
+    {
+      "error_shapes": {
+        "422": {
+          "fields": {
+            "detail": {
+              "item_fields": {
+                "input": {
+                  "type": "object"
+                },
+                "loc": {
+                  "type": "list"
+                },
+                "msg": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              },
+              "type": "list",
+              "volatile": false
+            }
+          },
+          "status": 422
+        },
+        "503": {
+          "not_captured": true
+        }
+      },
+      "fields": {
+        "degraded": {
+          "type": "bool",
+          "volatile": false
+        },
+        "latency_ms": {
+          "type": "float",
+          "volatile": true
+        },
+        "query": {
+          "type": "string",
+          "volatile": false
+        },
+        "results": {
+          "item_fields": {
+            "content": {
+              "type": "string"
+            },
+            "faiss_id": {
+              "type": "int"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "score": {
+              "type": "float"
+            }
+          },
+          "type": "list",
+          "volatile": true
+        },
+        "total_found": {
+          "type": "int",
+          "volatile": true
+        }
+      },
+      "method": "POST",
+      "path": "/search/vector",
+      "success_status": 200
+    }
+  ],
+  "schema_version": 1,
+  "source": {
+    "base_url": "http://127.0.0.1:8000",
+    "mode": "live-record"
+  }
+}
