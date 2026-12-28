@@ -2,11 +2,13 @@
 """SHM-RS R8 数据备份：data/（DB 目录 + JSON sidecar）→ 备份目录 + 确定性 manifest.json。
 
 用法:
-  backup_data.py --source <data_dir> --dest <backup_dir> [--apply] [--force] [--json] [--exclude PATTERN ...]
+  backup_data.py --source <data_dir> --dest <backup_dir> [--apply] [--force] [--clean] [--json] [--exclude PATTERN ...]
   backup_data.py --verify-only --dest <backup_dir> [--json]
 
 默认 **dry-run**（打印将复制的文件清单 + manifest 预览，零写入，exit 0）；
 `--apply` 才真正复制，复制后逐文件重读并比对 sha256，不匹配 → exit 3。
+`--force --clean` 才清空 dest 内全部条目后再复制（避免残留脏文件）；`--clean` 无 `--force` → 拒绝（exit 2）；
+dry-run 不清理（零写入）。
 
 manifest.json（`<dest>/manifest.json`，逐字节确定，无时间戳）:
   {"schema_version": 1, "generated_at": null, "source": "<绝对路径>",
@@ -20,7 +22,8 @@ files 按相对路径排序，同输入两次运行 byte-identical。
 
 退出码:
   0  dry-run 预览完成（零写入）/ --apply 备份+校验成功 / --verify-only 校验通过
-  2  拒绝: dest 存在且非空且无 --force；或 source == dest；或 dest 在 source 内
+  2  拒绝: dest 存在且非空且无 --force；或 source == dest；或 dest 在 source 内；
+     或 --clean 未配合 --force
   3  运行时错误: 必填参数缺失、source 缺失/不可读、IO 错误、
      复制后 sha256 不匹配、manifest 缺失/损坏/校验不匹配
 
@@ -131,6 +134,15 @@ def copy_files(source: Path, dest: Path, items: list) -> None:
         shutil.copyfile(src, dst)
 
 
+def clean_dest(dest: Path) -> None:
+    """清空 dest 内全部条目（保留 dest 目录本身）；仅 --force --clean --apply 调用。"""
+    for entry in sorted(dest.iterdir(), key=lambda p: p.name):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
 def _emit(args, report: dict) -> None:
     if args.json:
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
@@ -231,6 +243,10 @@ def main(argv=None) -> int:
     p.add_argument("--dest", default=None, help="备份目录（必填）")
     p.add_argument("--apply", action="store_true", help="真正复制并校验（默认 dry-run 零写入）")
     p.add_argument("--force", action="store_true", help="dest 存在且非空时覆盖")
+    p.add_argument(
+        "--clean", action="store_true",
+        help="仅与 --force 连用：清空 dest 内全部旧条目后再复制（无 --clean 行为不变）",
+    )
     p.add_argument("--json", action="store_true", help="机器可读报告打到 stdout")
     p.add_argument(
         "--exclude", action="append", default=[], metavar="PATTERN",
@@ -250,6 +266,15 @@ def main(argv=None) -> int:
         return _finish(args, _report(mode, "error", "缺必填参数 --source"), 3)
     if not args.dest:
         return _finish(args, _report(mode, "error", "缺必填参数 --dest"), 3)
+    if args.clean and not args.force:
+        return _finish(
+            args,
+            _report(
+                mode, "refused",
+                "拒绝：--clean 需要配合 --force（仅 --force --clean 才清 dest）",
+            ),
+            2,
+        )
 
     source = Path(args.source).resolve()
     dest = Path(args.dest).resolve()
@@ -333,6 +358,8 @@ def main(argv=None) -> int:
     # 5) --apply: 复制 → 逐文件重读校验 → 写 manifest
     try:
         dest.mkdir(parents=True, exist_ok=True)
+        if args.clean:
+            clean_dest(dest)
         copy_files(source, dest, items)
     except OSError as e:
         return _finish(args, _report(mode, "error", f"复制失败: {e}", **base), 3)

@@ -221,6 +221,55 @@ class BackupDataTest(unittest.TestCase):
         # files 按相对路径排序（确定性）
         self.assertEqual([it["path"] for it in files], sorted(it["path"] for it in files))
 
+    # ---- --clean（P3：--force --clean 清 dest 残留）----
+
+    def test_clean_with_force_removes_stale_files(self):
+        """P3：--force --clean 清空 dest 旧残留（含旧子目录）+ 复制后仅含源文件与 manifest。
+        抓：--force 覆盖不清旧文件 → 备份目录残留脏文件，破坏「完整可恢复」。"""
+        dest = self.tmp / "backup"
+        dest.mkdir()
+        (dest / "stale.txt").write_bytes(b"old-backup\n")
+        (dest / "stale_dir").mkdir()
+        (dest / "stale_dir" / "stale2.bin").write_bytes(b"stale2\n")
+        r = run(["--source", self.src, "--dest", dest, "--apply", "--force", "--clean"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse((dest / "stale.txt").exists(), "残留文件未清")
+        self.assertFalse((dest / "stale_dir").exists(), "残留目录未清")
+        dest_set = {p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()}
+        src_set = {p.relative_to(self.src).as_posix() for p in self.src.rglob("*") if p.is_file()}
+        self.assertEqual(dest_set - {MANIFEST}, src_set)
+        self.assertEqual(run(["--verify-only", "--dest", dest]).returncode, 0)
+
+    def test_clean_requires_force_and_dry_run_does_not_clean(self):
+        """P3：--clean 无 --force → exit 2 拒绝；dry-run（--force --clean 无 --apply）不清理、零写。
+        抓：--clean 单独就清 dest（缺 --force 护栏）/ dry-run 误删。"""
+        dest = self.tmp / "backup"
+        dest.mkdir()
+        (dest / "stale.txt").write_bytes(b"old-backup\n")
+        r = run(["--source", self.src, "--dest", dest, "--apply", "--clean"])
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual((dest / "stale.txt").read_bytes(), b"old-backup\n")
+        # 空 dest 下 --clean 无 --force 同样被拒（否则会被「dest 非空」守卫误盖过，测不到 --clean 护栏）
+        empty_dest = self.tmp / "empty-backup"
+        empty_dest.mkdir()
+        r_empty = run(["--source", self.src, "--dest", empty_dest, "--apply", "--clean"])
+        self.assertEqual(r_empty.returncode, 2, r_empty.stdout + r_empty.stderr)
+        self.assertFalse(any(empty_dest.iterdir()), "被拒绝时不得写入 dest")
+        r2 = run(["--source", self.src, "--dest", dest, "--force", "--clean"])
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual((dest / "stale.txt").read_bytes(), b"old-backup\n")
+        self.assertFalse((dest / MANIFEST).exists())
+
+    def test_force_without_clean_keeps_stale_files(self):
+        """P3：无 --clean 时行为不变（--force 覆盖但不清 dest 残留）。"""
+        dest = self.tmp / "backup"
+        dest.mkdir()
+        (dest / "stale.txt").write_bytes(b"old-backup\n")
+        r = run(["--source", self.src, "--dest", dest, "--apply", "--force"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual((dest / "stale.txt").read_bytes(), b"old-backup\n")
+        self.assertEqual(run(["--verify-only", "--dest", dest]).returncode, 0)
+
     # ---- 兼容性（cutover G3 / rollback data_checksum）----
 
     def test_compat_with_cutover_g3_and_rollback_checksum(self):
