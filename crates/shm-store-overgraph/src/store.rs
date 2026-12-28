@@ -36,6 +36,25 @@ fn lock_file_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// 单页节点结果：`(key, props)` 列表 + 下一页游标（`None` = 末页）。
+pub type NodePage = (Vec<(String, Props)>, Option<u64>);
+
+/// 共享句柄克隆（R8W-3，孔明裁定 A）。
+///
+/// `DatabaseEngine` 是 shared-handle runtime（`impl Clone` 共享同一 `Arc<DbRuntime>`），故克隆
+/// `OverGraphStore` 与原实例 **共享同一引擎**（读写互相可见）。约定：
+/// - **只有原实例持有 flock**（`lock_file` 不会复制）；克隆句柄不持锁；
+/// - **克隆句柄不得调用 `close()`**（`close` 只由原实例在退出钩子里调用）；
+/// - 克隆句柄用于只读/线程安全共享访问（如 `OverGraphDreamDataSource` 在调度线程读节点）。
+impl Clone for OverGraphStore {
+    fn clone(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            lock_file: None,
+        }
+    }
+}
+
 impl OverGraphStore {
     /// 打开（`create_if_missing=true`）指定路径。
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -172,6 +191,38 @@ impl OverGraphStore {
             .into_iter()
             .map(|n| (n.key.clone(), props_from_overgraph(&n.props)))
             .collect())
+    }
+
+    /// 分页枚举：返回单页 `(key, props)` + `next_cursor`（R8W-3；游标翻页用）。
+    ///
+    /// `after` = 上一页 `next_cursor`（`None` = 首页）；`page_limit == 0` → 空页。
+    /// 读失败 → 显式 `Err`。调用方负责按 `next_cursor` 循环翻页与总量上限。
+    pub fn get_nodes_by_label_page(
+        &self,
+        label: NodeLabel,
+        page_limit: usize,
+        after: Option<u64>,
+    ) -> Result<NodePage, StoreError> {
+        if page_limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let db = self.db()?;
+        let page = db
+            .get_nodes_by_labels_paged(
+                label.as_str(),
+                &PageRequest {
+                    limit: Some(page_limit),
+                    after,
+                },
+            )
+            .map_err(to_store_error)?;
+        Ok((
+            page.items
+                .into_iter()
+                .map(|n| (n.key.clone(), props_from_overgraph(&n.props)))
+                .collect(),
+            page.next_cursor,
+        ))
     }
 
     fn db(&self) -> Result<&DatabaseEngine, StoreError> {

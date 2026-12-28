@@ -16,6 +16,8 @@ use shm_engine::dream::{
     DreamSchedulerConfig, SchedulerState, TriggerMode, check_and_trigger, finish, trigger_explicit,
 };
 
+use crate::dream_run::{DreamDataSource, EmptyDreamDataSource};
+
 /// 调度共享状态：engine 纯状态 + 成功运行计数 + 是否跑过（决定 `last_dream_time`
 /// 输出 `null` 还是数字）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,13 +51,25 @@ pub struct DreamSnapshot {
     pub run_count: u64,
 }
 
-/// dream 共享状态（`Clone` 共享同一 `Arc<Mutex<_>>`）。
-#[derive(Debug, Clone)]
+/// dream 共享状态（`Clone` 共享同一 `Arc<Mutex<_>>` 与同一 `Arc<dyn DreamDataSource>`）。
+#[derive(Clone)]
 pub struct DreamShared {
     inner: Arc<Mutex<DreamState>>,
     /// 调度器可用性（`false` → `/memories/dream/trigger`、`/dream/reset` 503）。
     /// 生产恒 `true`；`unavailable()` 仅测试/降级路径使用。
     available: Arc<AtomicBool>,
+    /// R8W-3（孔明裁定 A）：dream 数据源（默认 `EmptyDreamDataSource`；生产为
+    /// `OverGraphDreamDataSource`）。trigger/reset 与调度线程共用同一 source。
+    source: Arc<dyn DreamDataSource>,
+}
+
+impl std::fmt::Debug for DreamShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DreamShared")
+            .field("available", &self.is_available())
+            .field("state", &self.state())
+            .finish()
+    }
 }
 
 impl Default for DreamShared {
@@ -81,7 +95,24 @@ impl DreamShared {
                 has_run: false,
             })),
             available: Arc::new(AtomicBool::new(true)),
+            source: Arc::new(EmptyDreamDataSource),
         }
+    }
+
+    /// 注入 dream 数据源（构造期 builder；默认 `EmptyDreamDataSource`）。
+    pub fn with_source(mut self, source: Arc<dyn DreamDataSource>) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// 设置 dream 数据源（就地替换本 `DreamShared` 句柄的 source）。
+    pub fn set_source(&mut self, source: Arc<dyn DreamDataSource>) {
+        self.source = source;
+    }
+
+    /// 当前 dream 数据源（`Arc` 克隆；trigger/reset 用）。
+    pub fn source(&self) -> Arc<dyn DreamDataSource> {
+        Arc::clone(&self.source)
     }
 
     /// 调度器不可用构造（`/health` 照常读快照；trigger/reset → 503）。

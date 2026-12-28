@@ -18,10 +18,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Query, QueryResult, Store};
 use shm_store_overgraph::OverGraphStore;
 
+use crate::sidecar::audit::AuditBackend;
 use crate::{
     CommunityNode, EntityRelations, EpisodeRead, HealthStats, RelNeighbor, SessionMemory,
     StoreBackend, VisualNode,
@@ -30,20 +32,35 @@ use crate::{
 /// `get_community_nodes` 限页上限（防 CommunityNode 全量进内存）。
 pub const COMMUNITY_SCAN_LIMIT: usize = 500;
 
-/// 真实 store 后端（共享 `OverGraphStore` 句柄）。
+/// 真实 store 后端（共享 `OverGraphStore` 句柄 + 可选 audit 侧车后端）。
 pub struct OverGraphStoreBackend {
     store: Rc<RefCell<OverGraphStore>>,
+    /// R8W-3：`audit_chain.json` 侧车（`None` → `get_audit_trace` 503 / `audit_append` Err）。
+    audit: Option<Arc<dyn AuditBackend>>,
 }
 
 impl OverGraphStoreBackend {
-    /// 由共享句柄构造（与 writer 同一 `Rc<RefCell<..>>`）。
+    /// 由共享句柄构造（与 writer 同一 `Rc<RefCell<..>>`；无 audit 侧车）。
     pub fn new(store: Rc<RefCell<OverGraphStore>>) -> Self {
-        Self { store }
+        Self { store, audit: None }
+    }
+
+    /// 带 audit 侧车后端构造（R8W-3，孔明裁定 A：零 AppContext 结构改动）。
+    pub fn with_audit(store: Rc<RefCell<OverGraphStore>>, audit: Arc<dyn AuditBackend>) -> Self {
+        Self {
+            store,
+            audit: Some(audit),
+        }
     }
 
     /// 共享句柄（测试/健康检查）。
     pub fn store(&self) -> Rc<RefCell<OverGraphStore>> {
         Rc::clone(&self.store)
+    }
+
+    /// audit 侧车后端（`None` = 未配置）。
+    pub fn audit(&self) -> Option<Arc<dyn AuditBackend>> {
+        self.audit.clone()
     }
 }
 
@@ -227,6 +244,41 @@ impl StoreBackend for OverGraphStoreBackend {
             ),
             Ok(_) => Some(None),
             Err(_) => None,
+        }
+    }
+
+    /// 读节点溯源链（R7-25 / R8W-3）：有 audit 侧车 → 委托 [`AuditBackend::trace`]；
+    /// 未配置 / 缺文件 / IO 失败 → `None`（handler 503 `Audit chain not available`）。
+    fn get_audit_trace(&self, node_id: &str) -> Option<crate::AuditTrace> {
+        let audit = self.audit.as_ref()?;
+        let trace = audit.trace(node_id)?;
+        Some(crate::AuditTrace {
+            node_id: trace.node_id,
+            operations: trace
+                .operations
+                .into_iter()
+                .map(|op| crate::AuditOperation {
+                    op_type: op.op_type.as_str().to_string(),
+                    node_id: op.node_id,
+                    old_value: op.old_value,
+                    new_value: op.new_value,
+                    reason: op.reason,
+                })
+                .collect(),
+            chain_verified: trace.chain_verified,
+            total_blocks: trace.total_blocks as u64,
+        })
+    }
+
+    /// dream AUDIT 步追加块（R8W-3，孔明裁定 A）：有 audit 侧车 → 委托 `append`。
+    fn audit_append(
+        &self,
+        ops: &[shm_governance::audit::AuditOperation],
+        stats: &shm_governance::audit::BlockStats,
+    ) -> Result<String, String> {
+        match &self.audit {
+            Some(a) => a.append(ops, stats).map_err(|e| e.to_string()),
+            None => Err("audit backend not configured".to_string()),
         }
     }
 

@@ -1366,9 +1366,16 @@ pub fn dream_trigger(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespons
         );
     }
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let result =
-        crate::dream_run::run_dream_pipeline(now, &crate::dream_run::EmptyDreamDataSource, &sink);
-    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now, &*ctx.candidates)
+    let source = ctx.dream.source();
+    let result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
+    crate::dream_run::finalize_dream_run(
+        result,
+        &ctx.dream,
+        now_u,
+        now,
+        &*ctx.candidates,
+        ctx.store.as_ref(),
+    )
 }
 
 /// POST /dream/reset
@@ -1385,9 +1392,16 @@ pub fn dream_reset(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse 
     // force_stop 之后 `trigger_explicit` 必 `Some(Explicit)`。
     let _ = ctx.dream.trigger_explicit();
     let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let result =
-        crate::dream_run::run_dream_pipeline(now, &crate::dream_run::EmptyDreamDataSource, &sink);
-    crate::dream_run::finalize_dream_run(result, &ctx.dream, now_u, now, &*ctx.candidates)
+    let source = ctx.dream.source();
+    let result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
+    crate::dream_run::finalize_dream_run(
+        result,
+        &ctx.dream,
+        now_u,
+        now,
+        &*ctx.candidates,
+        ctx.store.as_ref(),
+    )
 }
 
 /// GET /dream/candidates

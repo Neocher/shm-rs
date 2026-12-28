@@ -36,6 +36,7 @@ pub mod request;
 pub mod response;
 pub mod retrieval_overgraph;
 pub mod router;
+pub mod sidecar;
 pub mod store_backend;
 pub mod vector_search;
 pub mod version;
@@ -73,6 +74,11 @@ pub use request::HttpRequest;
 pub use response::HttpResponse;
 pub use retrieval_overgraph::{
     OverGraphRetrievalBackend, OverGraphVectorCandidateSource, SystemBudgetClock,
+};
+pub use sidecar::{
+    AuditBackend, AuditChainFile, DREAM_PAGE_LIMIT, DREAM_SCAN_LIMIT, EvidenceFile, EvidenceLoader,
+    FileDreamCandidateStore, OverGraphDreamDataSource, SidecarError, format_utc_timestamp,
+    serialize_audit_block,
 };
 pub use store_backend::OverGraphStoreBackend;
 pub use version::{VERSION, VERSION_NAME};
@@ -290,6 +296,19 @@ pub trait StoreBackend {
     /// `Some(stats)` = 真实后端（`OverGraphStoreBackend`）→ 逐次直查 DB（无缓存）。
     fn health_stats(&self) -> Option<HealthStats> {
         None
+    }
+
+    /// dream AUDIT 步追加一个 governance BLAKE3 块（R8W-3，孔明裁定 A）。
+    ///
+    /// 默认 `Err("audit backend not configured")`（占位/内存后端 → 既有测试零回归；
+    /// dream 侧 fail-open：append 失败不改 dream 响应、不截断 audit 文件）。
+    /// `OverGraphStoreBackend` 有 `audit: Some(_)` 时委托 [`AuditBackend::append`]。
+    fn audit_append(
+        &self,
+        _ops: &[shm_governance::audit::AuditOperation],
+        _stats: &shm_governance::audit::BlockStats,
+    ) -> Result<String, String> {
+        Err("audit backend not configured".to_string())
     }
 }
 

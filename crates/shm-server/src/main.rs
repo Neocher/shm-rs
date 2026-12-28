@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shm_http::{
-    DreamShared, EmptyDreamDataSource, HttpEmbed, OverGraphRetrievalBackend, OverGraphStoreBackend,
-    OverGraphWriterBackend, WriterOptions,
+    AuditBackend, AuditChainFile, DreamDataSource, DreamShared, EvidenceFile,
+    FileDreamCandidateStore, HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend,
+    OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions,
 };
 use shm_server::config::{
     Config, parse_embed_endpoint, process_env, process_env_with_dev_mode, resolve_data_dir,
@@ -56,6 +57,17 @@ fn run() -> Result<(), String> {
     // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
     let store = OverGraphStore::open_locked(&db_path)
         .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    // R8W-3：dream 真实数据源（`store.clone()` 共享 DatabaseEngine 句柄；原实例仍持 flock）。
+    let dream_source: Arc<dyn DreamDataSource> =
+        Arc::new(OverGraphDreamDataSource::new(store.clone()));
+    let scheduler_dream_store = store.clone();
+    // R8W-3：文件侧车（全部由 data_dir 派生）——audit / evidence / dream_candidates。
+    let audit: Arc<dyn AuditBackend> =
+        Arc::new(AuditChainFile::new(data_dir.join("audit_chain.json")));
+    let candidates: Box<dyn shm_http::DreamCandidateStore> = Box::new(
+        FileDreamCandidateStore::new(data_dir.join("dream_candidates")),
+    );
+    let evidence = EvidenceFile::new(data_dir.join("evidence_tracker.json")).load_stats();
     // R8W-2：SHM_EMBED_URL → 一个无状态 HttpEmbed，clone 进 writer 与 retrieval
     // （clone 共享；非每请求重建、非可变共享态）。
     let embed = HttpEmbed::new(parse_embed_endpoint(
@@ -69,7 +81,7 @@ fn run() -> Result<(), String> {
         },
     );
     let shared_store = writer.store();
-    let store_backend = OverGraphStoreBackend::new(Rc::clone(&shared_store));
+    let store_backend = OverGraphStoreBackend::with_audit(Rc::clone(&shared_store), audit);
     let retrieval = OverGraphRetrievalBackend::new(Rc::clone(&shared_store), Box::new(embed));
 
     let server = Server::bind(&api.host, api.port)
@@ -94,24 +106,29 @@ fn run() -> Result<(), String> {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     // R6：共享 dream 快照（调度线程写 ↔ AppContext `/health` 读）。
-    let shared = DreamShared::new(scheduler::system_now());
+    // R8W-3：共享 dream 数据源（`OverGraphDreamDataSource` 替换 `EmptyDreamDataSource`）。
+    let shared = DreamShared::new(scheduler::system_now()).with_source(Arc::clone(&dream_source));
     let now_fn: scheduler::NowFn = Arc::new(scheduler::system_now);
     let scheduler_handle = spawn_scheduler(
         shared.clone(),
         dream_cfg,
         SCHEDULER_TICK,
         now_fn,
-        Box::new(PipelineDreamRunner::new(Box::new(EmptyDreamDataSource))),
+        Box::new(PipelineDreamRunner::new(Box::new(
+            OverGraphDreamDataSource::new(scheduler_dream_store),
+        ))),
     );
 
     let env = process_env_with_dev_mode();
     let http_cfg = shm_server::http::build_http_config(&env);
-    let ctx = shm_server::http::build_context_with_backends(
+    let ctx = shm_server::http::build_context_with_sidecars(
         &http_cfg,
         Box::new(store_backend),
         Box::new(writer),
         Box::new(retrieval),
         shared.clone(),
+        candidates,
+        evidence,
     );
     // 退出钩子：accept 循环结束后恰好调用一次（`server.rs` 保证）→ flush（memtable → 新 segment）
     // + close（落盘 + db=None）；SIGTERM/SIGINT 下 flush+close 恰一次。
