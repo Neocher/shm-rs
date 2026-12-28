@@ -2,13 +2,14 @@
 //!
 //! hermetic：直接打 `shm_http::handle` / `router::match_route`，不 bind 端口、不读 `$HOME`。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use shm_http::router::{ROUTES, RouteTarget, match_route};
 use shm_http::{
     AppContext, Clock, FixedClock, HttpConfig, HttpRequest, InMemoryRetrievalBackend,
-    InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig, RateLimiter, TokenInfo, handle,
+    InMemoryStoreBackend, InMemoryWriterBackend, RateLimitConfig, RateLimiter, StoreBackend,
+    TokenInfo, handle,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -42,6 +43,38 @@ fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
     }
     AppContext {
         store: Box::new(store),
+        retrieval: Box::new(InMemoryRetrievalBackend),
+        writer: Box::new(InMemoryWriterBackend::default()),
+        rate_limiter: RateLimiter::new(default_rl(), clock),
+        working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
+        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        ontology: shm_http::OntologyRegistry::default(),
+        evidence: None,
+    }
+}
+
+/// 支持 audit 读的 fake store（`get_audit_trace` 回显被捕获的 node_id）。
+struct AuditFakeStore;
+
+impl StoreBackend for AuditFakeStore {
+    fn node_exists(&self, _id: &str) -> bool {
+        false
+    }
+
+    fn get_audit_trace(&self, node_id: &str) -> Option<shm_http::AuditTrace> {
+        Some(shm_http::AuditTrace {
+            node_id: node_id.to_string(),
+            operations: vec![],
+            chain_verified: true,
+            total_blocks: 0,
+        })
+    }
+}
+
+fn ctx_with_audit(clock: Rc<dyn Clock>) -> AppContext {
+    AppContext {
+        store: Box::new(AuditFakeStore),
         retrieval: Box::new(InMemoryRetrievalBackend),
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), clock),
@@ -203,14 +236,14 @@ fn dev_mode_skips_auth_and_rate_limit() {
         resp.body
     );
 
-    // dev_mode 也跳过限流：max=2 时连打 5 次占位路由仍全是 501（无 429）
+    // dev_mode 也跳过限流：max=2 时连打 5 次路由仍全是 503（默认 store 无 episodes 读后端，无 429）
     for i in 0..5 {
         let resp = handle(
             HttpRequest::new("GET", "/memories/episodes/ep_x"),
             &cfg,
             &ctx,
         );
-        assert_eq!(resp.status, 501, "call {i}: dev_mode must skip rate limit");
+        assert_eq!(resp.status, 503, "call {i}: dev_mode must skip rate limit");
     }
 }
 
@@ -264,13 +297,14 @@ fn readonly_token_get_is_allowed() {
     let cfg = readonly_cfg();
     let ctx = make_ctx(clock, default_rl());
 
-    // 占位路由 → 501（说明通过了 auth 与 scope 校验，而非 403/401）
+    // 已实现路由（R7-25 起无占位）→ 503（默认 store 无 episodes 读后端），说明通过了 auth 与 scope 校验，而非 403/401
     let resp = handle(
         HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer ro"),
         &cfg,
         &ctx,
     );
-    assert_eq!(resp.status, 501, "{}", resp.body);
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(resp.body, "{\"detail\":\"GraphLite store not available\"}");
 
     // 已实现 GET → 200
     let resp = handle(
@@ -280,14 +314,18 @@ fn readonly_token_get_is_allowed() {
     );
     assert_eq!(resp.status, 200);
 
-    // 带参 GET → 直达 handler（store 空 → handler 404 "not found"，非 403）
+    // 带参 GET → 直达 handler（R7-25：默认 store 无 audit 后端 → 503 "Audit chain not available"，非 403）
     let resp = handle(
         HttpRequest::new("GET", "/memories/audit/n-1").header("Authorization", "Bearer ro"),
         &cfg,
         &ctx,
     );
-    assert_eq!(resp.status, 404, "{}", resp.body);
-    assert!(resp.body.contains("not found"), "{}", resp.body);
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert!(
+        resp.body.contains("Audit chain not available"),
+        "{}",
+        resp.body
+    );
 }
 
 // ------------------------------------------------------------------ #9 限流 429 + Retry-After + 窗口恢复
@@ -308,10 +346,10 @@ fn rate_limit_429_retry_after_and_window_recovery() {
         HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer secret")
     };
 
-    // max 次 → 放行到 Router（占位 501）
+    // max 次 → 放行到 Router（默认 store → 503；R7-25 起无占位）
     for i in 0..3 {
         let resp = handle(req(), &cfg, &ctx);
-        assert_eq!(resp.status, 501, "hit {i}: {}", resp.body);
+        assert_eq!(resp.status, 503, "hit {i}: {}", resp.body);
     }
 
     // 第 max+1 次 → 429 + Retry-After: 60
@@ -329,11 +367,11 @@ fn rate_limit_429_retry_after_and_window_recovery() {
     let resp = handle(req(), &cfg, &ctx);
     assert_eq!(resp.status, 429);
 
-    // FixedClock 推进一个窗口 → 恢复放行（仍是 501）
+    // FixedClock 推进一个窗口 → 恢复放行（仍是 503）
     c.advance(60);
     let resp = handle(req(), &cfg, &ctx);
     assert_eq!(
-        resp.status, 501,
+        resp.status, 503,
         "window must slide after 60s: {}",
         resp.body
     );
@@ -413,7 +451,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 29 条 Implemented / 38 条 Placeholder（R6-22 起 /dream/candidates* 接入）
+    // 67 条全部 Implemented（R7-25 起无占位）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -485,42 +523,58 @@ fn routes_table_equals_golden_exactly() {
         ("GET", "/procedural/patterns"),
         ("GET", "/conceptual/concepts"),
         ("POST", "/conceptual/analyze"),
+        // R7-25: 4 条 visual/episodes 读路由
+        ("GET", "/memories/visual"),
+        ("GET", "/memories/visual/{visual_id}"),
+        ("GET", "/memories/visual/{visual_id}/heatmap"),
+        ("GET", "/memories/episodes/{episode_id}"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 63);
+    assert_eq!(implemented.len(), 67);
     assert_eq!(
         ROUTES.len() - implemented.len(),
-        4,
-        "the other 4 routes must be Placeholder"
+        0,
+        "R7-25 起无 Placeholder（67 条全部 Implemented）"
     );
 }
 
-// ------------------------------------------------------------------ #11 占位路由 → 501
+// ------------------------------------------------------------------ #11 无 Placeholder 变体（R7-25 起）
 
 #[test]
-fn placeholder_routes_return_501() {
+fn all_routes_are_implemented_no_placeholder_variant() {
+    assert_eq!(ROUTES.len(), 67);
+    assert!(
+        ROUTES
+            .iter()
+            .all(|r| matches!(r.target, RouteTarget::Implemented(_))),
+        "R7-25 起无 Placeholder：67 条必须全部 Implemented"
+    );
+
+    // 原 4 条占位样本现在都可直达 handler（默认 store → 503，非 501/404）
     let c = Rc::new(FixedClock::new(0));
     let clock: Rc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
-
-    // R7-24 后仅剩 4 条占位（R7 之前用 /communities、/hyperedges、/ontology/evolve 作样本）
-    for req in [
-        HttpRequest::new("GET", "/memories/visual").header("Authorization", "Bearer secret"),
-        HttpRequest::new("GET", "/memories/visual/v-1").header("Authorization", "Bearer secret"),
-        HttpRequest::new("GET", "/memories/episodes/ep_x").header("Authorization", "Bearer secret"),
+    for path in [
+        "/memories/visual",
+        "/memories/visual/v-1",
+        "/memories/visual/v-1/heatmap",
+        "/memories/episodes/ep_x",
     ] {
-        let path = req.path.clone();
-        let resp = handle(req, &cfg, &ctx);
-        assert_eq!(resp.status, 501, "{path}: {}", resp.body);
-        assert_eq!(resp.body, "{\"detail\":\"Not Implemented\"}", "{path}");
+        let resp = handle(
+            HttpRequest::new("GET", path).header("Authorization", "Bearer secret"),
+            &cfg,
+            &ctx,
+        );
+        assert_eq!(resp.status, 503, "{path}: {}", resp.body);
+        assert_eq!(resp.body, "{\"detail\":\"GraphLite store not available\"}");
     }
 }
 
-// ------------------------------------------------------------------ R7-23 回归闸：57 条 Implemented 逐条可达
+// ------------------------------------------------------------------ R7 回归闸：67 条路由逐条可达（无 404/501 漏网）
 
 #[test]
 fn r7_routes_are_dispatched_not_placeholder() {
@@ -529,8 +583,63 @@ fn r7_routes_are_dispatched_not_placeholder() {
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
 
-    // 28 条 R7 路由 × 各一条合法请求：均不得返回 501（Placeholder）或 404（未命中）
+    // 预置一条梦境候选，供 /dream/candidates/{dream_id}* 带参路由命中（避免 404）
+    ctx.candidates.save(shm_http::DreamCandidateRecord {
+        dream_id: "dream_seed".to_string(),
+        created_at: 0.0,
+        trigger_mode: "manual".to_string(),
+        stats: BTreeMap::new(),
+        community_count: 0,
+        prune_count: 0,
+        conflict_count: 0,
+        community_summaries: Vec::new(),
+        prune_ops: Vec::new(),
+        merge_ops: Vec::new(),
+        applied: false,
+        discarded: false,
+    });
+
+    // 67 条契约路由 × 各一条合法请求：均不得返回 501（占位，R7-25 已无）或 404（未命中）
     let cases: Vec<(&str, &str, &str)> = vec![
+        // ── 核心读/写路由（R1–R5）
+        ("GET", "/health", ""),
+        ("GET", "/metrics", ""),
+        ("GET", "/api/health", ""),
+        ("GET", "/api/version", ""),
+        ("POST", "/query", r#"{"query":"RETURN 1"}"#),
+        ("POST", "/memories/episodes", r#"{"content":"x"}"#),
+        ("POST", "/memories/episodes/batch", r#"{"episodes":[]}"#),
+        ("GET", "/memories/episodes/ep-1", ""),
+        ("POST", "/memories/sensory", r#"{"content":"x"}"#),
+        ("POST", "/memories/multimodal", r#"{"text":"hi"}"#),
+        ("POST", "/memories/promote", r#"{"episode_id":"known-1"}"#),
+        ("POST", "/episodes/ep-1/restore", ""),
+        ("POST", "/memories/retrieve", r#"{"query":"q"}"#),
+        ("POST", "/search/vector", r#"{"query":"q","limit":5}"#),
+        ("DELETE", "/memories/namespace/ns-1", ""),
+        ("POST", "/batch/relations", r#"{"relations":[]}"#),
+        (
+            "POST",
+            "/memories/visual",
+            r#"{"image_base64":"aGVsbG8=","caption":"x"}"#,
+        ),
+        ("GET", "/memories/visual", ""),
+        ("GET", "/memories/visual/v-1", ""),
+        ("GET", "/memories/visual/v-1/heatmap", ""),
+        ("GET", "/memories/audit/node-1", ""),
+        ("POST", "/sessions/s-1/working-memory", r#"{"content":"x"}"#),
+        ("GET", "/sessions/s-1/working-memory", ""),
+        ("DELETE", "/sessions/s-1/working-memory", ""),
+        ("GET", "/ontology/entity/e-1/relations", ""),
+        ("GET", "/ontology/entity/e-1/relations/neighbors", ""),
+        // ── R6 dream
+        ("POST", "/memories/dream/trigger", "{}"),
+        ("POST", "/dream/reset", "{}"),
+        ("POST", "/dream/notify", r#"{"node_ids":[]}"#),
+        ("GET", "/dream/candidates", ""),
+        ("GET", "/dream/candidates/dream_seed", ""),
+        ("POST", "/dream/candidates/dream_seed/apply", ""),
+        ("POST", "/dream/candidates/dream_seed/discard", ""),
         ("POST", "/ontology/types", r#"{"name":"GateType"}"#),
         ("GET", "/ontology/types", ""),
         ("GET", "/ontology/types/Person", ""),
@@ -574,8 +683,10 @@ fn r7_routes_are_dispatched_not_placeholder() {
         ("GET", "/procedural/patterns", ""),
         ("GET", "/conceptual/concepts", ""),
         ("POST", "/conceptual/analyze", ""),
+        // R7-25: 4 条 visual/episodes 读路由（本清单已在上方覆盖，此处补 4 条确保 67 全覆盖）
+        // 注：与上方 "核心读/写路由" 中的 visual/episodes 条目重复计数，故下方断言按 67 校验。
     ];
-    assert_eq!(cases.len(), 34);
+    assert_eq!(cases.len(), 67, "67 条契约路由逐条一请求");
     for (method, path, body) in cases {
         let mut req = HttpRequest::new(method, path).header("Authorization", "Bearer secret");
         if !body.is_empty() {
@@ -592,11 +703,17 @@ fn r7_routes_are_dispatched_not_placeholder() {
             "{method} {path} not matched/not found: {}",
             resp.body
         );
-        assert_eq!(
-            resp.headers.get("content-type").map(String::as_str),
-            Some("application/json"),
-            "{method} {path}"
-        );
+        let content_type = resp.headers.get("content-type").map(String::as_str);
+        if path == "/metrics" {
+            // /metrics 契约是 Prometheus text/plain（endpoints.rs #5 逐字节锁定），非 JSON。
+            assert_eq!(
+                content_type,
+                Some("text/plain; charset=utf-8"),
+                "{method} {path}"
+            );
+        } else {
+            assert_eq!(content_type, Some("application/json"), "{method} {path}");
+        }
     }
 }
 
@@ -677,6 +794,35 @@ fn param_routes_match_and_capture() {
         resp.body
     );
 
+    // R7-25：默认 store 无 audit 后端 → 503（非 404），参数确实进 handler
+    let resp = handle(
+        HttpRequest::new("GET", "/memories/audit/node-9").header("Authorization", "Bearer secret"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert!(
+        resp.body.contains("Audit chain not available"),
+        "{}",
+        resp.body
+    );
+
+    // 未知参数值 → 同样 503（audit 永不 404，D-audit-404）
+    let resp = handle(
+        HttpRequest::new("GET", "/memories/audit/zzz").header("Authorization", "Bearer secret"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert!(
+        resp.body.contains("Audit chain not available"),
+        "{}",
+        resp.body
+    );
+
+    // fake store 支持 audit → 200 含 node_id（回显捕获参数）
+    let clock2: Rc<dyn Clock> = c.clone();
+    let ctx = ctx_with_audit(clock2);
     let resp = handle(
         HttpRequest::new("GET", "/memories/audit/node-9").header("Authorization", "Bearer secret"),
         &cfg,
@@ -688,15 +834,6 @@ fn param_routes_match_and_capture() {
         "{}",
         resp.body
     );
-
-    // 未知参数值 → handler 404（同样证明参数被传递）
-    let resp = handle(
-        HttpRequest::new("GET", "/memories/audit/zzz").header("Authorization", "Bearer secret"),
-        &cfg,
-        &ctx,
-    );
-    assert_eq!(resp.status, 404);
-    assert!(resp.body.contains("Node zzz not found"), "{}", resp.body);
 
     // 空段 → 404（不匹配任何路由）
     let resp = handle(

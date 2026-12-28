@@ -117,8 +117,7 @@ fn auth_tokens_env_injection() {
 
 #[test]
 fn dev_mode_env_bypasses_auth_in_handle() {
-    // DEV_MODE=TRUE → 无 token 直达 Router（占位 501 而非 401）
-    // R7-24 后 /evidence/stats 已实现，改用仍占位的 /memories/episodes/ep_x 作样本。
+    // DEV_MODE=TRUE → 无 token 直达 Router（R7-25 起无占位：episodes/{id} 已实现，默认 store → 503 而非 401）
     let cfg = build_http_config(&env_of(&[("DEV_MODE", "TRUE")]));
     let ctx = build_context(&cfg);
     let resp = shm_http::handle(
@@ -126,7 +125,8 @@ fn dev_mode_env_bypasses_auth_in_handle() {
         &cfg,
         &ctx,
     );
-    assert_eq!(resp.status, 501, "dev_mode must bypass auth: {}", resp.body);
+    assert_eq!(resp.status, 503, "dev_mode must bypass auth: {}", resp.body);
+    assert_eq!(resp.body, "{\"detail\":\"GraphLite store not available\"}");
 
     // 无 DEV_MODE → 401
     let cfg = build_http_config(&BTreeMap::new());
@@ -358,17 +358,17 @@ fn full_chain_over_port_zero_loopback() {
         "content-length must match body: {head:?}"
     );
 
-    // 3) admin token + 占位路由 → 501（R7-24 后 /evidence/stats 已实现，改用仍占位的 /memories/episodes/ep_x）
+    // 3) admin token + 已实现路由（R7-25 起无占位：episodes/{id} → 默认 store 503，证明 token 过 auth 进 Router）
     let resp = roundtrip(
         addr,
         "GET /memories/episodes/ep_x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
     );
     assert!(
-        resp.starts_with("HTTP/1.1 501 Not Implemented\r\n"),
+        resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
         "{resp:?}"
     );
     assert!(
-        resp.contains("{\"detail\":\"Not Implemented\"}"),
+        resp.contains("{\"detail\":\"GraphLite store not available\"}"),
         "{resp:?}"
     );
 

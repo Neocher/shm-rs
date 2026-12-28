@@ -224,12 +224,12 @@
     "request_fields": [],
     "response_fields": [
       "node_id",
-      "chain",
-      "blocks"
+      "operations",
+      "chain_verified",
+      "total_blocks"
     ],
     "status_codes": [
       200,
-      404,
       503
     ],
     "error_bodies": [

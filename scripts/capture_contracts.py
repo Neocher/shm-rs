@@ -114,11 +114,14 @@ CORE_CONTRACTS: list[dict] = [
         "live_captured": False,
     },
     {
+        # 2026-12-28 由孔明批准按 Python AuditTrace 修正（api/models.py:306-312；
+        # 原 ["node_id","chain","blocks"] + 404 是早期 Rust 占位的 M0-01 手写错误）。
         "method": "GET", "path": "/memories/audit/{node_id}",
         "summary": "查询节点溯源链",
         "request_fields": [],
-        "response_fields": ["node_id", "chain", "blocks"],
-        "status_codes": [200, 404, 503],
+        "response_fields": ["node_id", "operations", "chain_verified",
+                            "total_blocks"],
+        "status_codes": [200, 503],
         "error_bodies": ["{\"error\"}", "{\"detail\"}"],
         "live_captured": False,
     },
