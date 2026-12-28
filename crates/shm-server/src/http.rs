@@ -360,8 +360,13 @@ impl Clock for SystemClock {
     }
 }
 
-/// 构造 `AppContext`（占位 backend + 配置限流器 + 真时钟）。
+/// 构造 `AppContext`（占位 backend + 配置限流器 + 真时钟 + 默认 dream 快照）。
 pub fn build_context(cfg: &HttpConfig) -> AppContext {
+    build_context_with_dream(cfg, shm_http::DreamShared::default())
+}
+
+/// 构造 `AppContext` 并注入共享 dream 快照（R6：与后台调度线程共用同一实例，`/health` 读它）。
+pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) -> AppContext {
     let clock: Rc<dyn Clock> = Rc::new(SystemClock);
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
@@ -369,6 +374,7 @@ pub fn build_context(cfg: &HttpConfig) -> AppContext {
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(cfg.rate_limit, clock),
         working_memory: shm_http::WorkingMemory::new(),
+        dream,
     }
 }
 

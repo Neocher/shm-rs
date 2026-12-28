@@ -104,6 +104,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(rl, clock),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     }
 }
 

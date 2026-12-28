@@ -483,19 +483,28 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
 /// 后端 → 三个 `community_metrics.*` 键按「有值才录」省略（P2=A，与 live 实况一致）。
 /// `graph_connected` / `faiss_loaded` 仍为占位 `true`（既有 12 契约类型/live 形状锁定，P3）；
 /// 真实值接入归 R4–R7。`stats.version` / `stats.version_name` 取自 [`VERSION`] / [`VERSION_NAME`]。
+///
+/// R6：四个 dream 键读共享快照 `ctx.dream`（scheduler 线程写）：`dream_scheduler_running`
+/// = `scheduler.is_running`；`last_dream_time` 未跑过 `null` / 跑过数字（f64）；
+/// `dream_run_count` u64；`write_queue` 恒 `{}`（无写队列，D4）。
 pub fn health(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let now = ctx.now() as f64;
+    let snap = ctx.dream.snapshot();
+    let last_dream_time = match snap.last_dream_time {
+        Some(t) if t.is_finite() => format!("{t}"),
+        _ => "null".to_string(),
+    };
     let body = format!(
         concat!(
             "{{\"status\":\"ok\",\"graph_connected\":true,\"faiss_loaded\":true,",
-            "\"dream_scheduler_running\":false,\"timestamp\":{},",
+            "\"dream_scheduler_running\":{},\"timestamp\":{},",
             "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":0.0,",
             "\"vector_index_size\":0,\"faiss_index_size\":0,\"chain_verified\":true,",
-            "\"node_count\":0,\"hyperedge_count\":0,\"last_dream_time\":null,\"dream_run_count\":0,",
+            "\"node_count\":0,\"hyperedge_count\":0,\"last_dream_time\":{},\"dream_run_count\":{},",
             "\"circuit_breaker\":{{\"state\":\"not_configured\"}},",
             "\"memory\":{{\"memory_status\":\"unknown\"}},\"write_queue\":{{}}}}}}"
         ),
-        now, VERSION, VERSION_NAME
+        snap.running, now, VERSION, VERSION_NAME, last_dream_time, snap.run_count
     );
     HttpResponse::json(200, body)
 }

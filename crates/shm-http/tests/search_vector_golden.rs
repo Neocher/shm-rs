@@ -64,6 +64,7 @@ fn make_ctx(
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(rl, clock),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     }
 }
 
@@ -191,6 +192,7 @@ fn http_search_vector_matches_golden() {
             writer: Box::new(InMemoryWriterBackend::default()),
             rate_limiter: RateLimiter::new(default_rl(), clock),
             working_memory: shm_http::WorkingMemory::new(),
+            dream: shm_http::DreamShared::default(),
         };
         let req = authed(
             "/search/vector",

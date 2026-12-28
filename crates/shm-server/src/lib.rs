@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod http;
+pub mod scheduler;
 pub mod server;
 pub mod signal;
 

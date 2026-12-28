@@ -44,6 +44,7 @@ fn call(body: &Value) -> (u16, String) {
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(default_rl(), clock),
         working_memory: shm_http::WorkingMemory::new(),
+        dream: shm_http::DreamShared::default(),
     };
     let req = HttpRequest::new("POST", "/query")
         .json(&body.to_string())
