@@ -13,7 +13,9 @@ pub mod error;
 pub mod store;
 pub mod tx;
 pub mod value;
+pub mod writer;
 
 pub use error::OverGraphError;
-pub use store::OverGraphStore;
+pub use store::{DENSE_DIM, OverGraphStore};
 pub use tx::OverGraphTx;
+pub use writer::StoreWriter;

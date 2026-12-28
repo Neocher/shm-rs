@@ -186,6 +186,7 @@ impl PipelineStep for WriteQueueStep {
                 label: NodeLabel::EpisodeNode,
                 key: ctx.episode_id.clone(),
                 props: Props::new(),
+                dense_vector: None,
             },
         };
         // 入队（满 → 503；closed/timeout → Store）。

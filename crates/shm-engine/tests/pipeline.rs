@@ -43,6 +43,7 @@ fn ep_query(key: &str) -> Query {
         label: NodeLabel::EpisodeNode,
         key: key.to_string(),
         props: Props::new(),
+        dense_vector: None,
     }
 }
 

@@ -57,7 +57,21 @@ impl Transaction for OverGraphTx {
             .ok_or_else(|| TxError::Commit("transaction already consumed".to_string()))?;
         for (idx, op) in self.staged.iter().enumerate() {
             match op {
-                Query::UpsertNode { label, key, props } => {
+                Query::UpsertNode {
+                    label,
+                    key,
+                    props,
+                    dense_vector,
+                } => {
+                    // 事务内向量写：与 store 路径同口径校验（不静默丢弃）。
+                    if let Some(vec) = dense_vector
+                        && (vec.len() != crate::store::DENSE_DIM
+                            || !vec.iter().all(|x| x.is_finite()))
+                    {
+                        return Err(TxError::Commit(
+                            "invalid dense_vector (dimension != 512 or non-finite)".to_string(),
+                        ));
+                    }
                     let alias = format!("n{idx}");
                     txn.upsert_node_as(
                         &alias,
@@ -65,6 +79,7 @@ impl Transaction for OverGraphTx {
                         key,
                         UpsertNodeOptions {
                             props: props_to_overgraph(props),
+                            dense_vector: dense_vector.clone(),
                             ..Default::default()
                         },
                     )

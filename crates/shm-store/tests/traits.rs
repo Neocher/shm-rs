@@ -25,7 +25,9 @@ struct Shared(Arc<Mutex<Inner>>);
 
 fn apply(inner: &mut Inner, q: &Query) -> Result<(), StoreError> {
     match q {
-        Query::UpsertNode { label, key, props } => {
+        Query::UpsertNode {
+            label, key, props, ..
+        } => {
             inner.nodes.insert((*label, key.clone()), props.clone());
             Ok(())
         }
@@ -243,6 +245,7 @@ fn write_op(key: &str) -> WriteOp {
             label: NodeLabel::EpisodeNode,
             key: key.to_string(),
             props: props(0),
+            dense_vector: None,
         },
     }
 }
@@ -280,6 +283,7 @@ fn tx_atomicity_commit_and_rollback() {
                 label: NodeLabel::EpisodeNode,
                 key: format!("e{i}"),
                 props: props(i),
+                dense_vector: None,
             })
             .collect();
         tx.stage(ops).unwrap();
@@ -296,6 +300,7 @@ fn tx_atomicity_commit_and_rollback() {
             label: NodeLabel::EpisodeNode,
             key: "x".to_string(),
             props: props(1),
+            dense_vector: None,
         }])
         .unwrap();
         tx.rollback().unwrap();
@@ -313,6 +318,7 @@ fn typed_query_crud_roundtrip() {
             label: NodeLabel::EntityNode,
             key: "ent1".to_string(),
             props: props(42),
+            dense_vector: None,
         })
         .unwrap();
     match store
@@ -337,6 +343,7 @@ fn typed_query_crud_roundtrip() {
             label: NodeLabel::EpisodeNode,
             key: "ep1".to_string(),
             props: props(1),
+            dense_vector: None,
         })
         .unwrap();
     assert_eq!(
@@ -495,6 +502,7 @@ fn random_crud_invariants() {
                         label,
                         key: key.clone(),
                         props: p.clone(),
+                        dense_vector: None,
                     })
                     .unwrap();
                 model.insert((label, key), p);
@@ -536,13 +544,17 @@ fn random_crud_invariants() {
                         label: kl,
                         key: kk.clone(),
                         props: pp.clone(),
+                        dense_vector: None,
                     });
                 }
                 tx.stage(staged.clone()).unwrap();
                 if rng.below(2) == 0 {
                     tx.commit().unwrap();
                     for q in staged {
-                        if let Query::UpsertNode { label, key, props } = q {
+                        if let Query::UpsertNode {
+                            label, key, props, ..
+                        } = q
+                        {
                             model.insert((label, key), props);
                         }
                     }
