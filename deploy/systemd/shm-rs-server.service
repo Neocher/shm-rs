@@ -1,0 +1,17 @@
+[Unit]
+Description=SHM-RS server (Rust rewrite of SHM memory service, HTTP :8000)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/user/shm-rs/target/release/shm-server
+WorkingDirectory=/home/user/self-evolving-hypergraph-memory
+Environment=DEV_MODE=true
+Environment=SHM_API__HOST=127.0.0.1
+Environment=SHM_API__PORT=8000
+Environment=SHM_EMBEDDING__DEVICE=cuda
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
