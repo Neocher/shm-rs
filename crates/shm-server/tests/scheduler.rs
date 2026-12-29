@@ -3,7 +3,6 @@
 //! hermetic：全程 `ManualClock`（`AtomicU64` 存 `f64::to_bits`，无 Cell）驱动，不真
 //! sleep 300/600；线程测试 tick = 2ms 且断言 `stop_and_join` 有界（< 1s）。
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -47,7 +46,7 @@ impl ManualClock {
 }
 
 fn ctx_with_dream(dream: DreamShared) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(1000));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1000));
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -83,7 +82,7 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 // ── #1 初始 health() 默认值 ────────────────────────────────────────────────
 #[test]
 fn initial_health_shows_defaults() {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(1000));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1000));
     let ctx = test_context(clock);
     let resp = handle(
         HttpRequest::new("GET", "/health"),

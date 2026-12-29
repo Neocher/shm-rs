@@ -2,7 +2,6 @@
 //!
 //! hermetic：构造 `HttpRequest` 直调 `handle()`，无 store。真值按 Python 现跑结果。
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -22,9 +21,9 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn default_clock() -> (Rc<FixedClock>, Rc<dyn Clock>) {
-    let c = Rc::new(FixedClock::new(0));
-    let d: Rc<dyn Clock> = c.clone();
+fn default_clock() -> (Arc<FixedClock>, Arc<dyn Clock>) {
+    let c = Arc::new(FixedClock::new(0));
+    let d: Arc<dyn Clock> = c.clone();
     (c, d)
 }
 

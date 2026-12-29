@@ -4,7 +4,6 @@
 //! hermetic：不 bind 端口、不读 `$HOME`、不联网；直接 `handle()` + 注入 `FixedClock`。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -14,13 +13,13 @@ use shm_http::{
     VERSION_NAME, handle,
 };
 
-fn default_clock() -> (Rc<FixedClock>, Rc<dyn Clock>) {
-    let c = Rc::new(FixedClock::new(0));
-    let d: Rc<dyn Clock> = c.clone();
+fn default_clock() -> (Arc<FixedClock>, Arc<dyn Clock>) {
+    let c = Arc::new(FixedClock::new(0));
+    let d: Arc<dyn Clock> = c.clone();
     (c, d)
 }
 
-fn make_ctx(clock: Rc<dyn Clock>) -> AppContext {
+fn make_ctx(clock: Arc<dyn Clock>) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),

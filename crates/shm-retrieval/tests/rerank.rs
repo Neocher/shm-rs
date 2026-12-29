@@ -15,23 +15,24 @@ fn item(id: &str, score: f64) -> FusedItem {
 
 /// 记录收到的候选数与 query 的重排器（结构测试用，非模型）。
 struct RecordingReranker {
-    received: std::cell::RefCell<usize>,
+    received: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingReranker {
     fn new() -> Self {
         Self {
-            received: std::cell::RefCell::new(0),
+            received: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     fn received(&self) -> usize {
-        *self.received.borrow()
+        self.received.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
 impl Reranker for RecordingReranker {
     fn rerank(&self, _query: &str, items: Vec<FusedItem>) -> Vec<FusedItem> {
-        *self.received.borrow_mut() = items.len();
+        self.received
+            .store(items.len(), std::sync::atomic::Ordering::SeqCst);
         items
     }
 }

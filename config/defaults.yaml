@@ -171,6 +171,8 @@ api:
   port: 8000                     # 服务监听端口
   log_level: "INFO"              # 日志级别 (DEBUG/INFO/WARNING/ERROR)
   cors_origins: ["*"]            # CORS 允许的源
+  workers: 4                     # R9-6: HTTP worker 线程数（1..=64；越界/非法回退 4）
+  request_queue: 0               # R9-6: 有界连接队列容量（0 = auto workers*256；正数 = 固定容量）
   startup_background_stagger_s: 0.0    # 启动后台任务错峰基准延迟（秒）；0 = 立即执行（默认关闭，可回退）
 
 circuit_breaker:

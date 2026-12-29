@@ -4,11 +4,9 @@
 //! 不联网（`HttpEmbed` 指向已关闭 loopback 端口）；`handle()` 直调 + `serve_with_context`
 //! 随机端口（`bind("127.0.0.1", 0)`）。
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -88,17 +86,17 @@ fn one_hot(i: usize) -> Vec<f32> {
     v
 }
 
-/// 真实三后端上下文（overgraph 共享同一 `Rc<RefCell<OverGraphStore>>`）。
+/// 真实三后端上下文（overgraph 共享同一 `Arc<OverGraphStore>`）。
 fn real_ctx(
     store: OverGraphStore,
     embed: Box<dyn shm_http::Embed>,
     cfg: &HttpConfig,
     dream: DreamShared,
-) -> (Rc<RefCell<OverGraphStore>>, AppContext) {
+) -> (Arc<OverGraphStore>, AppContext) {
     let writer = OverGraphWriterBackend::new(store);
     let shared = writer.store();
-    let store_backend = OverGraphStoreBackend::new(Rc::clone(&shared));
-    let retrieval = OverGraphRetrievalBackend::new(Rc::clone(&shared), embed);
+    let store_backend = OverGraphStoreBackend::new(Arc::clone(&shared));
+    let retrieval = OverGraphRetrievalBackend::new(Arc::clone(&shared), embed);
     let ctx = build_context_with_backends(
         cfg,
         Box::new(store_backend),
@@ -164,7 +162,7 @@ fn t4_http_write_then_get_episode_and_health() {
     assert_eq!(hv["stats"]["hyperedge_count"], 0);
     assert_eq!(hv["stats"]["vector_index_size"], 0);
 
-    let _ = shared.borrow_mut().close();
+    let _ = shared.as_ref().clone().close();
     drop(ctx);
     cleanup(&dir);
 }
@@ -227,7 +225,7 @@ fn t5_t6_http_retrieve_and_search_vector() {
     assert_eq!(results[0]["node_id"], "e0");
     assert_eq!(svv["faiss_id"], 0);
 
-    let _ = shared.borrow_mut().close();
+    let _ = shared.as_ref().clone().close();
     drop(ctx);
     cleanup(&dir);
 }
@@ -286,7 +284,7 @@ fn t6_http_search_vector_sidecar_down_503() {
         ret.body
     );
 
-    let _ = shared.borrow_mut().close();
+    let _ = shared.as_ref().clone().close();
     drop(ctx);
     cleanup(&dir);
 }
@@ -304,9 +302,9 @@ fn t9_flush_close_hook_runs_exactly_once_and_persists() {
 
     let writer = OverGraphWriterBackend::new(store);
     let shared = writer.store();
-    let store_backend = OverGraphStoreBackend::new(Rc::clone(&shared));
+    let store_backend = OverGraphStoreBackend::new(Arc::clone(&shared));
     let retrieval =
-        OverGraphRetrievalBackend::new(Rc::clone(&shared), Box::new(FixedEmbedder::default()));
+        OverGraphRetrievalBackend::new(Arc::clone(&shared), Box::new(FixedEmbedder::default()));
     let ctx = build_context_with_backends(
         &cfg,
         Box::new(store_backend),
@@ -327,10 +325,10 @@ fn t9_flush_close_hook_runs_exactly_once_and_persists() {
 
     let calls = Arc::new(AtomicUsize::new(0));
     let hook = {
-        let shared = Rc::clone(&shared);
+        let shared = Arc::clone(&shared);
         let calls = Arc::clone(&calls);
         Box::new(move || {
-            let mut s = shared.borrow_mut();
+            let mut s = shared.as_ref().clone();
             let _ = s.flush();
             let _ = s.close();
             calls.fetch_add(1, Ordering::SeqCst);
@@ -365,7 +363,7 @@ fn t9_flush_close_hook_runs_exactly_once_and_persists() {
     );
 
     // 关闭后：store 已 close（stats Err），DB 数据落盘可重开读回。
-    assert!(shared.borrow().stats().is_err(), "close 后 store 应不可用");
+    assert!(shared.stats().is_err(), "close 后 store 应不可用");
     let mut reopened = OverGraphStore::connect(&db_path).expect("reopen after flush+close");
     let count = reopened
         .execute(&Query::CountNodes {

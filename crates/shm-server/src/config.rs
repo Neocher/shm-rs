@@ -106,13 +106,20 @@ impl std::error::Error for ConfigError {}
 
 // ------------------------------------------------------------------ ApiConfig
 
-/// `api.*` 四键（`startup_background_stagger_s` 不纳入本任务）。
+/// 默认 API worker 数（R9-6 P2：`api.workers` 默认 4；合法域 `1..=64`，越界/非法回退 4）。
+pub const DEFAULT_API_WORKERS: usize = 4;
+
+/// `api.*` 键（`startup_background_stagger_s` 不纳入本任务；R9-6 新增 `workers`/`request_queue`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
     pub host: String,
     pub port: u16,
     pub log_level: String,
     pub cors_origins: Vec<String>,
+    /// R9-6 P2：HTTP worker 线程数（默认 4，`1..=64`，越界回退 4）。
+    pub workers: usize,
+    /// R9-6 P2：有界连接队列容量（`0` = auto `workers * 256`；正数 = 固定容量）。
+    pub request_queue: usize,
 }
 
 impl Default for ApiConfig {
@@ -125,7 +132,27 @@ impl Default for ApiConfig {
                 "http://127.0.0.1:8000".to_string(),
                 "http://localhost:8000".to_string(),
             ],
+            workers: DEFAULT_API_WORKERS,
+            request_queue: 0,
         }
+    }
+}
+
+/// 解析 worker 数（R9-6 W1/P2）：`"4"→4`；`"0"`/`"65"`/`"-1"`/非整数/`None` → 回退默认 `4`。
+///
+/// 合法域严格 `1..=64`（闭区间）；env `SHM_API__WORKERS` 与测试注入均走本函数。
+pub fn parse_workers(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).and_then(|s| s.parse::<i64>().ok()) {
+        Some(n) if (1..=64).contains(&n) => n as usize,
+        _ => DEFAULT_API_WORKERS,
+    }
+}
+
+/// 解析有界队列容量（R9-6 W1/P2）：正数 → 固定容量；`0`/负数/非整数/`None` → `0`（auto）。
+pub fn parse_request_queue(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).and_then(|s| s.parse::<i64>().ok()) {
+        Some(n) if n > 0 => n as usize,
+        _ => 0,
     }
 }
 
@@ -195,6 +222,18 @@ impl Config {
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();
+        }
+        if let Some(v) = section.get("workers") {
+            out.workers = match v {
+                Value::Int(i) if (1..=64).contains(i) => *i as usize,
+                _ => DEFAULT_API_WORKERS,
+            };
+        }
+        if let Some(v) = section.get("request_queue") {
+            out.request_queue = match v {
+                Value::Int(i) if *i > 0 => *i as usize,
+                _ => 0,
+            };
         }
         Ok(out)
     }

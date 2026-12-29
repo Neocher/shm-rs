@@ -5,10 +5,8 @@
 //! 不联网、不读 `$HOME`、不起 socket（直接 `handle()` + 注入 `FixedClock`）。
 //! overgraph 全局参与者池 + 异步 drop → DB 打开测试用全局 Mutex 串行化。
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -67,7 +65,7 @@ fn admin_cfg() -> HttpConfig {
 }
 
 fn make_ctx(writer: Box<dyn WriterBackend>) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -95,7 +93,7 @@ fn post(path: &str, body: &str) -> HttpRequest {
 }
 
 /// 打开 tmp store + 真实 writer，并返回可读回的共享句柄。
-fn open_backend(name: &str) -> (OverGraphWriterBackend, Rc<RefCell<OverGraphStore>>, PathBuf) {
+fn open_backend(name: &str) -> (OverGraphWriterBackend, Arc<OverGraphStore>, PathBuf) {
     let dir = fresh_dir(name);
     let store = OverGraphStore::open(&dir).expect("open tmp OverGraphStore");
     let writer = OverGraphWriterBackend::new(store);
@@ -103,8 +101,8 @@ fn open_backend(name: &str) -> (OverGraphWriterBackend, Rc<RefCell<OverGraphStor
     (writer, store_handle, dir)
 }
 
-fn get_node(store: &Rc<RefCell<OverGraphStore>>, id: &str) -> Option<Props> {
-    let mut s = store.borrow_mut();
+fn get_node(store: &Arc<OverGraphStore>, id: &str) -> Option<Props> {
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::GetNode {
             label: NodeLabel::EpisodeNode,
@@ -118,8 +116,8 @@ fn get_node(store: &Rc<RefCell<OverGraphStore>>, id: &str) -> Option<Props> {
     }
 }
 
-fn node_count(store: &Rc<RefCell<OverGraphStore>>) -> usize {
-    let mut s = store.borrow_mut();
+fn node_count(store: &Arc<OverGraphStore>) -> usize {
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::CountNodes {
             label: Some(NodeLabel::EpisodeNode),
@@ -331,7 +329,7 @@ fn defense_block_403() {
 fn store_closed_503() {
     let _g = db_guard();
     let (writer, store, dir) = open_backend("store_503");
-    store.borrow_mut().close().expect("close tmp store");
+    store.as_ref().clone().close().expect("close tmp store");
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer));
 
@@ -752,8 +750,8 @@ fn writer_with_base(store: OverGraphStore, base: &str) -> OverGraphWriterBackend
 /// 关闭当前 store 并重新打开同一目录（模拟进程重启：fresh store + fresh writer）。
 ///
 /// `close()` 同步落盘并释放会话 → 立即 reopen 可行（同 `close_reopen_persists`）。
-fn close_and_reopen(store: &Rc<RefCell<OverGraphStore>>, dir: &Path) -> OverGraphStore {
-    store.borrow_mut().close().expect("close tmp store");
+fn close_and_reopen(store: &Arc<OverGraphStore>, dir: &Path) -> OverGraphStore {
+    store.as_ref().clone().close().expect("close tmp store");
     OverGraphStore::open(dir).expect("reopen same dir after close")
 }
 

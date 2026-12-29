@@ -1,40 +1,43 @@
 //! 认证 / 限流 / 大小限制 三层纯函数中间件（可注入时钟，零真实时间 → 无 flaky）。
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 
 /// 可注入时钟（秒级单调，`FixedClock` 测试用）。
-pub trait Clock: std::fmt::Debug {
+pub trait Clock: std::fmt::Debug + Send + Sync {
     fn now(&self) -> u64;
 }
 
-/// 固定时钟（内部 `Cell`，`&self` 可推进）。
+/// 固定时钟（`AtomicU64`，`&self` 可推进、跨线程安全；`set`/`advance` 语义不变）。
 #[derive(Debug)]
 pub struct FixedClock {
-    t: Cell<u64>,
+    t: AtomicU64,
 }
 
 impl FixedClock {
     pub fn new(t: u64) -> Self {
-        Self { t: Cell::new(t) }
+        Self {
+            t: AtomicU64::new(t),
+        }
     }
 
     pub fn set(&self, t: u64) {
-        self.t.set(t);
+        self.t.store(t, Ordering::SeqCst);
     }
 
     pub fn advance(&self, d: u64) {
-        self.t.set(self.t.get() + d);
+        self.t
+            .store(self.t.load(Ordering::SeqCst) + d, Ordering::SeqCst);
     }
 }
 
 impl Clock for FixedClock {
     fn now(&self) -> u64 {
-        self.t.get()
+        self.t.load(Ordering::SeqCst)
     }
 }
 
@@ -89,20 +92,20 @@ impl Default for BodySizeLimit {
     }
 }
 
-/// 滑动窗口限流器（内部可变状态，`check` 记录命中时间戳）。
+/// 滑动窗口限流器（`Mutex` 内部可变状态，`check` 记录命中时间戳；跨线程一致，R9-6 W9）。
 #[derive(Debug)]
 pub struct RateLimiter {
     config: RateLimitConfig,
-    clock: Rc<dyn Clock>,
-    hits: RefCell<BTreeMap<String, VecDeque<u64>>>,
+    clock: Arc<dyn Clock>,
+    hits: Mutex<BTreeMap<String, VecDeque<u64>>>,
 }
 
 impl RateLimiter {
-    pub fn new(config: RateLimitConfig, clock: Rc<dyn Clock>) -> Self {
+    pub fn new(config: RateLimitConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             config,
             clock,
-            hits: RefCell::new(BTreeMap::new()),
+            hits: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -118,7 +121,10 @@ impl RateLimiter {
     /// 滑动窗口计数：`true` = 放行（并记录本次命中），`false` = 超限。
     pub fn check(&self, ip: &str) -> bool {
         let now = self.clock.now();
-        let mut hits = self.hits.borrow_mut();
+        let mut hits = self
+            .hits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let q = hits.entry(ip.to_string()).or_default();
         while q
             .front()

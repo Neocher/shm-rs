@@ -5,12 +5,10 @@
 //! `MockEmbed`（无 socket）或进程内 `TcpListener` mock `/embed`（真走 `HttpEmbed` TCP）；
 //! 不联网、不读 `$HOME`、不起真实 sidecar。DB open 测试用全局 Mutex 串行化。
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -81,7 +79,7 @@ fn post(path: &str, body: &str) -> HttpRequest {
 }
 
 fn make_ctx(writer: Box<dyn WriterBackend>, retrieval: Box<dyn RetrievalBackend>) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval,
@@ -156,7 +154,7 @@ impl Embed for MockEmbed {
 
 fn writer_with_embed(
     store: OverGraphStore,
-    embed: Option<Rc<dyn Embed>>,
+    embed: Option<Arc<dyn Embed>>,
 ) -> OverGraphWriterBackend {
     OverGraphWriterBackend::with_options(
         store,
@@ -167,9 +165,8 @@ fn writer_with_embed(
     )
 }
 
-fn search_hits(store: &Rc<RefCell<OverGraphStore>>, q: &[f32]) -> Vec<String> {
+fn search_hits(store: &Arc<OverGraphStore>, q: &[f32]) -> Vec<String> {
     store
-        .borrow()
         .vector_search_dense(q, 10, None)
         .expect("vector_search_dense")
         .into_iter()
@@ -177,9 +174,10 @@ fn search_hits(store: &Rc<RefCell<OverGraphStore>>, q: &[f32]) -> Vec<String> {
         .collect()
 }
 
-fn get_episode_props(store: &Rc<RefCell<OverGraphStore>>, id: &str) -> Option<Props> {
+fn get_episode_props(store: &Arc<OverGraphStore>, id: &str) -> Option<Props> {
     match store
-        .borrow_mut()
+        .as_ref()
+        .clone()
         .execute(&Query::GetNode {
             label: NodeLabel::EpisodeNode,
             key: id.to_string(),
@@ -191,18 +189,14 @@ fn get_episode_props(store: &Rc<RefCell<OverGraphStore>>, id: &str) -> Option<Pr
     }
 }
 
-fn seed_episode(
-    store: &Rc<RefCell<OverGraphStore>>,
-    id: &str,
-    content: &str,
-    dense: Option<Vec<f32>>,
-) {
+fn seed_episode(store: &Arc<OverGraphStore>, id: &str, content: &str, dense: Option<Vec<f32>>) {
     let mut p = Props::new();
     p.insert("id".to_string(), PropValue::Str(id.to_string()));
     p.insert("content".to_string(), PropValue::Str(content.to_string()));
     p.insert("archived".to_string(), PropValue::Str("true".to_string()));
     store
-        .borrow_mut()
+        .as_ref()
+        .clone()
         .execute(&Query::UpsertNode {
             label: NodeLabel::EpisodeNode,
             key: id.to_string(),
@@ -210,7 +204,7 @@ fn seed_episode(
             dense_vector: dense,
         })
         .expect("seed episode");
-    store.borrow_mut().flush().expect("flush");
+    store.as_ref().clone().flush().expect("flush");
 }
 
 fn write_episode(cfg: &HttpConfig, ctx: &AppContext, content: &str) -> (u16, String) {
@@ -302,7 +296,7 @@ fn t5_write_path_embeds_and_vector_search_hits() {
     let dir = fresh_dir("t5");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let embed = MockEmbed::ok_default(one_hot(7)).with("hello", one_hot(7));
-    let writer = writer_with_embed(store, Some(Rc::new(embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(embed)));
     let handle_store = writer.store();
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(InMemoryRetrievalBackend));
@@ -317,7 +311,7 @@ fn t5_write_path_embeds_and_vector_search_hits() {
     );
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -331,7 +325,7 @@ fn t6_write_path_embed_failure_soft_degrades_to_no_vector() {
     let dir = fresh_dir("t6");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let embed = MockEmbed::failing(EmbedError::Unavailable("sidecar down".to_string()));
-    let writer = writer_with_embed(store, Some(Rc::new(embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(embed)));
     let handle_store = writer.store();
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(InMemoryRetrievalBackend));
@@ -349,7 +343,7 @@ fn t6_write_path_embed_failure_soft_degrades_to_no_vector() {
     );
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -366,7 +360,7 @@ fn t12_invalid_vector_and_short_vector_soft_degrade_write() {
     let dir = fresh_dir("t12a");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let embed = MockEmbed::failing(EmbedError::InvalidVector("dim 3".to_string()));
-    let writer = writer_with_embed(store, Some(Rc::new(embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(embed)));
     let handle_store = writer.store();
     let ctx = make_ctx(Box::new(writer), Box::new(InMemoryRetrievalBackend));
     let (status, ep_id) = write_episode(&cfg, &ctx, "hello");
@@ -374,14 +368,14 @@ fn t12_invalid_vector_and_short_vector_soft_degrade_write() {
     assert!(get_episode_props(&handle_store, &ep_id).is_some());
     assert!(!search_hits(&handle_store, &one_hot(0)).contains(&ep_id));
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 
     // 12b：Embed 返回非 512 维向量（引擎校验拒 → retry None 落库）
     let dir = fresh_dir("t12b");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let embed = MockEmbed::ok_default(vec![0.1f32; 3]);
-    let writer = writer_with_embed(store, Some(Rc::new(embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(embed)));
     let handle_store = writer.store();
     let ctx = make_ctx(Box::new(writer), Box::new(InMemoryRetrievalBackend));
     let (status, ep_id) = write_episode(&cfg, &ctx, "hello");
@@ -389,7 +383,7 @@ fn t12_invalid_vector_and_short_vector_soft_degrade_write() {
     assert!(get_episode_props(&handle_store, &ep_id).is_some());
     assert!(!search_hits(&handle_store, &one_hot(0)).contains(&ep_id));
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -425,7 +419,7 @@ fn t7_open_locked_new_db_rejects_dense_then_retries_none() {
         );
     }
     let embed = MockEmbed::ok_default(one_hot(0));
-    let writer = writer_with_embed(probe.unwrap(), Some(Rc::new(embed)));
+    let writer = writer_with_embed(probe.unwrap(), Some(Arc::new(embed)));
     let handle_store = writer.store();
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(InMemoryRetrievalBackend));
@@ -438,7 +432,7 @@ fn t7_open_locked_new_db_rejects_dense_then_retries_none() {
     assert!(get_episode_props(&handle_store, &ep_id).is_some());
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -452,7 +446,7 @@ fn t8_restore_reembeds_and_keeps_vector() {
     let dir = fresh_dir("t8");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let embed = MockEmbed::ok_default(one_hot(3));
-    let writer = writer_with_embed(store, Some(Rc::new(embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(embed)));
     let handle_store = writer.store();
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(InMemoryRetrievalBackend));
@@ -479,7 +473,7 @@ fn t8_restore_reembeds_and_keeps_vector() {
     );
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -493,12 +487,12 @@ fn t8b_restore_embed_missing_or_failed_is_fail_closed_503() {
     let cfg = admin_cfg();
 
     for (tag, embed) in [
-        ("none", None::<Rc<dyn Embed>>),
+        ("none", None::<Arc<dyn Embed>>),
         (
             "failed",
-            Some(Rc::new(MockEmbed::failing(EmbedError::Unavailable(
+            Some(Arc::new(MockEmbed::failing(EmbedError::Unavailable(
                 "down".to_string(),
-            ))) as Rc<dyn Embed>),
+            ))) as Arc<dyn Embed>),
         ),
     ] {
         let dir = fresh_dir(&format!("t8b_{tag}"));
@@ -538,7 +532,7 @@ fn t8b_restore_embed_missing_or_failed_is_fail_closed_503() {
         );
 
         drop(ctx);
-        let _ = handle_store.borrow_mut().close();
+        let _ = handle_store.as_ref().clone().close();
         cleanup(&dir);
     }
 }
@@ -559,7 +553,7 @@ fn t9_t11_sidecar_down_retrieve_degrades_200_search_vector_503() {
 
     let embed =
         HttpEmbed::new(closed_loopback_endpoint()).with_connect_timeout(Duration::from_millis(200));
-    let retrieval = OverGraphRetrievalBackend::new(Rc::clone(&handle_store), Box::new(embed));
+    let retrieval = OverGraphRetrievalBackend::new(Arc::clone(&handle_store), Box::new(embed));
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(retrieval));
 
@@ -597,7 +591,7 @@ fn t9_t11_sidecar_down_retrieve_degrades_200_search_vector_503() {
     );
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -616,7 +610,7 @@ fn t10_sidecar_up_retrieve_degraded_false_nonempty() {
 
     let (endpoint, rx) = spawn_embed_sidecar(one_hot(0), 1);
     let embed = HttpEmbed::new(endpoint);
-    let retrieval = OverGraphRetrievalBackend::new(Rc::clone(&handle_store), Box::new(embed));
+    let retrieval = OverGraphRetrievalBackend::new(Arc::clone(&handle_store), Box::new(embed));
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(retrieval));
 
@@ -643,7 +637,7 @@ fn t10_sidecar_up_retrieve_degraded_false_nonempty() {
     }
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -657,11 +651,11 @@ fn closed_loop_http_write_then_retrieve_hits() {
     let dir = fresh_dir("loop");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let writer_embed = MockEmbed::ok_default(one_hot(11)).with("alpha", one_hot(11));
-    let writer = writer_with_embed(store, Some(Rc::new(writer_embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(writer_embed)));
     let handle_store = writer.store();
     let retrieval_embed = MockEmbed::ok_default(one_hot(11)).with("alpha", one_hot(11));
     let retrieval =
-        OverGraphRetrievalBackend::new(Rc::clone(&handle_store), Box::new(retrieval_embed));
+        OverGraphRetrievalBackend::new(Arc::clone(&handle_store), Box::new(retrieval_embed));
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer), Box::new(retrieval));
 
@@ -685,7 +679,7 @@ fn closed_loop_http_write_then_retrieve_hits() {
     );
 
     drop(ctx);
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -699,7 +693,7 @@ fn promote_embeds_layer1_content() {
     let dir = fresh_dir("promote");
     let store = OverGraphStore::open_dense(dir.join("db")).expect("open_dense");
     let writer_embed = MockEmbed::ok_default(one_hot(9)).with("beta", one_hot(9));
-    let writer = writer_with_embed(store, Some(Rc::new(writer_embed)));
+    let writer = writer_with_embed(store, Some(Arc::new(writer_embed)));
     let handle_store = writer.store();
 
     seed_episode(&handle_store, "ep-p1", "beta", None);
@@ -713,6 +707,6 @@ fn promote_embeds_layer1_content() {
         "promote 须写入 Layer1 content 的 dense 向量"
     );
 
-    let _ = handle_store.borrow_mut().close();
+    let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
 }

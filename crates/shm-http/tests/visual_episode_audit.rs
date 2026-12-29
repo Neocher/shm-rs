@@ -2,9 +2,7 @@
 //!
 //! hermetic：dev_mode 跳过鉴权与限流，直接经 `shm_http::handle`；fake `StoreBackend` 注入数据。
 
-use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use shm_http::{
@@ -79,7 +77,7 @@ fn default_rl() -> RateLimitConfig {
 }
 
 fn ctx_with(store: Box<dyn StoreBackend>) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     AppContext {
         store,
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -221,27 +219,27 @@ fn visual_list_returns_items_and_total() {
 #[test]
 fn visual_list_passes_limit_to_backend() {
     struct SpyStore {
-        seen: Rc<Cell<Option<usize>>>,
+        seen: Arc<Mutex<Option<usize>>>,
     }
     impl StoreBackend for SpyStore {
         fn node_exists(&self, _id: &str) -> bool {
             false
         }
         fn get_visual_nodes(&self, limit: usize) -> Option<Vec<VisualNode>> {
-            self.seen.set(Some(limit));
+            *self.seen.lock().unwrap() = Some(limit);
             Some(vec![])
         }
     }
-    let seen = Rc::new(Cell::new(None));
+    let seen = Arc::new(Mutex::new(None));
     let ctx = ctx_with(Box::new(SpyStore { seen: seen.clone() }));
     assert_eq!(get(&ctx, "/memories/visual").status, 200);
-    assert_eq!(seen.get(), Some(50), "缺省 limit 必须为 50");
+    assert_eq!(*seen.lock().unwrap(), Some(50), "缺省 limit 必须为 50");
     let resp = call(
         &ctx,
         HttpRequest::new("GET", "/memories/visual").with_query("limit", "7"),
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(seen.get(), Some(7), "显式 limit 必须原样透传");
+    assert_eq!(*seen.lock().unwrap(), Some(7), "显式 limit 必须原样透传");
 }
 
 // ------------------------------------------------------------------ #6–#7 visual detail

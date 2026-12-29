@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -337,7 +336,9 @@ pub fn write_response(stream: &TcpStream, resp: &HttpResponse) -> std::io::Resul
     s.flush()
 }
 
-/// 从 env map 构造 `HttpConfig`：裸 `DEV_MODE` → `auth.dev_mode`；`SHM_AUTH_TOKENS` → `auth.tokens`。
+/// 从 env map 构造 `HttpConfig`：裸 `DEV_MODE` → `auth.dev_mode`；`SHM_AUTH_TOKENS` → `auth.tokens`；
+/// R9-6 P2：`SHM_API__WORKERS` → `workers`（1..=64，越界回退 4）；`SHM_API__REQUEST_QUEUE` →
+/// `request_queue`（0 = auto）。
 ///
 /// 其余沿用 `HttpConfig::default()`（skip_paths / 限流 / 8MB body 限制）。
 pub fn build_http_config(env: &BTreeMap<String, String>) -> HttpConfig {
@@ -346,6 +347,9 @@ pub fn build_http_config(env: &BTreeMap<String, String>) -> HttpConfig {
     if let Some(raw) = env.get("SHM_AUTH_TOKENS") {
         cfg.auth.tokens = crate::config::parse_auth_tokens(raw);
     }
+    cfg.workers = crate::config::parse_workers(env.get("SHM_API__WORKERS").map(String::as_str));
+    cfg.request_queue =
+        crate::config::parse_request_queue(env.get("SHM_API__REQUEST_QUEUE").map(String::as_str));
     cfg
 }
 
@@ -404,7 +408,7 @@ pub fn build_context_with_sidecars(
     candidates: Arc<dyn shm_http::DreamCandidateStore>,
     evidence: Option<shm_http::EvidenceStats>,
 ) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(SystemClock);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     AppContext {
         store,
         retrieval,
@@ -420,7 +424,7 @@ pub fn build_context_with_sidecars(
 
 /// 构造 `AppContext` 并注入共享 dream 快照（R6：与后台调度线程共用同一实例，`/health` 读它）。
 pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(SystemClock);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(FlatVectorRetrievalBackend::empty(512)),

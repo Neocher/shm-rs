@@ -16,11 +16,9 @@
 //! - D-community：`get_community_nodes` 用分页 helper 限页 [`COMMUNITY_SCAN_LIMIT`]
 //!   （`POST /conceptual/analyze` 只判可达性、不消费列表；防 51k 社区全量拉取）。
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Query, QueryResult, Store};
+use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Store};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::middleware::{Clock, SystemClock};
@@ -37,59 +35,64 @@ pub const COMMUNITY_SCAN_LIMIT: usize = 500;
 /// 命中判定严格 `<`（4 秒命中、5 秒重算）。
 pub const HEALTH_STATS_TTL: u64 = 5;
 
-/// `/health` 缓存（R9-3，P1）：`Cell` 内部可变性（单线程 serve，无 `RefCell` 嵌套）。
-///
-/// R-06 迁移路径：`Rc`→`Arc` 时改 `AtomicU64`（秒）+ `AtomicU64` 计数快照或
-/// `Arc<Mutex<HealthStatsCache>>`；`Clock` trait 届时加 `Send + Sync`。
+/// `/health` 缓存（R9-3，P1）：R9-6 迁移为 `Mutex`（多 worker 并发共享；语义不变）。
 #[derive(Debug, Default)]
 struct HealthStatsCache {
     /// 上次成功计算成功写入缓存的 unix 秒；0 仅作初值（`cached` 为 `None` 时短路首算）。
-    last_refresh: Cell<u64>,
+    last_refresh: u64,
     /// 成功计算的缓存值（`None` = 尚未缓存）。
-    cached: Cell<Option<HealthStats>>,
+    cached: Option<HealthStats>,
 }
 
-/// 真实 store 后端（共享 `OverGraphStore` 句柄 + 可选 audit 侧车后端）。
+/// 真实 store 后端（共享 `Arc<OverGraphStore>` 句柄 + 可选 audit 侧车后端）。
+///
+/// R9-6：`Arc<OverGraphStore>`（无 `RefCell`；读键走 `&self` 固有 helper，多 worker 并发安全）。
 pub struct OverGraphStoreBackend {
-    store: Rc<RefCell<OverGraphStore>>,
+    store: Arc<OverGraphStore>,
     /// R8W-3：`audit_chain.json` 侧车（`None` → `get_audit_trace` 503 / `audit_append` Err）。
     audit: Option<Arc<dyn AuditBackend>>,
     /// R9-3：`health_stats()` 缓存时钟（默认 `SystemClock`；测试经 `with_clock` 注入）。
-    clock: Rc<dyn Clock>,
+    clock: Arc<dyn Clock>,
     /// R9-3：`health_stats()` 5s TTL 缓存。
-    cache: HealthStatsCache,
+    cache: Mutex<HealthStatsCache>,
 }
 
 impl OverGraphStoreBackend {
-    /// 由共享句柄构造（与 writer 同一 `Rc<RefCell<..>>`；无 audit 侧车）。
-    pub fn new(store: Rc<RefCell<OverGraphStore>>) -> Self {
+    /// 由共享句柄构造（与 writer 同一 `Arc<OverGraphStore>`；无 audit 侧车）。
+    pub fn new(store: Arc<OverGraphStore>) -> Self {
         Self {
             store,
             audit: None,
-            clock: Rc::new(SystemClock),
-            cache: HealthStatsCache::default(),
+            clock: Arc::new(SystemClock),
+            cache: Mutex::new(HealthStatsCache::default()),
         }
     }
 
     /// 带 audit 侧车后端构造（R8W-3，孔明裁定 A：零 AppContext 结构改动）。
-    pub fn with_audit(store: Rc<RefCell<OverGraphStore>>, audit: Arc<dyn AuditBackend>) -> Self {
+    pub fn with_audit(store: Arc<OverGraphStore>, audit: Arc<dyn AuditBackend>) -> Self {
         Self {
             store,
             audit: Some(audit),
-            clock: Rc::new(SystemClock),
-            cache: HealthStatsCache::default(),
+            clock: Arc::new(SystemClock),
+            cache: Mutex::new(HealthStatsCache::default()),
         }
     }
 
     /// 注入 `health_stats()` 缓存时钟（R9-3，P4 消费式 builder；`new`/`with_audit` 签名不变）。
-    pub fn with_clock(mut self, clock: Rc<dyn Clock>) -> Self {
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
     }
 
     /// 共享句柄（测试/健康检查）。
-    pub fn store(&self) -> Rc<RefCell<OverGraphStore>> {
-        Rc::clone(&self.store)
+    pub fn store(&self) -> Arc<OverGraphStore> {
+        Arc::clone(&self.store)
+    }
+
+    fn lock_cache(&self) -> MutexGuard<'_, HealthStatsCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// audit 侧车后端（`None` = 未配置）。
@@ -166,19 +169,29 @@ fn community_from_props(key: &str, props: &Props) -> CommunityNode {
 impl StoreBackend for OverGraphStoreBackend {
     /// 节点存在性：按 `EpisodeNode` 查（`node_exists` 当前无调用方；语义取真）。
     fn node_exists(&self, id: &str) -> bool {
-        let mut store = self.store.borrow_mut();
-        matches!(
-            store.execute(&Query::GetNode {
-                label: NodeLabel::EpisodeNode,
-                key: id.to_string(),
-            }),
-            Ok(QueryResult::Nodes(rows)) if !rows.is_empty()
-        )
+        matches!(self.store.get_node(NodeLabel::EpisodeNode, id), Ok(Some(_)))
     }
 
     fn get_entity_relations(&self, id: &str) -> Option<EntityRelations> {
-        let mut store = self.store.borrow_mut();
-        Some(crate::read_entity_relations(&mut *store, id))
+        let node = NodeRef {
+            label: NodeLabel::EntityNode,
+            key: id.to_string(),
+        };
+        let out_edges: Vec<_> = self
+            .store
+            .edges(&node, None)
+            .unwrap_or_default()
+            .into_iter()
+            .take(crate::RELATION_EDGE_LIMIT)
+            .collect();
+        let in_edges: Vec<_> = self
+            .store
+            .incoming_edges(&node, None)
+            .unwrap_or_default()
+            .into_iter()
+            .take(crate::RELATION_EDGE_LIMIT)
+            .collect();
+        Some(crate::entity_relations_from_edges(&out_edges, &in_edges))
     }
 
     fn get_rel_neighbors(
@@ -186,10 +199,19 @@ impl StoreBackend for OverGraphStoreBackend {
         id: &str,
         predicates: Option<Vec<String>>,
     ) -> Option<Vec<RelNeighbor>> {
-        let mut store = self.store.borrow_mut();
-        Some(crate::read_rel_neighbors(
-            &mut *store,
-            id,
+        let node = NodeRef {
+            label: NodeLabel::EntityNode,
+            key: id.to_string(),
+        };
+        let edges: Vec<_> = self
+            .store
+            .edges(&node, None)
+            .unwrap_or_default()
+            .into_iter()
+            .take(crate::RELATION_EDGE_LIMIT)
+            .collect();
+        Some(crate::rel_neighbors_from_edges(
+            &edges,
             predicates.as_deref(),
         ))
     }
@@ -198,16 +220,14 @@ impl StoreBackend for OverGraphStoreBackend {
     ///
     /// 无边/无节点 → `Some(vec![])`（200 空）；store 错误/已关闭 → `None`（503）。
     fn get_session_memories(&self, session_id: &str, limit: usize) -> Option<Vec<SessionMemory>> {
-        let mut store = self.store.borrow_mut();
-        let edges = match store.execute(&Query::GetEdges {
-            node: NodeRef {
+        let edges = match self.store.edges(
+            &NodeRef {
                 label: NodeLabel::SessionNode,
                 key: session_id.to_string(),
             },
-            label: Some(EdgeLabel::SessionMember),
-        }) {
-            Ok(QueryResult::Edges(edges)) => edges,
-            Ok(_) => return Some(Vec::new()),
+            Some(EdgeLabel::SessionMember),
+        ) {
+            Ok(edges) => edges,
             // 会话节点不存在 → Python MATCH 无行 → []（200 空），不是 503。
             Err(shm_store::StoreError::NotFound(_)) => return Some(Vec::new()),
             Err(_) => return None,
@@ -217,23 +237,18 @@ impl StoreBackend for OverGraphStoreBackend {
             if out.len() >= limit {
                 break;
             }
-            match store.execute(&Query::GetNode {
-                label: NodeLabel::EpisodeNode,
-                key: edge.to.key.clone(),
-            }) {
-                Ok(QueryResult::Nodes(rows)) => {
-                    if let Some((_, props)) = rows.into_iter().next() {
-                        out.push(SessionMemory {
-                            id: prop_str(&props, "id")
-                                .unwrap_or(edge.to.key.as_str())
-                                .to_string(),
-                            content: prop_str(&props, "content").unwrap_or("").to_string(),
-                            created_at: prop_f64(&props, "created_at").unwrap_or(0.0),
-                            source: prop_str(&props, "source").unwrap_or("").to_string(),
-                        });
-                    }
+            match self.store.get_node(NodeLabel::EpisodeNode, &edge.to.key) {
+                Ok(Some((_, props))) => {
+                    out.push(SessionMemory {
+                        id: prop_str(&props, "id")
+                            .unwrap_or(edge.to.key.as_str())
+                            .to_string(),
+                        content: prop_str(&props, "content").unwrap_or("").to_string(),
+                        created_at: prop_f64(&props, "created_at").unwrap_or(0.0),
+                        source: prop_str(&props, "source").unwrap_or("").to_string(),
+                    });
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(_) => return None,
             }
         }
@@ -241,8 +256,10 @@ impl StoreBackend for OverGraphStoreBackend {
     }
 
     fn get_community_nodes(&self) -> Option<Vec<CommunityNode>> {
-        let store = self.store.borrow();
-        match store.get_nodes_by_label_paged(NodeLabel::CommunityNode, COMMUNITY_SCAN_LIMIT) {
+        match self
+            .store
+            .get_nodes_by_label_paged(NodeLabel::CommunityNode, COMMUNITY_SCAN_LIMIT)
+        {
             Ok(rows) => Some(
                 rows.iter()
                     .map(|(k, p)| community_from_props(k, p))
@@ -253,41 +270,27 @@ impl StoreBackend for OverGraphStoreBackend {
     }
 
     fn get_visual_nodes(&self, limit: usize) -> Option<Vec<VisualNode>> {
-        let store = self.store.borrow();
-        match store.get_nodes_by_label_paged(NodeLabel::VisualNode, limit) {
+        match self
+            .store
+            .get_nodes_by_label_paged(NodeLabel::VisualNode, limit)
+        {
             Ok(rows) => Some(rows.iter().map(|(k, p)| visual_from_props(k, p)).collect()),
             Err(_) => None,
         }
     }
 
     fn get_visual_node(&self, id: &str) -> Option<Option<VisualNode>> {
-        let mut store = self.store.borrow_mut();
-        match store.execute(&Query::GetNode {
-            label: NodeLabel::VisualNode,
-            key: id.to_string(),
-        }) {
-            Ok(QueryResult::Nodes(rows)) => Some(
-                rows.into_iter()
-                    .next()
-                    .map(|(_, p)| visual_from_props(id, &p)),
-            ),
-            Ok(_) => Some(None),
+        match self.store.get_node(NodeLabel::VisualNode, id) {
+            Ok(Some((_, p))) => Some(Some(visual_from_props(id, &p))),
+            Ok(None) => Some(None),
             Err(_) => None,
         }
     }
 
     fn get_episode(&self, id: &str) -> Option<Option<EpisodeRead>> {
-        let mut store = self.store.borrow_mut();
-        match store.execute(&Query::GetNode {
-            label: NodeLabel::EpisodeNode,
-            key: id.to_string(),
-        }) {
-            Ok(QueryResult::Nodes(rows)) => Some(
-                rows.into_iter()
-                    .next()
-                    .map(|(_, p)| episode_from_props(id, &p)),
-            ),
-            Ok(_) => Some(None),
+        match self.store.get_node(NodeLabel::EpisodeNode, id) {
+            Ok(Some((_, p))) => Some(Some(episode_from_props(id, &p))),
+            Ok(None) => Some(None),
             Err(_) => None,
         }
     }
@@ -295,17 +298,9 @@ impl StoreBackend for OverGraphStoreBackend {
     /// 检索结果项富化摘要（R8W-4）：`GetNode{EpisodeNode}` 读 props；
     /// 节点缺失（空 rows）/ store 错误（含已关闭）→ `None`（该项回退 legacy，不 5xx）。
     fn node_summary(&self, id: &str) -> Option<NodeSummary> {
-        let mut store = self.store.borrow_mut();
-        match store.execute(&Query::GetNode {
-            label: NodeLabel::EpisodeNode,
-            key: id.to_string(),
-        }) {
-            Ok(QueryResult::Nodes(rows)) => rows
-                .into_iter()
-                .next()
-                .map(|(_, p)| summary_from_props(id, &p)),
-            Ok(_) => None,
-            Err(_) => None,
+        match self.store.get_node(NodeLabel::EpisodeNode, id) {
+            Ok(Some((_, p))) => Some(summary_from_props(id, &p)),
+            _ => None,
         }
     }
 
@@ -318,10 +313,7 @@ impl StoreBackend for OverGraphStoreBackend {
         if ids.is_empty() {
             return Vec::new();
         }
-        let res = self
-            .store
-            .borrow()
-            .get_nodes_batch(NodeLabel::EpisodeNode, ids);
+        let res = self.store.get_nodes_batch(NodeLabel::EpisodeNode, ids);
         match res {
             Ok(views) if views.len() == ids.len() => views
                 .into_iter()
@@ -382,18 +374,17 @@ impl StoreBackend for OverGraphStoreBackend {
     fn health_stats(&self) -> Option<HealthStats> {
         let now = self.clock.now();
         // 命中：`cached` 只在成功计算后 Some，天然区分首算（不用 last_refresh != 0 哨兵）。
-        if let Some(cached) = self.cache.cached.get()
-            && now.saturating_sub(self.cache.last_refresh.get()) < HEALTH_STATS_TTL
         {
-            return Some(cached);
+            let cache = self.lock_cache();
+            if let Some(cached) = cache.cached
+                && now.saturating_sub(cache.last_refresh) < HEALTH_STATS_TTL
+            {
+                return Some(cached);
+            }
         }
-        let mut store = self.store.borrow_mut();
-        let stats = store.stats().ok()?;
-        let hyperedge_count = match store.execute(&Query::CountNodes {
-            label: Some(NodeLabel::HyperedgeNode),
-        }) {
-            Ok(QueryResult::Count(n)) => n,
-            Ok(_) => 0,
+        let stats = Store::stats(self.store.as_ref()).ok()?;
+        let hyperedge_count = match self.store.count_nodes(Some(NodeLabel::HyperedgeNode)) {
+            Ok(n) => n,
             Err(_) => return None,
         };
         let h = HealthStats {
@@ -402,8 +393,11 @@ impl StoreBackend for OverGraphStoreBackend {
             vector_index_size: 0,
         };
         // 仅在成功写入缓存时推进 last_refresh；失败路径不动 cached/last_refresh。
-        self.cache.last_refresh.set(now);
-        self.cache.cached.set(Some(h));
+        {
+            let mut cache = self.lock_cache();
+            cache.last_refresh = now;
+            cache.cached = Some(h);
+        }
         Some(h)
     }
 }

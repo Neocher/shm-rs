@@ -5,10 +5,8 @@
 //! hermetic：`OverGraphStore` 落 tmp 目录（硬拒绝生产 `data/shm_overgraph_db`）；不联网、
 //! 不起 socket（直接 `handle()` + 注入 `FixedClock`）。DB 打开用全局 Mutex 串行化。
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -73,8 +71,8 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn clock() -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(0))
+fn clock() -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(0))
 }
 
 fn make_ctx(writer: Box<dyn WriterBackend>) -> AppContext {
@@ -133,13 +131,13 @@ impl Embed for ConstEmbed {
     }
 }
 
-fn open_backend(name: &str) -> (OverGraphWriterBackend, Rc<RefCell<OverGraphStore>>, PathBuf) {
+fn open_backend(name: &str) -> (OverGraphWriterBackend, Arc<OverGraphStore>, PathBuf) {
     let dir = fresh_dir(name);
     let store = OverGraphStore::open(&dir).expect("open tmp OverGraphStore");
     let writer = OverGraphWriterBackend::with_options(
         store,
         WriterOptions {
-            embed: Some(Rc::new(ConstEmbed)),
+            embed: Some(Arc::new(ConstEmbed)),
             ..WriterOptions::default()
         },
     );
@@ -156,12 +154,12 @@ fn props(pairs: &[(&str, PropValue)]) -> Props {
 }
 
 fn upsert_node(
-    store: &Rc<RefCell<OverGraphStore>>,
+    store: &Arc<OverGraphStore>,
     label: NodeLabel,
     key: &str,
     p: Props,
 ) -> Result<(), StoreError> {
-    store.borrow_mut().execute(&Query::UpsertNode {
+    store.as_ref().clone().execute(&Query::UpsertNode {
         label,
         key: key.to_string(),
         props: p,
@@ -171,13 +169,13 @@ fn upsert_node(
 }
 
 fn upsert_edge(
-    store: &Rc<RefCell<OverGraphStore>>,
+    store: &Arc<OverGraphStore>,
     from: (NodeLabel, &str),
     to: (NodeLabel, &str),
     label: EdgeLabel,
     p: Props,
 ) -> Result<(), StoreError> {
-    store.borrow_mut().execute(&Query::UpsertEdge {
+    store.as_ref().clone().execute(&Query::UpsertEdge {
         from: NodeRef {
             label: from.0,
             key: from.1.to_string(),
@@ -192,12 +190,8 @@ fn upsert_edge(
     Ok(())
 }
 
-fn get_node_props(
-    store: &Rc<RefCell<OverGraphStore>>,
-    label: NodeLabel,
-    key: &str,
-) -> Option<Props> {
-    let mut s = store.borrow_mut();
+fn get_node_props(store: &Arc<OverGraphStore>, label: NodeLabel, key: &str) -> Option<Props> {
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::GetNode {
             label,
@@ -212,12 +206,12 @@ fn get_node_props(
 }
 
 fn get_edges(
-    store: &Rc<RefCell<OverGraphStore>>,
+    store: &Arc<OverGraphStore>,
     label: NodeLabel,
     key: &str,
     filter: Option<EdgeLabel>,
 ) -> Vec<EdgeRef> {
-    let mut s = store.borrow_mut();
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::GetEdges {
             node: NodeRef {
@@ -234,8 +228,8 @@ fn get_edges(
     }
 }
 
-fn count_nodes(store: &Rc<RefCell<OverGraphStore>>, label: NodeLabel) -> usize {
-    let mut s = store.borrow_mut();
+fn count_nodes(store: &Arc<OverGraphStore>, label: NodeLabel) -> usize {
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::CountNodes { label: Some(label) })
         .expect("CountNodes")
@@ -367,7 +361,7 @@ fn restore_store_closed_503() {
         props(&[("id", PropValue::Str("ep-closed".to_string()))]),
     )
     .expect("seed episode");
-    store.borrow_mut().close().expect("close tmp store");
+    store.as_ref().clone().close().expect("close tmp store");
 
     let resp = handle(req("POST", "/episodes/ep-closed/restore"), &cfg, &ctx);
     assert_eq!(resp.status, 503, "{}", resp.body);
@@ -546,7 +540,7 @@ fn delete_namespace_store_closed_503() {
         props(&[("id", PropValue::Str("ns-x".to_string()))]),
     )
     .unwrap();
-    store.borrow_mut().close().expect("close tmp store");
+    store.as_ref().clone().close().expect("close tmp store");
 
     let resp = handle(req("DELETE", "/memories/namespace/ns-x"), &cfg, &ctx);
     assert_eq!(resp.status, 503, "{}", resp.body);
@@ -780,7 +774,7 @@ fn batch_relations_store_closed_503() {
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer));
 
-    store.borrow_mut().close().expect("close tmp store");
+    store.as_ref().clone().close().expect("close tmp store");
     let resp = handle(
         post(
             "/batch/relations",

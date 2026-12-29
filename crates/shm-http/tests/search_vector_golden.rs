@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -40,9 +39,9 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn default_clock() -> (Rc<FixedClock>, Rc<dyn Clock>) {
-    let c = Rc::new(FixedClock::new(0));
-    let d: Rc<dyn Clock> = c.clone();
+fn default_clock() -> (Arc<FixedClock>, Arc<dyn Clock>) {
+    let c = Arc::new(FixedClock::new(0));
+    let d: Arc<dyn Clock> = c.clone();
     (c, d)
 }
 
@@ -55,7 +54,7 @@ fn default_rl() -> RateLimitConfig {
 }
 
 fn make_ctx(
-    clock: Rc<dyn Clock>,
+    clock: Arc<dyn Clock>,
     rl: RateLimitConfig,
     backend: FlatVectorRetrievalBackend,
 ) -> AppContext {

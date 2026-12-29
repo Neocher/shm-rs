@@ -5,10 +5,8 @@
 //! 不联网、不起 socket（直接 `handle()` + 注入 `FixedClock`）。
 //! overgraph 全局参与者池 + 异步 drop → DB 打开测试用全局 Mutex 串行化。
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -66,7 +64,7 @@ fn admin_cfg() -> HttpConfig {
 }
 
 fn make_ctx(writer: Box<dyn WriterBackend>) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -100,7 +98,7 @@ fn open_backend(
     with_media: bool,
 ) -> (
     OverGraphWriterBackend,
-    Rc<RefCell<OverGraphStore>>,
+    Arc<OverGraphStore>,
     PathBuf,
     Option<PathBuf>,
 ) {
@@ -118,8 +116,8 @@ fn open_backend(
     (writer, store_handle, dir, media_dir)
 }
 
-fn get_node(store: &Rc<RefCell<OverGraphStore>>, id: &str) -> Option<Props> {
-    let mut s = store.borrow_mut();
+fn get_node(store: &Arc<OverGraphStore>, id: &str) -> Option<Props> {
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::GetNode {
             label: NodeLabel::EpisodeNode,
@@ -133,8 +131,8 @@ fn get_node(store: &Rc<RefCell<OverGraphStore>>, id: &str) -> Option<Props> {
     }
 }
 
-fn count_nodes(store: &Rc<RefCell<OverGraphStore>>, label: NodeLabel) -> usize {
-    let mut s = store.borrow_mut();
+fn count_nodes(store: &Arc<OverGraphStore>, label: NodeLabel) -> usize {
+    let mut s = store.as_ref().clone();
     match s
         .execute(&Query::CountNodes { label: Some(label) })
         .expect("CountNodes")
@@ -378,7 +376,7 @@ fn promote_store_closed_503() {
     let ctx = make_ctx(Box::new(writer));
 
     let layer1_id = seed_episode(&ctx, &cfg, "before close");
-    store.borrow_mut().close().expect("close tmp store");
+    store.as_ref().clone().close().expect("close tmp store");
 
     let resp = handle(
         post(
@@ -729,7 +727,7 @@ fn multimodal_store_closed_503() {
     let cfg = admin_cfg();
     let ctx = make_ctx(Box::new(writer));
 
-    store.borrow_mut().close().expect("close tmp store");
+    store.as_ref().clone().close().expect("close tmp store");
     let resp = handle(
         post("/memories/multimodal", r#"{"text":"after close"}"#),
         &cfg,

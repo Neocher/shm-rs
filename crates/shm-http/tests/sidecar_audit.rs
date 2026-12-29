@@ -4,10 +4,8 @@
 //! 坏尾 Err 原文件不变 / 末尾大块 >64KB 倒读）+ Python 固定 timestamp 对拍。
 //! hermetic：只写 `temp_dir()` 唯一目录，不碰生产 data/。
 
-use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -219,12 +217,12 @@ fn a4_missing_audit_file_trace_none_and_http_503() {
     assert!(audit.trace("n1").is_none(), "缺文件 → None（handler 503）");
 
     let store = OverGraphStore::open(dir.join("db")).expect("open db");
-    let store_rc = Rc::new(RefCell::new(store));
+    let store_rc = Arc::new(store);
     let backend = shm_http::OverGraphStoreBackend::with_audit(
-        Rc::clone(&store_rc),
+        Arc::clone(&store_rc),
         Arc::new(AuditChainFile::new(dir.join("audit_chain.json"))),
     );
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     let mut ctx = test_context(clock);
     ctx.store = Box::new(backend);
 
@@ -233,7 +231,7 @@ fn a4_missing_audit_file_trace_none_and_http_503() {
     assert_eq!(resp.body, "{\"detail\":\"Audit chain not available\"}");
 
     drop(ctx);
-    let _ = store_rc.borrow_mut().close();
+    let _ = store_rc.as_ref().clone().close();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -469,12 +467,12 @@ fn audit_trace_http_200_with_fixture_chain() {
     fs::write(&path, fixture("audit_chain_3blocks.json")).unwrap();
 
     let store = OverGraphStore::open(dir.join("db")).expect("open db");
-    let store_rc = Rc::new(RefCell::new(store));
+    let store_rc = Arc::new(store);
     let backend = shm_http::OverGraphStoreBackend::with_audit(
-        Rc::clone(&store_rc),
+        Arc::clone(&store_rc),
         Arc::new(AuditChainFile::new(&path)),
     );
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     let mut ctx = test_context(clock);
     ctx.store = Box::new(backend);
 
@@ -488,6 +486,6 @@ fn audit_trace_http_200_with_fixture_chain() {
     assert_eq!(v["operations"][0]["op_type"], "create");
 
     drop(ctx);
-    let _ = store_rc.borrow_mut().close();
+    let _ = store_rc.as_ref().clone().close();
     let _ = fs::remove_dir_all(&dir);
 }

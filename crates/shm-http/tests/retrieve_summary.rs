@@ -3,10 +3,8 @@
 //! hermetic：DB 落 `temp_dir()`（硬拒绝生产 `data/`）；embed 用 `FixedEmbedder`；
 //! 不联网、不起 socket。overgraph 全局参与者池 + 异步 drop → DB 打开测试用全局 Mutex 串行化。
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -74,7 +72,7 @@ fn fixed_embedder(pairs: &[(&str, usize)]) -> FixedEmbedder {
 }
 
 fn upsert_episode(
-    store: &Rc<RefCell<OverGraphStore>>,
+    store: &Arc<OverGraphStore>,
     key: &str,
     pairs: &[(&str, PropValue)],
     vec: Vec<f32>,
@@ -84,7 +82,8 @@ fn upsert_episode(
         p.insert((*k).to_string(), v.clone());
     }
     store
-        .borrow_mut()
+        .as_ref()
+        .clone()
         .execute(&Query::UpsertNode {
             label: NodeLabel::EpisodeNode,
             key: key.to_string(),
@@ -99,20 +98,20 @@ fn str_prop(s: &str) -> PropValue {
 }
 
 /// 打开 tmp dense DB（`open_dense`，512 维 Cosine；空库）。
-fn open_dense(name: &str) -> (Rc<RefCell<OverGraphStore>>, PathBuf) {
+fn open_dense(name: &str) -> (Arc<OverGraphStore>, PathBuf) {
     let dir = fresh_dir(name);
     let path = dir.join("shm_overgraph_db");
     let store = OverGraphStore::open_dense(&path).expect("open_dense");
-    (Rc::new(RefCell::new(store)), dir)
+    (Arc::new(store), dir)
 }
 
-fn flush(store: &Rc<RefCell<OverGraphStore>>) {
-    store.borrow_mut().flush().expect("flush");
+fn flush(store: &Arc<OverGraphStore>) {
+    store.as_ref().clone().flush().expect("flush");
 }
 
 /// T1/T2/T7 共用语料：单个 EpisodeNode `e0`（content "hello"、source "user"、
 /// created_at 1000.0、tau_initial 0.42、无 tau_value prop）+ one_hot(0) 向量。
-fn hello_corpus(name: &str) -> (Rc<RefCell<OverGraphStore>>, PathBuf) {
+fn hello_corpus(name: &str) -> (Arc<OverGraphStore>, PathBuf) {
     let (store, dir) = open_dense(name);
     upsert_episode(
         &store,
@@ -141,8 +140,8 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn default_clock() -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(0))
+fn default_clock() -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(0))
 }
 
 fn ctx_with(store: Box<dyn StoreBackend>, retrieval: Box<dyn RetrievalBackend>) -> AppContext {
@@ -172,10 +171,10 @@ fn post(path: &str, body: &str) -> HttpRequest {
         .header("Authorization", "Bearer secret")
 }
 
-/// 真实 OverGraph 后端上下文（`store` 与 `retrieval` 共享同一 `Rc<RefCell<..>>`）。
-fn ctx_overgraph(store: &Rc<RefCell<OverGraphStore>>, embedder: FixedEmbedder) -> AppContext {
-    let store_backend = OverGraphStoreBackend::new(Rc::clone(store));
-    let retrieval = OverGraphRetrievalBackend::new(Rc::clone(store), Box::new(embedder));
+/// 真实 OverGraph 后端上下文（`store` 与 `retrieval` 共享同一 `Arc<RefCell<..>>`）。
+fn ctx_overgraph(store: &Arc<OverGraphStore>, embedder: FixedEmbedder) -> AppContext {
+    let store_backend = OverGraphStoreBackend::new(Arc::clone(store));
+    let retrieval = OverGraphRetrievalBackend::new(Arc::clone(store), Box::new(embedder));
     ctx_with(Box::new(store_backend), Box::new(retrieval))
 }
 
@@ -197,7 +196,7 @@ impl CandidateSource for FixedCandidateSource {
 }
 
 fn ctx_fusion(store: Box<dyn StoreBackend>, ids: &[&str]) -> AppContext {
-    let clock: Rc<dyn BudgetClock> = Rc::new(ManualClock::new(0.0));
+    let clock: Arc<dyn BudgetClock> = Arc::new(ManualClock::new(0.0));
     let source = FixedCandidateSource {
         vector: ids
             .iter()
@@ -287,7 +286,7 @@ fn t1_retrieve_item_has_eleven_fields_with_content() {
         last = pos;
     }
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -325,7 +324,7 @@ fn t2_retrieve_item_field_values() {
     assert!(item["community_id"].is_null(), "community_id 恒 null");
     assert!(item["modality"].is_null(), "modality 恒 null");
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -369,7 +368,7 @@ fn t3_search_vector_item_exact_four_keys() {
         last = pos;
     }
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -403,7 +402,7 @@ fn t4_inmemory_backend_keeps_legacy_shape() {
 fn t5_missing_node_falls_back_to_legacy() {
     let _g = db_guard();
     let (store, dir) = hello_corpus("t5");
-    let store_backend = OverGraphStoreBackend::new(Rc::clone(&store));
+    let store_backend = OverGraphStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_fusion(Box::new(store_backend), &["ghost"]);
     let resp = handle(
         post("/memories/retrieve", r#"{"query":"q"}"#),
@@ -420,7 +419,7 @@ fn t5_missing_node_falls_back_to_legacy() {
     );
     assert!(item.get("content").is_none());
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -430,8 +429,8 @@ fn t5_missing_node_falls_back_to_legacy() {
 fn t6_closed_store_falls_back_to_legacy_and_stays_200() {
     let _g = db_guard();
     let (store, dir) = hello_corpus("t6");
-    store.borrow_mut().close().expect("close");
-    let store_backend = OverGraphStoreBackend::new(Rc::clone(&store));
+    store.as_ref().clone().close().expect("close");
+    let store_backend = OverGraphStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_fusion(Box::new(store_backend), &["a"]);
     let resp = handle(
         post("/memories/retrieve", r#"{"query":"q"}"#),
@@ -472,7 +471,7 @@ fn t7_retrieve_top_level_keys_unchanged() {
     assert!(v.get("total_found").is_none());
     assert!(v.get("strategy_used").is_none());
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -493,7 +492,7 @@ fn t8_search_vector_top_level_keys_unchanged() {
     assert_eq!(sorted_keys(&v), vec!["faiss_id", "results"]);
     assert_eq!(v["faiss_id"], Value::from(0));
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -539,7 +538,7 @@ fn t9_content_json_escaping() {
         .clone();
     assert_eq!(item["content"], Value::String(content.to_string()));
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
@@ -612,6 +611,6 @@ fn t10_tau_value_defaults_to_zero() {
         "显式 tau_value 应从 props 读"
     );
 
-    let _ = store.borrow_mut().close();
+    let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }

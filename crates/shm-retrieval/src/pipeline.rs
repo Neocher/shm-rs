@@ -18,7 +18,7 @@ use crate::rerank::{RERANK_INPUT_K, Reranker, rerank_head};
 ///
 /// 定义在本 crate 以让 [`run_retrieve_pipeline`] 的签名直接接收 `&dyn CandidateSource`；
 /// shm-http 以其 `CandidateSource` 名义 re-export 并实现（crate 依赖方向：shm-http → shm-retrieval）。
-pub trait CandidateSource {
+pub trait CandidateSource: Send + Sync {
     /// L1 vector 通道（真实实现见 shm-http `VectorOnlyCandidateSource`）。
     fn vector(&self, query: &str) -> Vec<Candidate>;
     /// L2 BM25 通道（Rust 无 BM25 索引 → 默认空贡献，D2）。

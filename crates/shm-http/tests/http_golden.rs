@@ -2,7 +2,6 @@
 //!
 //! hermetic：不起 server、不 bind 端口，构造 `HttpRequest` 直调 `handle()`，注入 `FixedClock`。
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -37,7 +36,7 @@ fn readonly_cfg() -> HttpConfig {
     cfg
 }
 
-fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
+fn make_ctx(clock: Arc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -51,9 +50,9 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
     }
 }
 
-fn default_clock() -> (Rc<FixedClock>, Rc<dyn Clock>) {
-    let c = Rc::new(FixedClock::new(0));
-    let d: Rc<dyn Clock> = c.clone();
+fn default_clock() -> (Arc<FixedClock>, Arc<dyn Clock>) {
+    let c = Arc::new(FixedClock::new(0));
+    let d: Arc<dyn Clock> = c.clone();
     (c, d)
 }
 

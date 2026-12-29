@@ -7,11 +7,9 @@
 //!
 //! 测试可经 [`OverGraphWriterBackend::store`] 取共享句柄读回（`Store::execute(GetNode)`）。
 
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_engine::{
@@ -19,9 +17,7 @@ use shm_engine::{
     PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep, StepOutcome, TauConfig, TauRegisterStep,
     WriteContext, WritePipeline, WriteRequest, WriteStepId,
 };
-use shm_store::{
-    EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Query, QueryResult, Store, StoreError,
-};
+use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::{
@@ -109,13 +105,19 @@ pub struct WriterOptions {
     /// 媒体落盘目录（`None` → 携带媒体的 multimodal 请求 fail-closed 503）。
     pub media_dir: Option<PathBuf>,
     /// 内容向量来源（R8W-2；`None` → 不写 dense_vector，既有行为零回归）。
-    pub embed: Option<Rc<dyn Embed>>,
+    /// R9-6：`Arc`（多 worker 并发共享）。
+    pub embed: Option<Arc<dyn Embed>>,
     /// id 基（R8W-5；`None` → 进程级 `process_id_base()`，`Some(s)` → 测试/重启模拟注入）。
     pub id_base: Option<String>,
     /// 每次成功 upsert 后回调一次（R9-1 P6；`None` → 不回调，既有测试零回归）。
     pub on_write: Option<Arc<dyn Fn() + Send + Sync>>,
     /// batch 末尾 flush 一次（R9-1 P3；默认 `true`）。
     pub flush_after_batch: bool,
+    /// 写单通道门（R9-6 P4；`None` → 不加锁，既有行为零回归）。
+    ///
+    /// 只包「store 变更段」（upsert_node / upsert_edge / delete_node / flush）；
+    /// 不包 embed 计算与纯管线步（修正 2）。
+    pub write_gate: Option<Arc<Mutex<()>>>,
 }
 
 impl Default for WriterOptions {
@@ -129,23 +131,25 @@ impl Default for WriterOptions {
             id_base: None,
             on_write: None,
             flush_after_batch: true,
+            write_gate: None,
         }
     }
 }
 
 /// 真实写后端：`OverGraphStore` + 12 步门控管线。
 pub struct OverGraphWriterBackend {
-    store: Rc<RefCell<OverGraphStore>>,
+    store: Arc<OverGraphStore>,
     pipeline: WritePipeline,
     tau_initial: Arc<Mutex<f64>>,
     seq: AtomicU64,
     media_dir: Option<PathBuf>,
     media_seq: AtomicU64,
-    embed: Option<Rc<dyn Embed>>,
+    embed: Option<Arc<dyn Embed>>,
     id_base: String,
     on_write: Option<Arc<dyn Fn() + Send + Sync>>,
     flush_after_batch: bool,
     flush_count: Arc<AtomicUsize>,
+    write_gate: Option<Arc<Mutex<()>>>,
 }
 
 impl OverGraphWriterBackend {
@@ -177,7 +181,7 @@ impl OverGraphWriterBackend {
         let pipeline = WritePipeline::new(steps).expect("R4 管线步骤序列必须是权威 PIPELINE_ORDER");
         let id_base = opts.id_base.unwrap_or_else(process_id_base);
         Self {
-            store: Rc::new(RefCell::new(store)),
+            store: Arc::new(store),
             pipeline,
             tau_initial: tau,
             seq: AtomicU64::new(0),
@@ -188,7 +192,15 @@ impl OverGraphWriterBackend {
             on_write: opts.on_write,
             flush_after_batch: opts.flush_after_batch,
             flush_count: Arc::new(AtomicUsize::new(0)),
+            write_gate: opts.write_gate,
         }
+    }
+
+    /// 取写门（`None` → 不锁）。单锁无嵌套（修正 2）。
+    fn lock_write(&self) -> Option<MutexGuard<'_, ()>> {
+        self.write_gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     /// 后端自身 `flush()` 调用次数（T-F6/T-F8：batch 末尾 1 次 / 单条写 0 次）。
@@ -206,8 +218,8 @@ impl OverGraphWriterBackend {
     /// batch 末尾 flush（`flush_after_batch=true` 时才真正调用；失败只留痕不 panic）。
     fn flush_once(&self) {
         let result = {
-            let mut store = self.store.borrow_mut();
-            store.flush().map(|_| ())
+            let _guard = self.lock_write();
+            self.store.flush_shared().map(|_| ())
         };
         self.flush_count.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = result {
@@ -216,8 +228,8 @@ impl OverGraphWriterBackend {
     }
 
     /// 共享底层 store 句柄（测试读回 / 关闭 store 触发 503）。
-    pub fn store(&self) -> Rc<RefCell<OverGraphStore>> {
-        Rc::clone(&self.store)
+    pub fn store(&self) -> Arc<OverGraphStore> {
+        Arc::clone(&self.store)
     }
 
     /// 内容 → 向量（未注入 embed 或任一 `EmbedError` → `None`，软降级写无向量节点）。
@@ -228,28 +240,16 @@ impl OverGraphWriterBackend {
     /// `UpsertNode{EpisodeNode}`，带 dense 降级：`dense_vector: Some(v)` 被引擎拒（D8 非 dense 库）
     /// → retry 一次 `None` 落库；`None` 也 Err 才冒泡（P1）。
     fn upsert_episode_node(
-        store: &mut OverGraphStore,
+        store: &OverGraphStore,
         key: String,
         props: Props,
         dense: Option<Vec<f32>>,
     ) -> Result<(), StoreError> {
         let had_dense = dense.is_some();
-        let first = store.execute(&Query::UpsertNode {
-            label: NodeLabel::EpisodeNode,
-            key: key.clone(),
-            props: props.clone(),
-            dense_vector: dense,
-        });
+        let first = store.upsert_node(NodeLabel::EpisodeNode, &key, &props, dense.as_deref());
         match first {
-            Ok(_) => Ok(()),
-            Err(_) if had_dense => store
-                .execute(&Query::UpsertNode {
-                    label: NodeLabel::EpisodeNode,
-                    key,
-                    props,
-                    dense_vector: None,
-                })
-                .map(|_| ()),
+            Ok(()) => Ok(()),
+            Err(_) if had_dense => store.upsert_node(NodeLabel::EpisodeNode, &key, &props, None),
             Err(e) => Err(e),
         }
     }
@@ -296,8 +296,8 @@ impl OverGraphWriterBackend {
         props.insert("created_at".to_string(), PropValue::Float(input.created_at));
         let dense = self.embed_content(&input.content);
         {
-            let mut store = self.store.borrow_mut();
-            Self::upsert_episode_node(&mut store, episode_id.to_string(), props, dense)?;
+            let _guard = self.lock_write();
+            Self::upsert_episode_node(&self.store, episode_id.to_string(), props, dense)?;
         }
         self.notify_write();
         Ok(())
@@ -305,14 +305,9 @@ impl OverGraphWriterBackend {
 
     /// 读 `EpisodeNode` props（`None` = 不存在；`Err` = store 错误/已关闭）。
     fn read_episode_props(&self, episode_id: &str) -> Result<Option<Props>, StoreError> {
-        let mut store = self.store.borrow_mut();
-        match store.execute(&Query::GetNode {
-            label: NodeLabel::EpisodeNode,
-            key: episode_id.to_string(),
-        })? {
-            QueryResult::Nodes(rows) => Ok(rows.into_iter().next().map(|(_, props)| props)),
-            QueryResult::Empty => Ok(None),
-            _ => Ok(None),
+        match self.store.get_node(NodeLabel::EpisodeNode, episode_id)? {
+            Some((_, props)) => Ok(Some(props)),
+            None => Ok(None),
         }
     }
 }
@@ -398,8 +393,8 @@ impl WriterBackend for OverGraphWriterBackend {
         props.insert("created_at".to_string(), PropValue::Float(created_at));
 
         {
-            let mut store = self.store.borrow_mut();
-            if let Err(e) = Self::upsert_episode_node(&mut store, new_id.clone(), props, dense) {
+            let _guard = self.lock_write();
+            if let Err(e) = Self::upsert_episode_node(&self.store, new_id.clone(), props, dense) {
                 return PromoteOutcome::Unavailable {
                     message: e.to_string(),
                 };
@@ -500,9 +495,9 @@ impl WriterBackend for OverGraphWriterBackend {
         };
         props.insert("archived".to_string(), PropValue::Str("false".to_string()));
         {
-            let mut store = self.store.borrow_mut();
+            let _guard = self.lock_write();
             if let Err(e) =
-                Self::upsert_episode_node(&mut store, episode_id.to_string(), props, Some(dense))
+                Self::upsert_episode_node(&self.store, episode_id.to_string(), props, Some(dense))
             {
                 return RestoreOutcome::Unavailable {
                     message: e.to_string(),
@@ -523,28 +518,23 @@ impl WriterBackend for OverGraphWriterBackend {
     /// 按命名空间 DETACH DELETE：`SessionNode{key=ns}` 的 `SESSION_MEMBER` 关联 Episode
     /// 逐个 `DeleteNode{EpisodeNode}`，再 `DeleteNode{SessionNode}`；无 SessionNode → `Deleted{0}`。
     fn delete_namespace(&self, namespace: &str) -> DeleteNamespaceOutcome {
-        let mut store = self.store.borrow_mut();
-        match store.execute(&Query::GetNode {
-            label: NodeLabel::SessionNode,
-            key: namespace.to_string(),
-        }) {
-            Ok(QueryResult::Empty) => return DeleteNamespaceOutcome::Deleted { count: 0 },
-            Ok(_) => {}
+        match self.store.get_node(NodeLabel::SessionNode, namespace) {
+            Ok(None) => return DeleteNamespaceOutcome::Deleted { count: 0 },
+            Ok(Some(_)) => {}
             Err(e) => {
                 return DeleteNamespaceOutcome::Unavailable {
                     message: e.to_string(),
                 };
             }
         }
-        let edges = match store.execute(&Query::GetEdges {
-            node: NodeRef {
+        let edges = match self.store.edges(
+            &NodeRef {
                 label: NodeLabel::SessionNode,
                 key: namespace.to_string(),
             },
-            label: Some(EdgeLabel::SessionMember),
-        }) {
-            Ok(QueryResult::Edges(edges)) => edges,
-            Ok(_) => Vec::new(),
+            Some(EdgeLabel::SessionMember),
+        ) {
+            Ok(edges) => edges,
             Err(e) => {
                 return DeleteNamespaceOutcome::Unavailable {
                     message: e.to_string(),
@@ -552,27 +542,24 @@ impl WriterBackend for OverGraphWriterBackend {
             }
         };
         let mut count = 0usize;
-        for edge in &edges {
-            if edge.to.label != NodeLabel::EpisodeNode {
-                continue;
+        {
+            let _guard = self.lock_write();
+            for edge in &edges {
+                if edge.to.label != NodeLabel::EpisodeNode {
+                    continue;
+                }
+                if let Err(e) = self.store.delete_node(NodeLabel::EpisodeNode, &edge.to.key) {
+                    return DeleteNamespaceOutcome::Unavailable {
+                        message: e.to_string(),
+                    };
+                }
+                count += 1;
             }
-            if let Err(e) = store.execute(&Query::DeleteNode {
-                label: NodeLabel::EpisodeNode,
-                key: edge.to.key.clone(),
-            }) {
+            if let Err(e) = self.store.delete_node(NodeLabel::SessionNode, namespace) {
                 return DeleteNamespaceOutcome::Unavailable {
                     message: e.to_string(),
                 };
             }
-            count += 1;
-        }
-        if let Err(e) = store.execute(&Query::DeleteNode {
-            label: NodeLabel::SessionNode,
-            key: namespace.to_string(),
-        }) {
-            return DeleteNamespaceOutcome::Unavailable {
-                message: e.to_string(),
-            };
         }
         DeleteNamespaceOutcome::Deleted { count }
     }
@@ -585,15 +572,10 @@ impl WriterBackend for OverGraphWriterBackend {
     ///   `REL_<p>`）；`relation` 落边 props；节点为 `OntologyEntity{name}`。
     /// - error_details 最多 3 条、每条截断 80 字符。
     fn write_relations(&self, items: &[RelationItem]) -> RelationsOutcome {
-        {
-            let mut store = self.store.borrow_mut();
-            if let Err(e) = store.execute(&Query::CountNodes {
-                label: Some(NodeLabel::OntologyEntity),
-            }) {
-                return RelationsOutcome::Unavailable {
-                    message: e.to_string(),
-                };
-            }
+        if let Err(e) = self.store.count_nodes(Some(NodeLabel::OntologyEntity)) {
+            return RelationsOutcome::Unavailable {
+                message: e.to_string(),
+            };
         }
         let total = items.len();
         let mut created = 0usize;
@@ -612,44 +594,37 @@ impl WriterBackend for OverGraphWriterBackend {
             } else {
                 EdgeLabel::Rel(item.edge_type.clone())
             };
-            let mut store = self.store.borrow_mut();
             let mut subj_props = Props::new();
             subj_props.insert("name".to_string(), PropValue::Str(subj.to_string()));
             let mut obj_props = Props::new();
             obj_props.insert("name".to_string(), PropValue::Str(obj.to_string()));
             let mut edge_props = Props::new();
             edge_props.insert("relation".to_string(), PropValue::Str(rel.to_string()));
-            let result = store
-                .execute(&Query::UpsertNode {
-                    label: NodeLabel::OntologyEntity,
-                    key: subj.to_string(),
-                    props: subj_props,
-                    dense_vector: None,
-                })
-                .and_then(|_| {
-                    store.execute(&Query::UpsertNode {
-                        label: NodeLabel::OntologyEntity,
-                        key: obj.to_string(),
-                        props: obj_props,
-                        dense_vector: None,
+            let result = {
+                let _guard = self.lock_write();
+                self.store
+                    .upsert_node(NodeLabel::OntologyEntity, subj, &subj_props, None)
+                    .and_then(|_| {
+                        self.store
+                            .upsert_node(NodeLabel::OntologyEntity, obj, &obj_props, None)
                     })
-                })
-                .and_then(|_| {
-                    store.execute(&Query::UpsertEdge {
-                        from: NodeRef {
-                            label: NodeLabel::OntologyEntity,
-                            key: subj.to_string(),
-                        },
-                        to: NodeRef {
-                            label: NodeLabel::OntologyEntity,
-                            key: obj.to_string(),
-                        },
-                        label,
-                        props: edge_props,
+                    .and_then(|_| {
+                        self.store.upsert_edge(
+                            &NodeRef {
+                                label: NodeLabel::OntologyEntity,
+                                key: subj.to_string(),
+                            },
+                            &NodeRef {
+                                label: NodeLabel::OntologyEntity,
+                                key: obj.to_string(),
+                            },
+                            &label,
+                            &edge_props,
+                        )
                     })
-                });
+            };
             match result {
-                Ok(_) => {
+                Ok(()) => {
                     created += 1;
                     self.notify_write();
                 }

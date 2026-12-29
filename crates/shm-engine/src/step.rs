@@ -54,7 +54,7 @@ pub enum StepOutcome {
 }
 
 /// 可替换步骤（每步实现 `run`；步骤算法留 M3 后续子任务）。
-pub trait PipelineStep {
+pub trait PipelineStep: Send + Sync {
     /// 本步 id（须与 `PIPELINE_ORDER` 对应位置一致）。
     fn id(&self) -> WriteStepId;
     /// 是否启用（RPE 默认关；禁用步不执行、不计数）。
@@ -241,7 +241,7 @@ impl PipelineStep for TauRegisterStep {
 }
 
 /// 可替换 SSM 分类器（默认确定性 keep；真实 ML 权重留后续）。
-pub trait SsmClassifier {
+pub trait SsmClassifier: Send + Sync {
     /// `force_promote` 由调用方先行判定（绕过）；此处仅决定「keep 与否」。
     fn should_keep(&self, content_len: usize, force_promote: bool) -> bool;
 }

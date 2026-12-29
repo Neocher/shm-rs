@@ -25,14 +25,15 @@ fn no_env() -> BTreeMap<String, String> {
 // ------------------------------------------------------------------ 断言 #1
 
 #[test]
-fn parses_full_defaults_yaml_233_lines() {
+fn parses_full_defaults_yaml_235_lines() {
     let path = repo_defaults_path();
     let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
-    // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233。
+    // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233；
+    // R9-6 新增 api.workers / api.request_queue 两行 → 233 + 2 = 235。
     assert_eq!(
         text.lines().count(),
-        233,
-        "true defaults.yaml must be 233 lines"
+        235,
+        "true defaults.yaml must be 235 lines"
     );
 
     let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");
@@ -41,6 +42,9 @@ fn parses_full_defaults_yaml_233_lines() {
     assert_eq!(api.port, 8000);
     assert_eq!(api.log_level, "INFO");
     assert_eq!(api.cors_origins, vec!["*".to_string()]);
+    // R9-6 P2：api.workers 默认 4；request_queue 默认 0（auto）。
+    assert_eq!(api.workers, 4);
+    assert_eq!(api.request_queue, 0);
 
     // 嵌套 + 类型（3 层 / bool / float / int / inline list）
     assert!(
