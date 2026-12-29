@@ -17,7 +17,8 @@ use overgraph::{
 use shm_store::{IndexError, NodeLabel, StoreError, VectorIndex};
 
 use crate::dense::{
-    DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits, validate_dense_vector,
+    DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits_batched,
+    validate_dense_vector,
 };
 use crate::error::to_store_error;
 
@@ -88,7 +89,7 @@ impl VectorIndex for OverGraphVectorIndex {
             .db
             .vector_search(&req)
             .map_err(|e| IndexError::NotFound(e.to_string()))?;
-        map_hits(&self.db, hits).map_err(|e| IndexError::NotFound(e.to_string()))
+        map_hits_batched(&self.db, hits).map_err(|e| IndexError::NotFound(e.to_string()))
     }
 
     fn insert(&mut self, id: String, vec: &[f32]) -> Result<(), IndexError> {

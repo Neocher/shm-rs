@@ -302,6 +302,15 @@ pub trait StoreBackend {
         None
     }
 
+    /// 批量富化摘要（R9-2 消 N+1）：一次批量读全部 `ids`；返回与 `ids` 按位置对齐
+    /// （缺失/读失败项 `None` → 序列化器逐项回退 legacy）。
+    ///
+    /// 默认实现逐条回落 [`Self::node_summary`]（`InMemoryStoreBackend` 等零改动）；
+    /// 真实 OverGraph 后端覆写为一次 `get_nodes_batch`。
+    fn node_summaries(&self, ids: &[String]) -> Vec<Option<NodeSummary>> {
+        ids.iter().map(|id| self.node_summary(id)).collect()
+    }
+
     /// 读节点溯源链（R7-25 `GET /memories/audit/{node_id}`）。
     ///
     /// `None` = 溯源链不可用 → 503 `{"detail":"Audit chain not available"}`；

@@ -59,15 +59,31 @@ pub fn build_vector_search_request(
     })
 }
 
-/// 命中 → `(key, score)`：`node_id` 反查 key；`get_node` 返回 `None` 按 Python 兜底
-/// `str(node_id)`（对齐 `overgraph_store.py` 的 `keys.get(node_id, str(node_id))`）。
-pub fn map_hits(
+/// 批量命中 → `(key, score)`（R9-2 消 N+1）：一次 `get_nodes(&ids)` 取回全部命中节点，
+/// 顺序与 `hits` 严格对齐；`None` 按 Python 兜底 `str(node_id)`
+/// （对齐 `overgraph_store.py` 的 `keys.get(node_id, str(node_id))`）。
+///
+/// 空 hits 直接短路（不调引擎）。`get_nodes` 返回长度 != ids 长度 → 显式 `Err`
+/// （不 zip 静默截断）。
+pub fn map_hits_batched(
     db: &DatabaseEngine,
     hits: Vec<VectorHit>,
 ) -> Result<Vec<(String, f32)>, StoreError> {
+    if hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<u64> = hits.iter().map(|h| h.node_id).collect();
+    let nodes = db.get_nodes(&ids).map_err(to_store_error)?;
+    if nodes.len() != ids.len() {
+        return Err(StoreError::Other(format!(
+            "get_nodes returned {} nodes for {} ids",
+            nodes.len(),
+            ids.len()
+        )));
+    }
     let mut out = Vec::with_capacity(hits.len());
-    for hit in hits {
-        let key = match db.get_node(hit.node_id).map_err(to_store_error)? {
+    for (hit, node_opt) in hits.into_iter().zip(nodes) {
+        let key = match node_opt {
             Some(node) => node.key,
             None => hit.node_id.to_string(),
         };
