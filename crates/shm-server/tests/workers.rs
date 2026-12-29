@@ -629,11 +629,24 @@ fn w7_shutdown_wakes_accept_within_one_second() {
     let server = Server::bind("127.0.0.1", 0).expect("bind");
     let addr = server.local_addr().expect("addr");
     let flag = server.shutdown_handle();
+    let wakeups = server.accept_wakeups_handle();
     let join = thread::spawn(move || {
         server.serve_with(cfg, None).expect("serve_with returns Ok");
     });
     // 确认 accept 线程在跑：一次 /health 200。
     assert_eq!(status_of(&roundtrip(addr, &get_raw("/health"))), 200);
+
+    // W7 分辨力断言（Reviewer B1）：空闲 350ms 内 accept 唤醒次数必须落在 1..=3
+    // （poll 200ms → 1–2 次；回退旧式非阻塞 accept + sleep(10ms) 轮询 → ~35 次；计数器
+    // 若随旧循环一起被删 → 0 次，同样被 ≥1 抓住）。
+    let n0 = wakeups.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(350));
+    let n1 = wakeups.load(Ordering::SeqCst);
+    let delta = n1.saturating_sub(n0);
+    assert!(
+        (1..=3).contains(&delta),
+        "空闲 350ms 的 accept 唤醒次数必须在 1..=3（200ms poll），实际 {delta}（≈35 视为回退 10ms 轮询）"
+    );
 
     let t0 = Instant::now();
     flag.store(true, Ordering::SeqCst);
@@ -948,4 +961,33 @@ fn w13_handler_panic_isolated_and_worker_survives() {
 
     flag.store(true, Ordering::SeqCst);
     join.join().expect("server join");
+}
+
+// ------------------------------------------------------------------ W14 Arc 唯一性（退出钩子 close 原实例）
+
+/// 与 `main.rs` 退出钩子同口径：`AppContext`（含 store_backend/writer/retrieval 的 Arc 克隆）
+/// 全部 drop 之后，`Arc<OverGraphStore>` 唯一 → `Arc::get_mut` 可取原实例 `flush()/close()`，
+/// 与 `store.rs` 文档「克隆句柄不得调用 close()」一致。
+#[test]
+fn w14_store_arc_unique_after_context_drop() {
+    let _g = db_guard();
+    let dir = fresh_dir("w14");
+    let db_path = dir.join("shm_overgraph_db");
+    let store = OverGraphStore::open(&db_path).expect("open");
+    let shared = Arc::new(store);
+    let writer = OverGraphWriterBackend::with_options(
+        shared.as_ref().clone(),
+        WriterOptions {
+            flush_after_batch: false,
+            ..WriterOptions::default()
+        },
+    );
+    let cfg = dev_cfg(1, 0);
+    let ctx = build_ctx_with_writer(&cfg, Arc::clone(&shared), writer);
+    drop(ctx);
+    let mut shared = shared;
+    let s = Arc::get_mut(&mut shared).expect("AppContext drop 后 Arc 必须唯一");
+    s.flush().expect("flush on original instance");
+    s.close().expect("close on original instance");
+    cleanup(&dir);
 }

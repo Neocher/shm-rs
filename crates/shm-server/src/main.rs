@@ -100,7 +100,7 @@ fn run() -> Result<(), String> {
             ..WriterOptions::default()
         },
     );
-    let shared_store = writer.store();
+    let mut shared_store = writer.store();
     let store_backend = OverGraphStoreBackend::with_audit(Arc::clone(&shared_store), audit);
     let retrieval = OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed));
 
@@ -198,11 +198,21 @@ fn run() -> Result<(), String> {
     // 所有后台线程 join 后才 close，close 后无线程再触碰 store。
     let result = server.serve_with_context(http_cfg, ctx, None);
     shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
-        // R9-6：store 现为 `Arc<OverGraphStore>`；`flush/close` 仍 `&mut self`，
-        // 用克隆句柄（共享同一 DatabaseEngine）在全部后台线程 join 之后独占调用。
-        let mut s = (*shared_store).clone();
-        let _ = s.flush();
-        let _ = s.close();
+        // R9-6：store 为 `Arc<OverGraphStore>`；全部后台线程与 `AppContext` 已 drop，
+        // Arc 唯一引用 → `get_mut` 取原实例承担 `flush()/close()`（不靠克隆句柄 close，
+        // 与 `store.rs` 文档「克隆句柄不得调用 close()」一致）。兜底：若仍有他引用，
+        // 用克隆句柄 flush/close（共享同一 DatabaseEngine）。
+        match Arc::get_mut(&mut shared_store) {
+            Some(s) => {
+                let _ = s.flush();
+                let _ = s.close();
+            }
+            None => {
+                let mut s = (*shared_store).clone();
+                let _ = s.flush();
+                let _ = s.close();
+            }
+        }
     });
     result.map_err(|e| format!("serve failed: {e}"))
 }

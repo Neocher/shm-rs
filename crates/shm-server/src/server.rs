@@ -13,7 +13,7 @@
 use std::io::Read;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -33,6 +33,9 @@ const AUTO_QUEUE_PER_WORKER: usize = 256;
 pub struct Server {
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
+    /// accept 唤醒计数（每轮 `poll` 返回后 +1；R9-6 W7 分辨力断言：200ms poll ≈1–2 次，
+    /// 回退 10ms 轮询 ≈35 次/350ms）。
+    accept_wakeups: Arc<AtomicU64>,
 }
 
 impl Server {
@@ -46,6 +49,7 @@ impl Server {
         Ok(Server {
             listener,
             shutdown: Arc::new(AtomicBool::new(false)),
+            accept_wakeups: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -57,6 +61,16 @@ impl Server {
     /// 外部关闭句柄（测试 / 程序内触发；信号走 [`crate::signal::shutdown_requested`]）。
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shutdown)
+    }
+
+    /// accept 唤醒计数（每轮 `poll` 返回后 +1；W7 用它在 `Server` 移入线程后仍可观测）。
+    pub fn accept_wakeups(&self) -> u64 {
+        self.accept_wakeups.load(Ordering::SeqCst)
+    }
+
+    /// accept 唤醒计数的共享句柄（`Server` 移入线程后测试读取用）。
+    pub fn accept_wakeups_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.accept_wakeups)
     }
 
     /// 请求关闭（置位本地 flag）。
@@ -166,6 +180,8 @@ impl Server {
                 revents: 0,
             };
             let n = unsafe { libc::poll(&mut pfd, 1, ACCEPT_POLL_TIMEOUT_MS) };
+            // 每轮 poll 返回（含 200ms 超时）计数 +1：W7 断言空闲 350ms 内 ≤3 次（无忙轮询）。
+            self.accept_wakeups.fetch_add(1, Ordering::SeqCst);
             if self.is_shutting_down() {
                 return Ok(());
             }
