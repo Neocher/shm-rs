@@ -187,8 +187,11 @@ fn candidate_source_vector_real_other_channels_empty() {
     let hits = src.vector("q");
     assert!(!hits.is_empty());
     assert_eq!(hits[0].node_id, "e0");
-    assert!(src.bm25("q").is_empty(), "D9: bm25 通道空");
-    assert!(src.entity("q").is_empty(), "D9: entity 通道空");
+    assert!(
+        src.bm25("q").is_empty(),
+        "D2: 无 BM25 索引注入时 bm25 通道空"
+    );
+    assert!(src.entity("q").is_empty(), "D2: entity 通道空");
     assert!(
         src.vector("unknown-key").is_empty(),
         "embed 失败 → 空（软降级）"

@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use shm_http::Bm25Config;
 use shm_server::config::{
-    ApiConfig, Config, ConfigError, Value, coerce_value, parse_yaml, process_env,
+    ApiConfig, Config, ConfigError, Value, bm25_config_from, coerce_value, parse_yaml, process_env,
 };
 
 fn repo_defaults_path() -> PathBuf {
@@ -25,15 +26,17 @@ fn no_env() -> BTreeMap<String, String> {
 // ------------------------------------------------------------------ 断言 #1
 
 #[test]
-fn parses_full_defaults_yaml_235_lines() {
+fn parses_full_defaults_yaml_240_lines() {
     let path = repo_defaults_path();
     let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
     // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233；
-    // R9-6 新增 api.workers / api.request_queue 两行 → 233 + 2 = 235。
+    // R9-6 新增 api.workers / api.request_queue 两行 → 233 + 2 = 235；
+    // R9-7 新增 retrieval.bm25_*（1 行注释 + 3 键 + 1 行复用说明注释 = 5 行）→ 235 + 5 = 240
+    // （孔明裁定 A：随配置文档化更新该行数计数断言，非放宽；设计称「无行数断言」有误，记偏离）。
     assert_eq!(
         text.lines().count(),
-        235,
-        "true defaults.yaml must be 235 lines"
+        240,
+        "true defaults.yaml must be 240 lines"
     );
 
     let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");
@@ -424,4 +427,59 @@ fn parse_embed_endpoint_invalid_inputs_never_panic_and_fall_back() {
             "raw={raw:?}"
         );
     }
+}
+
+// ------------------------------------------------------------------ R9-7 retrieval.bm25_*
+
+/// R9-7：`bm25_config_from` 默认值（defaults.yaml 三键 + 复用 fusion_bm25_topk=100）。
+#[test]
+fn bm25_config_from_defaults() {
+    let config = Config::load(&repo_defaults_path(), &no_env()).expect("load defaults.yaml");
+    assert_eq!(bm25_config_from(&config), Bm25Config::default());
+    assert!(Bm25Config::default().enabled);
+    assert_eq!(Bm25Config::default().k1, 1.2);
+    assert_eq!(Bm25Config::default().b, 0.75);
+    assert_eq!(Bm25Config::default().top_k, 100);
+    // 缺 retrieval 段 → 全默认。
+    let cfg = Config::from_yaml_str("api:\n  host: \"127.0.0.1\"\n", &no_env()).expect("parse");
+    assert_eq!(bm25_config_from(&cfg), Bm25Config::default());
+}
+
+/// R9-7：`bm25_config_from` 覆盖生效（enabled / k1 / b / fusion_bm25_topk）。
+#[test]
+fn bm25_config_from_overrides() {
+    let yaml = "retrieval:\n  bm25_enabled: false\n  bm25_k1: 2.0\n  bm25_b: 0.5\n  fusion_bm25_topk: 50\n";
+    let cfg = Config::from_yaml_str(yaml, &no_env()).expect("parse");
+    let got = bm25_config_from(&cfg);
+    assert!(!got.enabled);
+    assert_eq!(got.k1, 2.0);
+    assert_eq!(got.b, 0.5);
+    assert_eq!(got.top_k, 50);
+    // 边界：b=0.0 / b=1.0 合法。
+    let cfg0 = Config::from_yaml_str("retrieval:\n  bm25_b: 0.0\n", &no_env()).expect("parse");
+    assert_eq!(bm25_config_from(&cfg0).b, 0.0);
+    let cfg1 = Config::from_yaml_str("retrieval:\n  bm25_b: 1.0\n", &no_env()).expect("parse");
+    assert_eq!(bm25_config_from(&cfg1).b, 1.0);
+}
+
+/// R9-7：`bm25_config_from` 非法值回落默认（k1 非有限/<=0 → 1.2；b 不在 [0,1]/非数 → 0.75；
+/// top_k 非正 → 100；enabled 非 bool → true）。
+#[test]
+fn bm25_config_from_fallbacks() {
+    let default = Bm25Config::default();
+    let bad = "retrieval:\n  bm25_enabled: notabool\n  bm25_k1: -1\n  bm25_b: 1.5\n  fusion_bm25_topk: 0\n";
+    let cfg = Config::from_yaml_str(bad, &no_env()).expect("parse bad");
+    assert_eq!(bm25_config_from(&cfg), default, "非法值全回落默认");
+
+    let bad_types = "retrieval:\n  bm25_k1: abc\n  bm25_b: nope\n  fusion_bm25_topk: xyz\n";
+    let cfg = Config::from_yaml_str(bad_types, &no_env()).expect("parse bad types");
+    assert_eq!(bm25_config_from(&cfg), default, "非法类型全回落默认");
+
+    let zeros = "retrieval:\n  bm25_k1: 0\n  bm25_b: -0.1\n  fusion_bm25_topk: -5\n";
+    let cfg = Config::from_yaml_str(zeros, &no_env()).expect("parse zeros");
+    assert_eq!(
+        bm25_config_from(&cfg),
+        default,
+        "k1=0 / b<0 / top_k<0 回落默认"
+    );
 }
