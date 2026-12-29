@@ -15,10 +15,12 @@ use shm_http::{
     FactExtractor, FactQueue, FactQueueConfig, FactQueueHandle, FactSink, FileDreamCandidateStore,
     HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend, OverGraphStoreBackend,
     OverGraphWriterBackend, WriterOptions, build_bm25_index_for_config,
+    build_entity_index_for_config,
 };
 use shm_server::config::{
-    Config, bm25_config_from, ef_search_config_from, flush_config_from, llm_config_from,
-    parse_embed_endpoint, process_env, process_env_with_dev_mode, resolve_data_dir,
+    Config, bm25_config_from, ef_search_config_from, entity_config_from, flush_config_from,
+    llm_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
+    resolve_data_dir,
 };
 use shm_server::flush::{FlushCounters, spawn_flush_scheduler_with_gate};
 use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
@@ -54,6 +56,8 @@ fn run() -> Result<(), String> {
     let dream_cfg = scheduler::dream_config_from(&config);
     let flush_cfg = flush_config_from(&config);
     let bm25_cfg = bm25_config_from(&config);
+    // R9-16：`retrieval.entity_enabled`（默认 true）+ 复用 `fusion_entity_topk`。
+    let entity_cfg = entity_config_from(&config);
     // R9-13：`llm` 段（`enabled` 默认 false → 无队列 → 零回归；`queue_capacity` 默认 1024）。
     let llm_cfg = llm_config_from(&config);
     // R9-12：ef_search（env `SHM_GRAPH__HNSW__EF_SEARCH` 优先 → config `graph.hnsw.ef_search`；
@@ -97,6 +101,28 @@ fn run() -> Result<(), String> {
             );
         }
         None => eprintln!("shm-server bm25: disabled (retrieval.bm25_enabled=false)"),
+    }
+    // R9-16：实体内存索引——启动建（fail-open：读错 → WARNING + 空索引，不阻断启动）。
+    // `entity_enabled=false` → 不建索引、不注入（entity 通道空 = 现状零回归）。
+    let build_start = std::time::Instant::now();
+    let entity_index = build_entity_index_for_config(&store, &entity_cfg);
+    let build_ms = build_start.elapsed().as_millis();
+    match &entity_index {
+        Some(index) => {
+            let stats = index
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stats();
+            eprintln!(
+                "shm-server entity: built index of {} entities in {build_ms}ms \
+                 (skipped_archived={}, skipped_invalid={}, top_k={})",
+                stats.total_entities,
+                stats.skipped_archived,
+                stats.skipped_invalid,
+                entity_cfg.top_k,
+            );
+        }
+        None => eprintln!("shm-server entity: disabled (retrieval.entity_enabled=false)"),
     }
     // R8W-3：dream 真实数据源（`store.clone()` 共享 DatabaseEngine 句柄；原实例仍持 flock）。
     let dream_source: Arc<dyn DreamDataSource> =
@@ -161,20 +187,29 @@ fn run() -> Result<(), String> {
             flush_after_batch: flush_cfg.flush_after_batch,
             write_gate: Some(Arc::clone(&write_gate)),
             bm25: bm25.clone(),
+            entities: entity_index.clone(),
             fact_queue: fact_queue.clone(),
             ..WriterOptions::default()
         },
     );
     let mut shared_store = writer.store();
     let store_backend = OverGraphStoreBackend::with_audit(Arc::clone(&shared_store), audit);
-    let retrieval = match bm25.clone() {
-        Some(index) => OverGraphRetrievalBackend::with_bm25(
+    let retrieval = match (bm25.clone(), entity_index.clone()) {
+        (Some(bm25_index), entity) => OverGraphRetrievalBackend::with_bm25_and_entity(
             Arc::clone(&shared_store),
             Box::new(embed),
-            index,
+            Some(bm25_index),
             bm25_cfg.top_k,
+            entity,
+            entity_cfg.top_k,
         ),
-        None => OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed)),
+        (None, Some(entity)) => OverGraphRetrievalBackend::with_entity_index(
+            Arc::clone(&shared_store),
+            Box::new(embed),
+            entity,
+            entity_cfg.top_k,
+        ),
+        (None, None) => OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed)),
     };
 
     // R9-12：启动预热（bind 前；只读 1 次 `vector_search_dense(q0, k=10)`；fail-open——

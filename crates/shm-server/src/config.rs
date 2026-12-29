@@ -820,6 +820,40 @@ pub fn bm25_config_from(config: &Config) -> shm_http::Bm25Config {
     }
 }
 
+// ------------------------------------------------------------------ R9-16 retrieval.entity_enabled
+
+/// R9-16：`retrieval.entity_enabled` + `fusion_entity_topk` → entity 通道配置。
+///
+/// - `entity_enabled` 非 bool/缺失 → 默认 `true`；
+/// - `fusion_entity_topk` 非正/非整数/缺失 → 默认 100（复用深度，同 `bm25_config_from` 的
+///   `top_k` 解析式）；
+/// - env `SHM_RETRIEVAL__ENTITY_ENABLED` / `SHM_RETRIEVAL__FUSION_ENTITY_TOPK` 走两段
+///   `apply_env_overrides` 自动生效。
+pub fn entity_config_from(config: &Config) -> shm_http::EntityConfig {
+    let default = shm_http::EntityConfig::default();
+    let enabled = config
+        .get("retrieval", "entity_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default.enabled);
+    let top_k = match config.get("retrieval", "fusion_entity_topk") {
+        Some(v) => {
+            if let Some(n) = v.as_i64() {
+                if n > 0 { n as usize } else { default.top_k }
+            } else if let Some(f) = v.as_f64() {
+                if f.is_finite() && f > 0.0 && f.fract() == 0.0 {
+                    f as usize
+                } else {
+                    default.top_k
+                }
+            } else {
+                default.top_k
+            }
+        }
+        None => default.top_k,
+    };
+    shm_http::EntityConfig { enabled, top_k }
+}
+
 // ------------------------------------------------------------------ R9-12 graph.hnsw.ef_search
 
 /// R9-12：`ef_search` 默认值（对齐 `config/defaults.yaml:50` `graph.hnsw.ef_search = 64`）。

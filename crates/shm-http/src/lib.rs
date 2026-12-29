@@ -30,6 +30,7 @@ pub mod dream_persist;
 pub mod dream_run;
 pub mod dream_status;
 pub mod embed;
+pub mod entity_index;
 pub mod fact_queue;
 pub mod handlers;
 pub mod memory_reads;
@@ -69,6 +70,10 @@ pub use dream_status::{
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
     EmbedError, FixedEmbedder, HttpEmbed,
+};
+pub use entity_index::{
+    DEFAULT_ENTITY_TOPK, EntityConfig, EntityIndex, EntityIndexStats, build_entity_index,
+    build_entity_index_for_config, substring_eligible,
 };
 pub use fact_queue::{
     DEFAULT_QUEUE_CAPACITY, DEFAULT_SHUTDOWN_TIMEOUT, FACT_AUDIT_REASON, FactExtractor, FactJob,
