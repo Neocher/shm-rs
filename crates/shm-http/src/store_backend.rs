@@ -275,6 +275,28 @@ impl StoreBackend for OverGraphStoreBackend {
         }
     }
 
+    /// 批量富化摘要（R9-2）：一次 `get_nodes_batch(EpisodeNode, ids)` 反查全部 key；
+    /// 返回与 `ids` 按位置对齐（缺失 = `None` → 序列化器逐项回退 legacy）。
+    ///
+    /// P3：批量读 `Err`（含已关闭）或长度不齐 → 回落逐条 [`Self::node_summary`]，
+    /// 保持 legacy 语义（单读失败同样 `None`，不 5xx）。
+    fn node_summaries(&self, ids: &[String]) -> Vec<Option<NodeSummary>> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let res = self
+            .store
+            .borrow()
+            .get_nodes_batch(NodeLabel::EpisodeNode, ids);
+        match res {
+            Ok(views) if views.len() == ids.len() => views
+                .into_iter()
+                .map(|v| v.map(|(key, props)| summary_from_props(&key, &props)))
+                .collect(),
+            _ => ids.iter().map(|id| self.node_summary(id)).collect(),
+        }
+    }
+
     /// 读节点溯源链（R7-25 / R8W-3）：有 audit 侧车 → 委托 [`AuditBackend::trace`]；
     /// 未配置 / 缺文件 / IO 失败 → `None`（handler 503 `Audit chain not available`）。
     fn get_audit_trace(&self, node_id: &str) -> Option<crate::AuditTrace> {

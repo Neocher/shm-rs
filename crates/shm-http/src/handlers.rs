@@ -1539,12 +1539,15 @@ pub fn serialize_results_legacy(items: &[FusedItem]) -> String {
 /// 字段顺序 `node_id,content,score,tau_value,source,hyperedge_id,community_id,
 /// created_at,retrieval_level,risk_level,modality`；`node_summary=None` 该项回退 legacy。
 fn serialize_retrieve_items(items: &[FusedItem], store: &dyn crate::StoreBackend) -> String {
+    // R9-2：一次批量读全部摘要（与 items 按位置对齐），消除 top_k 次单读 `Query::GetNode`。
+    let ids: Vec<String> = items.iter().map(|it| it.node_id.clone()).collect();
+    let summaries = store.node_summaries(&ids);
     let mut out = String::from("[");
     for (i, it) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        match store.node_summary(&it.node_id) {
+        match summaries.get(i).and_then(|s| s.as_ref()) {
             Some(s) => out.push_str(&format!(
                 "{{\"node_id\":\"{}\",\"content\":\"{}\",\"score\":{},\"tau_value\":{},\"source\":\"{}\",\"hyperedge_id\":null,\"community_id\":null,\"created_at\":{},\"retrieval_level\":\"l1_faiss\",\"risk_level\":\"none\",\"modality\":null}}",
                 json_escape(&it.node_id),
@@ -1566,12 +1569,15 @@ fn serialize_retrieve_items(items: &[FusedItem], store: &dyn crate::StoreBackend
 /// 键集恰 `{node_id,content,faiss_id,score}`（`faiss_id` 恒 0，D-faiss；无 sources/multi）；
 /// `node_summary=None` 该项回退 legacy。
 fn serialize_vector_items(items: &[FusedItem], store: &dyn crate::StoreBackend) -> String {
+    // R9-2：一次批量读全部摘要（与 items 按位置对齐），消除 limit 次单读 `Query::GetNode`。
+    let ids: Vec<String> = items.iter().map(|it| it.node_id.clone()).collect();
+    let summaries = store.node_summaries(&ids);
     let mut out = String::from("[");
     for (i, it) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        match store.node_summary(&it.node_id) {
+        match summaries.get(i).and_then(|s| s.as_ref()) {
             Some(s) => out.push_str(&format!(
                 "{{\"node_id\":\"{}\",\"content\":\"{}\",\"faiss_id\":0,\"score\":{}}}",
                 json_escape(&it.node_id),

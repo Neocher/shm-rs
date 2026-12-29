@@ -3,16 +3,19 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use overgraph::{
     DatabaseEngine, DbOptions, DenseMetric, DenseVectorConfig, Direction, HnswConfig,
-    NeighborOptions, PageRequest,
+    NeighborOptions, NodeKeyQuery, PageRequest, VectorHit,
 };
 use shm_store::query::{EdgeRef, NodeRef, PropValue, Props, Query, QueryResult, ReturnExpr};
 use shm_store::{NodeLabel, Store, StoreError, StoreStats};
 
 use crate::dense::{
-    DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits, validate_dense_vector,
+    DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits_batched,
+    validate_dense_vector,
 };
 use crate::error::{edge_label, node_label, to_store_error};
 use crate::tx::OverGraphTx;
@@ -27,6 +30,12 @@ pub struct OverGraphStore {
     /// 其生命周期决定 flock 释放时机，故显式豁免 dead_code。
     #[allow(dead_code)]
     lock_file: Option<File>,
+    /// 批量读调用计数（R9-2，P1：instrumentation，测试与观测用）。
+    ///
+    /// 只在真正发出批量读时 +1：`map_hits`（一次 `get_nodes`）与 `get_nodes_batch`
+    /// （一次 `get_nodes_by_keys`）。是「批量读调用次数」，不是每个 hit +1；
+    /// 空输入短路不计数。共享句柄克隆共享同一计数器。`Relaxed` 足够（仅观测）。
+    read_counts: Arc<AtomicUsize>,
 }
 
 /// 锁文件兄弟路径：`<db_dir>.lock`（不污染 DB 目录，保 pristine 口径）。
@@ -51,6 +60,7 @@ impl Clone for OverGraphStore {
         Self {
             db: self.db.clone(),
             lock_file: None,
+            read_counts: Arc::clone(&self.read_counts),
         }
     }
 }
@@ -63,6 +73,7 @@ impl OverGraphStore {
         Ok(Self {
             db: Some(db),
             lock_file: None,
+            read_counts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -81,6 +92,7 @@ impl OverGraphStore {
         Ok(Self {
             db: Some(db),
             lock_file: None,
+            read_counts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -101,6 +113,7 @@ impl OverGraphStore {
         Ok(Self {
             db: Some(db),
             lock_file: Some(lock_file),
+            read_counts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -114,6 +127,7 @@ impl OverGraphStore {
         Ok(Self {
             db: Some(db),
             lock_file: None,
+            read_counts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -140,7 +154,8 @@ impl OverGraphStore {
     /// - `label_filter` 为 `None`/空 → 默认 `[EpisodeNode]`（Python `labels = ... if
     ///   label_filter else [LABEL_EPISODE]` 同语义）。
     /// - `ef_search` 恒 `DENSE_EF_SEARCH`（对齐 `defaults.yaml:50`）。
-    /// - 命中经 `map_hits` 反查 key；`get_node` 缺失按 `str(node_id)` 兜底。
+    /// - 命中经 [`Self::map_hits`] 批量反查 key（一次 `get_nodes`，R9-2）；缺失按
+    ///   `str(node_id)` 兜底。
     ///
     /// 与冻结 `Query::VectorSearch`（`execute` 走 `build_vector_search_request(.., None, ..)`
     /// label_filter=None）**有意不同**：本方法可显式传 `[EpisodeNode]`，对齐 Python 默认；
@@ -159,7 +174,61 @@ impl OverGraphStore {
         let req = build_vector_search_request(query, k, Some(&labels), DENSE_EF_SEARCH)
             .map_err(|e| StoreError::Other(e.to_string()))?;
         let hits = self.db()?.vector_search(&req).map_err(to_store_error)?;
-        map_hits(self.db()?, hits)
+        self.map_hits(hits)
+    }
+
+    /// 批量读调用计数（R9-2，P1）：`map_hits` / `get_nodes_batch` 实际发出批量读时 +1。
+    pub fn read_counts(&self) -> usize {
+        self.read_counts.load(Ordering::Relaxed)
+    }
+
+    /// 命中 → `(key, score)`（R9-2，批量）：一次 `get_nodes(&ids)` 取回全部命中节点，
+    /// 顺序与 `hits` 严格对齐；`None` 兜底 `str(node_id)`。空 hits 短路（不调引擎、不计数）。
+    /// 每次真实批量读调用计数 +1（`read_counts()`）。
+    pub fn map_hits(&self, hits: Vec<VectorHit>) -> Result<Vec<(String, f32)>, StoreError> {
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read_counts.fetch_add(1, Ordering::Relaxed);
+        map_hits_batched(self.db()?, hits)
+    }
+
+    /// 按 key 批量反查节点（R9-2，方案 A 的 helper：直接 `get_nodes_by_keys`，绕过冻结
+    /// `execute`）：返回与 `keys` 按位置对齐的 `Vec<Option<(key, props)>>`（缺失 = `None`）。
+    ///
+    /// - `keys` 空 → 直接 `Vec::new()`（不调引擎、不计数）。
+    /// - 引擎返回长度 != `keys.len()` → 显式 `Err`（不 zip 静默截断）。
+    /// - 读失败（含已关闭）→ 显式 `Err`。
+    /// - 每次真实批量读调用计数 +1（`read_counts()`）。
+    pub fn get_nodes_batch(
+        &self,
+        label: NodeLabel,
+        keys: &[String],
+    ) -> Result<Vec<Option<(String, Props)>>, StoreError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read_counts.fetch_add(1, Ordering::Relaxed);
+        let db = self.db()?;
+        let queries: Vec<NodeKeyQuery> = keys
+            .iter()
+            .map(|key| NodeKeyQuery {
+                label: label.as_str().to_string(),
+                key: key.clone(),
+            })
+            .collect();
+        let views = db.get_nodes_by_keys(&queries).map_err(to_store_error)?;
+        if views.len() != keys.len() {
+            return Err(StoreError::Other(format!(
+                "get_nodes_by_keys returned {} nodes for {} keys",
+                views.len(),
+                keys.len()
+            )));
+        }
+        Ok(views
+            .into_iter()
+            .map(|v| v.map(|node| (node.key, props_from_overgraph(&node.props))))
+            .collect())
     }
 
     /// 按单 label 分页枚举节点（至多 `limit` 个），返回 `(key, props)`（R8W-1 修正 2）。
@@ -432,7 +501,7 @@ impl Store for OverGraphStore {
                 let req = build_vector_search_request(query, *k, None, DENSE_EF_SEARCH)
                     .map_err(|e| StoreError::Other(e.to_string()))?;
                 let hits = db.vector_search(&req).map_err(to_store_error)?;
-                Ok(QueryResult::VectorHits(map_hits(db, hits)?))
+                Ok(QueryResult::VectorHits(self.map_hits(hits)?))
             }
             Query::BareReturn { exprs } => {
                 let mut rows: Vec<BTreeMap<String, PropValue>> = Vec::new();
