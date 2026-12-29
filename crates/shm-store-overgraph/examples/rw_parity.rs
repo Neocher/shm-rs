@@ -4,6 +4,9 @@
 //! 写集节点 key+props / 写集边三元组+props / 向量 top-k），供
 //! `scripts/capture_rw_parity.py` 与 Python `overgraph` 绑定层对拍。
 //!
+//! 退出码：0 成功 / 2 用法 / 3 读 write_set 失败 / 4 运行失败 /
+//! 5 路径命中生产 `data/shm_overgraph_db`（`is_production_path` 硬拒，不打开）。
+//!
 //! - 经 `OverGraphStore::open_dense` 打开副本，写集走冻结 `Store::execute`
 //!   （`UpsertNode`/`UpsertEdge`/`GetNode`/`CountNodes`/`GetEdges`）。
 //! - 向量面走 `OverGraphStore::vector_search_dense(query, k, Some([EpisodeNode]))`
@@ -273,6 +276,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let copy_dir = Path::new(&args[1]);
+    if shm_store_overgraph::is_production_path(copy_dir) {
+        eprintln!("refuse: 生产 data/ 路径 {}，拒绝打开", copy_dir.display());
+        return ExitCode::from(5);
+    }
     let ws_text = match fs::read_to_string(&args[2]) {
         Ok(t) => t,
         Err(e) => {
