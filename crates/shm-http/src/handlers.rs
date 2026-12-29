@@ -428,7 +428,7 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         include_audit,
     };
     let result = ctx.retrieval.retrieve(&rreq);
-    let results = serialize_retrieve_items(&result.results, ctx.store.as_ref());
+    let results = serialize_retrieve_items(&result.results, ctx.store.as_ref(), ctx.now() as f64);
     HttpResponse::json(
         200,
         format!(
@@ -1572,7 +1572,11 @@ pub fn serialize_results_legacy(items: &[FusedItem]) -> String {
 ///
 /// 字段顺序 `node_id,content,score,tau_value,source,hyperedge_id,community_id,
 /// created_at,retrieval_level,risk_level,modality`；`node_summary=None` 该项回退 legacy。
-fn serialize_retrieve_items(items: &[FusedItem], store: &dyn crate::StoreBackend) -> String {
+fn serialize_retrieve_items(
+    items: &[FusedItem],
+    store: &dyn crate::StoreBackend,
+    now: f64,
+) -> String {
     // R9-2：一次批量读全部摘要（与 items 按位置对齐），消除 top_k 次单读 `Query::GetNode`。
     let ids: Vec<String> = items.iter().map(|it| it.node_id.clone()).collect();
     let summaries = store.node_summaries(&ids);
@@ -1583,19 +1587,56 @@ fn serialize_retrieve_items(items: &[FusedItem], store: &dyn crate::StoreBackend
         }
         match summaries.get(i).and_then(|s| s.as_ref()) {
             Some(s) => out.push_str(&format!(
-                "{{\"node_id\":\"{}\",\"content\":\"{}\",\"score\":{},\"tau_value\":{},\"source\":\"{}\",\"hyperedge_id\":null,\"community_id\":null,\"created_at\":{},\"retrieval_level\":\"l1_faiss\",\"risk_level\":\"none\",\"modality\":null}}",
+                "{{\"node_id\":\"{}\",\"content\":\"{}\",\"score\":{},\"tau_value\":{},\"source\":\"{}\",\"hyperedge_id\":null,\"community_id\":null,\"created_at\":{},\"retrieval_level\":\"{}\",\"risk_level\":\"none\",\"modality\":null}}",
                 json_escape(&it.node_id),
                 json_escape(&s.content),
                 it.score,
-                s.tau_value,
+                tau_for_item(now, s.created_at),
                 json_escape(&s.source),
-                s.created_at
+                s.created_at,
+                retrieval_level_of(it.sources)
             )),
             None => out.push_str(&legacy_item_json(it)),
         }
     }
     out.push(']');
     out
+}
+
+/// 单条结果的 τ 值（R9-8）：由 `(now, created_at)` 实时计算（`TauConfig::default()`，
+/// `tau_initial=1.0 / decay=1800s / Exp`），不再读节点 `tau_value` prop（该 prop 从未被
+/// 写入 → 恒 0.0 的根因）。
+///
+/// 有限性守卫：任一输入非有限 → `0.0`；结果非有限 → `0.0`（保证 JSON 不含 NaN/Inf）；
+/// 有限结果再钳到 `[0, 1]`（默认配置下 τ 恒 ∈ [0, tau_initial]）。
+pub fn tau_for_item(now: f64, created_at: f64) -> f64 {
+    if !now.is_finite() || !created_at.is_finite() {
+        return 0.0;
+    }
+    let tau = shm_engine::tau_value(now, created_at, &TauConfig::default());
+    if tau.is_finite() {
+        tau.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// `FusedItem.sources` 位掩码 → `retrieval_level`（R9-8，对齐 Python `query_router.py`
+/// 的 level 词汇 `l1_faiss` / `bm25` / `entity_match` / `fusion_multi` / `hypergraph`）。
+///
+/// 只看 4 个已知通道位（先 `& 0b1111` 忽略未知高位 bit）；多位 → `"fusion_multi"`；
+/// 0 → `"hypergraph"`（防御）。`SRC_EXPANSION` 单独值映射 `"graph_expansion"`（扩展恒
+/// 伴随种子位，实际不可达，防御性保留）。
+pub fn retrieval_level_of(sources: u8) -> &'static str {
+    let masked = sources & 0b1111;
+    match masked {
+        0 => "hypergraph",
+        shm_retrieval::SRC_VECTOR => "l1_faiss",
+        shm_retrieval::SRC_BM25 => "bm25",
+        shm_retrieval::SRC_ENTITY => "entity_match",
+        shm_retrieval::SRC_EXPANSION => "graph_expansion",
+        _ => "fusion_multi",
+    }
 }
 
 /// search_vector 结果项 → enriched 4 字段 JSON 数组（R8W-4）。
