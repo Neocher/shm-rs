@@ -45,6 +45,9 @@ case "$cmd" in
     python3 -m unittest discover -s scripts
     ;;
   verify)
+    # pdd-kit 的 Verus account builds 落到 Orca 盘，不占根盘 ~/.pdd-kit/verus/targets（会涨到 30G+）。
+    # 只在本分支 export，不影响 fmt/clippy/test 的普通 cargo（它们走 .cargo/config.toml 的共享 target）。
+    export CARGO_TARGET_DIR="${PDD_KIT_TARGET_DIR:-/home/user/orca/pdd-kit-targets}"
     echo "== pdd-kit tool verus ready"
     pdd-kit tool verus ready
     for CRATE in "${CRATES[@]}"; do
