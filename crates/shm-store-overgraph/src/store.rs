@@ -36,6 +36,12 @@ pub struct OverGraphStore {
     /// （一次 `get_nodes_by_keys`）。是「批量读调用次数」，不是每个 hit +1；
     /// 空输入短路不计数。共享句柄克隆共享同一计数器。`Relaxed` 足够（仅观测）。
     read_counts: Arc<AtomicUsize>,
+    /// R9-12：向量搜索候选集大小（`VectorSearchRequest.ef_search`）。
+    ///
+    /// `open` / `open_dense` / `open_locked` / `connect` 初值 `DENSE_EF_SEARCH`（64，对齐
+    /// Python `defaults.yaml:50`）；`with_ef_search` / `set_ef_search` 可覆盖。
+    /// 值类型：`Clone` 按值复制（不共享）。
+    ef_search: usize,
 }
 
 /// 锁文件兄弟路径：`<db_dir>.lock`（不污染 DB 目录，保 pristine 口径）。
@@ -61,6 +67,7 @@ impl Clone for OverGraphStore {
             db: self.db.clone(),
             lock_file: None,
             read_counts: Arc::clone(&self.read_counts),
+            ef_search: self.ef_search,
         }
     }
 }
@@ -74,6 +81,7 @@ impl OverGraphStore {
             db: Some(db),
             lock_file: None,
             read_counts: Arc::new(AtomicUsize::new(0)),
+            ef_search: DENSE_EF_SEARCH,
         })
     }
 
@@ -93,6 +101,7 @@ impl OverGraphStore {
             db: Some(db),
             lock_file: None,
             read_counts: Arc::new(AtomicUsize::new(0)),
+            ef_search: DENSE_EF_SEARCH,
         })
     }
 
@@ -114,6 +123,7 @@ impl OverGraphStore {
             db: Some(db),
             lock_file: Some(lock_file),
             read_counts: Arc::new(AtomicUsize::new(0)),
+            ef_search: DENSE_EF_SEARCH,
         })
     }
 
@@ -128,6 +138,7 @@ impl OverGraphStore {
             db: Some(db),
             lock_file: None,
             read_counts: Arc::new(AtomicUsize::new(0)),
+            ef_search: DENSE_EF_SEARCH,
         })
     }
 
@@ -153,7 +164,8 @@ impl OverGraphStore {
     ///
     /// - `label_filter` 为 `None`/空 → 默认 `[EpisodeNode]`（Python `labels = ... if
     ///   label_filter else [LABEL_EPISODE]` 同语义）。
-    /// - `ef_search` 恒 `DENSE_EF_SEARCH`（对齐 `defaults.yaml:50`）。
+    /// - `ef_search` 取 `self.ef_search`（默认 `DENSE_EF_SEARCH`=64，对齐 `defaults.yaml:50`；
+    ///   R9-12：可由 [`Self::with_ef_search`] / [`Self::set_ef_search`] 覆盖）。
     /// - 命中经 [`Self::map_hits`] 批量反查 key（一次 `get_nodes`，R9-2）；缺失按
     ///   `str(node_id)` 兜底。
     ///
@@ -172,6 +184,28 @@ impl OverGraphStore {
             _ => vec![NodeLabel::EpisodeNode],
         };
         self.vector_search(query, k, Some(&labels))
+    }
+
+    /// R9-12：当前 `ef_search`（`VectorSearchRequest.ef_search` 的取值；默认
+    /// `DENSE_EF_SEARCH`=64）。
+    pub fn ef_search(&self) -> usize {
+        self.ef_search
+    }
+
+    /// R9-12：返回一个 `ef_search` 被覆盖的共享句柄副本（**不改原实例**；无锁）。
+    ///
+    /// 与 `Clone` 同口径：共享同一 `DatabaseEngine` 与 `read_counts`（`Arc::clone`），
+    /// `lock_file` 不复制（`None`，只有原实例持 flock）；`ef_search` 是值类型，按值复制。
+    pub fn with_ef_search(&self, ef_search: usize) -> Self {
+        let mut s = self.clone();
+        s.ef_search = ef_search;
+        s
+    }
+
+    /// R9-12：就地设置 `ef_search`（`main` 在 `open_locked` 后用——原实例持有 flock，
+    /// 不能用 `with_ef_search` 替换它，否则持锁实例被 drop 会提前释放 flock）。
+    pub fn set_ef_search(&mut self, ef_search: usize) {
+        self.ef_search = ef_search;
     }
 
     /// 批量读调用计数（R9-2，P1）：`map_hits` / `get_nodes_batch` 实际发出批量读时 +1。
@@ -480,14 +514,15 @@ impl OverGraphStore {
     /// 一次向量查询（`Query::VectorSearch` 的无锁 `&self` helper；`label_filter` 透传）。
     ///
     /// P6/D6：`index` 忽略（OverGraph 单 DB 级 dense 索引，无命名索引）；dense_query 直传。
-    /// D1：`ef_search` 对齐 Python 64（`DENSE_EF_SEARCH`），请求构造走共享 helper。
+    /// D1：`ef_search` 取 `self.ef_search`（默认 64 对齐 Python），请求构造走共享 helper。
+    /// R9-12：`Query::VectorSearch` execute 与 [`Self::vector_search_dense`] 同源读该字段（P1）。
     pub fn vector_search(
         &self,
         query: &[f32],
         k: usize,
         label_filter: Option<&[NodeLabel]>,
     ) -> Result<Vec<(String, f32)>, StoreError> {
-        let req = build_vector_search_request(query, k, label_filter, DENSE_EF_SEARCH)
+        let req = build_vector_search_request(query, k, label_filter, self.ef_search)
             .map_err(|e| StoreError::Other(e.to_string()))?;
         let hits = self.db()?.vector_search(&req).map_err(to_store_error)?;
         self.map_hits(hits)
