@@ -41,6 +41,7 @@ fn ctx_short() -> WriteContext {
         content: "hello".to_string(),
         source: "s".to_string(),
         force_promote: false,
+        entities: Vec::new(),
     }
 }
 

@@ -24,12 +24,16 @@ use shm_store_overgraph::OverGraphStore;
 use crate::middleware::{Clock, SystemClock};
 use crate::sidecar::audit::AuditBackend;
 use crate::{
-    CommunityNode, EntityRelations, EpisodeRead, HealthStats, NodeSummary, RelNeighbor,
-    SessionMemory, StoreBackend, VisualNode,
+    CommunityNode, EntityRelations, EpisodeRead, HealthStats, HyperedgeView, NodeSummary,
+    RelNeighbor, SessionMemory, StoreBackend, VisualNode,
 };
 
 /// `get_community_nodes` 限页上限（防 CommunityNode 全量进内存）。
 pub const COMMUNITY_SCAN_LIMIT: usize = 500;
+
+/// `list_hyperedges` 扫描上界（R9-9：分页按 key 序 → 最多扫描 1000 个 HyperedgeNode，
+/// 再按 `created_at DESC` 排序截断到 `limit`；超出上界的历史超边不会被列出）。
+pub const HYPEREDGE_SCAN_LIMIT: usize = 1000;
 
 /// `/health` 统计缓存 TTL（秒）；对齐 Python `_HEALTH_STATS_TTL = 5.0`（R9-3）。
 /// 命中判定严格 `<`（4 秒命中、5 秒重算）。
@@ -98,6 +102,83 @@ impl OverGraphStoreBackend {
     /// audit 侧车后端（`None` = 未配置）。
     pub fn audit(&self) -> Option<Arc<dyn AuditBackend>> {
         self.audit.clone()
+    }
+
+    /// R9-9：读超边成员（`HyperedgeNode{id} -[:HYPEREDGE_MEMBER]-> EpisodeNode` 的 to.key）。
+    fn hyperedge_member_ids(
+        &self,
+        hyperedge_id: &str,
+    ) -> Result<Vec<String>, shm_store::StoreError> {
+        let edges = self.store.edges(
+            &NodeRef {
+                label: NodeLabel::HyperedgeNode,
+                key: hyperedge_id.to_string(),
+            },
+            Some(EdgeLabel::HyperedgeMember),
+        )?;
+        Ok(edges.into_iter().map(|e| e.to.key).collect())
+    }
+
+    /// R9-9：节点所属超边（`EpisodeNode{node_id} <-[:HYPEREDGE_MEMBER]- HyperedgeNode`）。
+    ///
+    /// 节点不存在 → `StoreError::NotFound` → 200 空表（对齐 Python GQL MATCH 无行 → `[]`）；
+    /// 其他 store 错误 → `None`（503）。
+    fn hyperedges_for_node(&self, node_id: &str) -> Option<Vec<HyperedgeView>> {
+        let edges = match self.store.incoming_edges(
+            &NodeRef {
+                label: NodeLabel::EpisodeNode,
+                key: node_id.to_string(),
+            },
+            Some(EdgeLabel::HyperedgeMember),
+        ) {
+            Ok(edges) => edges,
+            Err(shm_store::StoreError::NotFound(_)) => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for edge in edges {
+            if edge.from.label != NodeLabel::HyperedgeNode {
+                continue;
+            }
+            if !seen.insert(edge.from.key.clone()) {
+                continue;
+            }
+            let props = match self
+                .store
+                .get_node(NodeLabel::HyperedgeNode, &edge.from.key)
+            {
+                Ok(Some((_, props))) => props,
+                Ok(None) => continue,
+                Err(_) => return None,
+            };
+            let mut view = hyperedge_from_props(&edge.from.key, &props);
+            view.member_ids = self.hyperedge_member_ids(&view.id).ok()?;
+            out.push(view);
+        }
+        Some(out)
+    }
+}
+
+/// `HyperedgeNode` props → [`HyperedgeView`]（`member_ids` 由调用方补读）。
+///
+/// 缺省口径对齐 Python `HyperedgeResponse`：`type` 缺省 `"episode"`、`created_at` 0.0、
+/// `gate_value` 1.0、`metadata` JSON 串解析失败/非对象 → `{}`。
+fn hyperedge_from_props(key: &str, props: &Props) -> HyperedgeView {
+    let metadata = match prop_str(props, "metadata") {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            _ => serde_json::json!({}),
+        },
+        None => serde_json::json!({}),
+    };
+    HyperedgeView {
+        id: prop_str(props, "id").unwrap_or(key).to_string(),
+        hyperedge_type: prop_str(props, "type").unwrap_or("episode").to_string(),
+        member_ids: Vec::new(),
+        created_at: prop_f64(props, "created_at").unwrap_or(0.0),
+        gate_value: prop_f64(props, "gate_value").unwrap_or(1.0),
+        metadata,
     }
 }
 
@@ -293,6 +374,57 @@ impl StoreBackend for OverGraphStoreBackend {
             Ok(None) => Some(None),
             Err(_) => None,
         }
+    }
+
+    /// 列超边（R9-9 `GET /hyperedges?limit=`）：扫描上界 [`HYPEREDGE_SCAN_LIMIT`] →
+    /// 按 `created_at DESC`（同刻 `id DESC`）排序 → 截断到 `limit`。
+    ///
+    /// 读失败 → `None`（503）；无超边 → `Some(vec![])`（200 空表）。
+    fn list_hyperedges(&self, limit: usize) -> Option<Vec<HyperedgeView>> {
+        let rows = self
+            .store
+            .get_nodes_by_label_paged(NodeLabel::HyperedgeNode, HYPEREDGE_SCAN_LIMIT)
+            .ok()?;
+        let mut views: Vec<HyperedgeView> = rows
+            .iter()
+            .map(|(key, props)| hyperedge_from_props(key, props))
+            .collect();
+        views.sort_by(|a, b| {
+            b.created_at
+                .partial_cmp(&a.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        views.truncate(limit);
+        // 补读成员（HyperedgeNode → HYPEREDGE_MEMBER → EpisodeNode）。
+        for view in &mut views {
+            view.member_ids = self.hyperedge_member_ids(&view.id).ok()?;
+        }
+        Some(views)
+    }
+
+    /// 读单个超边（R9-9 `GET /hyperedges/{hyperedge_id}`）：外层 `None` = 后端不可用（503），
+    /// `Some(None)` = 缺失（404），`Some(Some(v))` = 命中。
+    fn get_hyperedge(&self, id: &str) -> Option<Option<HyperedgeView>> {
+        match self.store.get_node(NodeLabel::HyperedgeNode, id) {
+            Ok(Some((key, props))) => {
+                let mut view = hyperedge_from_props(&key, &props);
+                view.member_ids = self.hyperedge_member_ids(&view.id).ok()?;
+                Some(Some(view))
+            }
+            Ok(None) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    /// 读包含指定节点的超边（R9-9 `GET /hyperedges/by-node/{node_id}`）。
+    fn hyperedges_by_node(&self, node_id: &str) -> Option<Vec<HyperedgeView>> {
+        self.hyperedges_for_node(node_id)
+    }
+
+    /// 读包含指定节点的超边（R9-9 `GET /nodes/{node_id}/hyperedges`；与 by-node 同源）。
+    fn node_hyperedges(&self, node_id: &str) -> Option<Vec<HyperedgeView>> {
+        self.hyperedges_for_node(node_id)
     }
 
     /// 检索结果项富化摘要（R8W-4）：`GetNode{EpisodeNode}` 读 props；

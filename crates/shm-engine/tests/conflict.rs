@@ -25,6 +25,7 @@ fn ctx() -> WriteContext {
         content: "c".into(),
         source: "s".into(),
         force_promote: false,
+        entities: Vec::new(),
     }
 }
 

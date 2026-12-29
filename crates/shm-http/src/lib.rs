@@ -203,6 +203,21 @@ pub struct EpisodeRead {
     pub error: Option<String>,
 }
 
+/// 超边读视图（R9-9；`/hyperedges*` 4 条只读路由；字段对齐 Python `HyperedgeResponse`）。
+///
+/// `hyperedge_type` = `"episode" | "temporal" | "semantic"`；`member_ids` 由
+/// `HYPEREDGE_MEMBER` 边读出（HyperedgeNode → EpisodeNode）；`metadata` 为 JSON 对象
+/// （存储 JSON 串解析失败/缺省 → `{}`）；`gate_value` 缺省 1.0。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HyperedgeView {
+    pub id: String,
+    pub hyperedge_type: String,
+    pub member_ids: Vec<String>,
+    pub created_at: f64,
+    pub gate_value: f64,
+    pub metadata: serde_json::Value,
+}
+
 /// 检索结果项富化所需的节点元数据（R8W-4）。
 ///
 /// 字段来源 = OverGraph `EpisodeNode` props（对齐 `episode_from_props` 缺省口径）。
@@ -295,6 +310,36 @@ pub trait StoreBackend: Send + Sync {
     ///
     /// 外层 `None` = 后端不支持 → 503；`Some(None)` = 缺失 → 404；`Some(Some(n))` = 命中。
     fn get_visual_node(&self, _id: &str) -> Option<Option<VisualNode>> {
+        None
+    }
+
+    /// 列超边（R9-9 `GET /hyperedges?limit=`；按 `created_at DESC` 截断到 `limit`）。
+    ///
+    /// `None` = 后端不支持 → 503 `{"detail":"Hyperedge system not available"}`。
+    fn list_hyperedges(&self, _limit: usize) -> Option<Vec<HyperedgeView>> {
+        None
+    }
+
+    /// 读单个超边（R9-9 `GET /hyperedges/{hyperedge_id}`）。
+    ///
+    /// 外层 `None` = 后端不支持 → 503 `{"detail":"Hyperedge manager not available"}`；
+    /// `Some(None)` = 缺失 → 404 `{"detail":"Hyperedge {id} not found"}`；`Some(Some(v))` = 命中。
+    fn get_hyperedge(&self, _id: &str) -> Option<Option<HyperedgeView>> {
+        None
+    }
+
+    /// 读包含指定节点的超边（R9-9 `GET /hyperedges/by-node/{node_id}`）。
+    ///
+    /// `None` = 后端不支持 → 503 `{"detail":"HyperedgeManager not available"}`；
+    /// `Some(vec)` = 200 `{"hyperedges":[...], "total": N}`（无 → 空数组 total 0）。
+    fn hyperedges_by_node(&self, _node_id: &str) -> Option<Vec<HyperedgeView>> {
+        None
+    }
+
+    /// 读包含指定节点的超边（R9-9 `GET /nodes/{node_id}/hyperedges`；与 by-node 同源）。
+    ///
+    /// `None` = 后端不支持 → 503 `{"detail":"Hyperedge manager not available"}`。
+    fn node_hyperedges(&self, _node_id: &str) -> Option<Vec<HyperedgeView>> {
         None
     }
 

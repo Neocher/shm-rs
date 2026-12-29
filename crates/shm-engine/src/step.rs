@@ -274,3 +274,205 @@ impl PipelineStep for SsmGateStep {
         }
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// R9-9：`ExtractFacts` 真实步骤 + 4 规则确定性实体抽取（对齐 Python
+// `core/entity_resolver.py::_extract_entities`；手写匹配器，零 regex crate）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 规则抽取的实体候选（`name` / `entity_type` / `position`）。
+///
+/// `position` = 原文 Unicode 字符下标（对齐 Python `m.start()`）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityCandidate {
+    pub name: String,
+    /// `"Person"` | `"Organization"`。
+    pub entity_type: String,
+    pub position: usize,
+}
+
+/// 中文人称谓后缀（Python `(?:先生|女士|博士|教授|老师)`）。
+const CN_PERSON_TITLES: [&str; 5] = ["先生", "女士", "博士", "教授", "老师"];
+/// 中文组织后缀（Python `(?:公司|集团|大学|科技|有限)`）。
+const CN_ORG_SUFFIXES: [&str; 5] = ["公司", "集团", "大学", "科技", "有限"];
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// Python `\w` 近似（Unicode 字母数字 + `_`；CJK 亦为 `\w` → `\b` 语义与 Python 一致）。
+fn is_py_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// 扫描 `\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b`（左起、非重叠；贪心 + 回溯语义对齐 CPython `re`）。
+fn scan_en_person(chars: &[char]) -> Vec<(String, usize)> {
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i].is_ascii_uppercase() && (i == 0 || !is_py_word_char(chars[i - 1])) {
+            let mut j = i + 1;
+            while j < n && chars[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let mut k = j;
+                while k < n && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                if k > j && k < n && chars[k].is_ascii_uppercase() {
+                    let mut l = k + 1;
+                    while l < n && chars[l].is_ascii_lowercase() {
+                        l += 1;
+                    }
+                    if l > k + 1 && (l == n || !is_py_word_char(chars[l])) {
+                        out.push((chars[i..l].iter().collect(), i));
+                        i = l;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 扫描 `\b([A-Z]{2,})\b` 且 `len >= 3`（长度 2 的正则成立但 Python 侧丢弃）。
+fn scan_en_acronym(chars: &[char]) -> Vec<(String, usize)> {
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i].is_ascii_uppercase() && (i == 0 || !is_py_word_char(chars[i - 1])) {
+            let mut j = i + 1;
+            while j < n && chars[j].is_ascii_uppercase() {
+                j += 1;
+            }
+            if j - i >= 2 && (j == n || !is_py_word_char(chars[j])) {
+                if j - i >= 3 {
+                    out.push((chars[i..j].iter().collect(), i));
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 扫描 `[\u4e00-\u9fff]{min_run,max_run}(?:suffix...)`（左起、非重叠、贪心回溯对齐 `re`）。
+fn scan_cn_suffix(
+    chars: &[char],
+    min_run: usize,
+    max_run: usize,
+    suffixes: &[&str],
+) -> Vec<(String, usize)> {
+    let n = chars.len();
+    let suffix_chars: Vec<Vec<char>> = suffixes.iter().map(|s| s.chars().collect()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if is_cjk(chars[i]) {
+            let mut run_end = i;
+            while run_end < n && is_cjk(chars[run_end]) {
+                run_end += 1;
+            }
+            let hi = (run_end - i).min(max_run);
+            let mut hit: Option<usize> = None;
+            if hi >= min_run {
+                for k in (min_run..=hi).rev() {
+                    let after = i + k;
+                    if suffix_chars
+                        .iter()
+                        .any(|sc| after + sc.len() <= n && chars[after..after + sc.len()] == sc[..])
+                    {
+                        hit = Some(k);
+                        break;
+                    }
+                }
+            }
+            if let Some(k) = hit {
+                let end = i + k + 2;
+                out.push((chars[i..end].iter().collect(), i));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 4 规则实体抽取（对齐 `entity_resolver.py::_extract_entities`）。
+///
+/// 追加序 = 规则 1（EN 人名）→ 2（EN 缩写）→ 3（中文称谓）→ 4（中文组织），
+/// 再按 `position` 稳定排序；同位置多规则命中保持追加序。
+/// **D-dedup（规格性新增）**：按 `(name, entity_type)` 去重（保留排序后首次出现）——
+/// Python `_extract_entities` 不去重；写层同 id upsert + MENTIONS 幂等边结果等价。
+pub fn extract_entity_candidates(content: &str) -> Vec<EntityCandidate> {
+    let chars: Vec<char> = content.chars().collect();
+    let mut raw: Vec<EntityCandidate> = Vec::new();
+    for (name, position) in scan_en_person(&chars) {
+        raw.push(EntityCandidate {
+            name,
+            entity_type: "Person".to_string(),
+            position,
+        });
+    }
+    for (name, position) in scan_en_acronym(&chars) {
+        raw.push(EntityCandidate {
+            name,
+            entity_type: "Organization".to_string(),
+            position,
+        });
+    }
+    for (name, position) in scan_cn_suffix(&chars, 2, 4, &CN_PERSON_TITLES) {
+        raw.push(EntityCandidate {
+            name,
+            entity_type: "Person".to_string(),
+            position,
+        });
+    }
+    for (name, position) in scan_cn_suffix(&chars, 2, 8, &CN_ORG_SUFFIXES) {
+        raw.push(EntityCandidate {
+            name,
+            entity_type: "Organization".to_string(),
+            position,
+        });
+    }
+    // Python `entities.sort(key=lambda e: e["position"])`（稳定排序）。
+    raw.sort_by_key(|e| e.position);
+    // D-dedup：按 (name, entity_type) 去重，保留首次出现。
+    let mut seen = std::collections::BTreeSet::new();
+    raw.into_iter()
+        .filter(|e| seen.insert((e.name.clone(), e.entity_type.clone())))
+        .collect()
+}
+
+/// `ExtractFacts` 步骤（第 8 步）：4 规则实体抽取 → 写入 `ctx.entities`（纯函数、无 store）。
+pub struct ExtractFactsStep;
+
+impl ExtractFactsStep {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for ExtractFactsStep {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PipelineStep for ExtractFactsStep {
+    fn id(&self) -> WriteStepId {
+        WriteStepId::ExtractFacts
+    }
+    fn run(&self, ctx: &mut WriteContext) -> Result<StepOutcome, PipelineError> {
+        ctx.entities = extract_entity_candidates(&ctx.content);
+        Ok(StepOutcome::Continue)
+    }
+}
