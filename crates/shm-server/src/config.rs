@@ -819,3 +819,74 @@ pub fn bm25_config_from(config: &Config) -> shm_http::Bm25Config {
         top_k,
     }
 }
+
+// ------------------------------------------------------------------ R9-12 graph.hnsw.ef_search
+
+/// R9-12：`ef_search` 默认值（对齐 `config/defaults.yaml:50` `graph.hnsw.ef_search = 64`）。
+pub const EF_SEARCH_DEFAULT: usize = 64;
+
+/// R9-12：`ef_search` 合法上界（孔明 P2 裁定：合法区间 `1..=1024`；越界回退默认 64，记漂移 D2
+///「上界 1024 是 Rust 侧护栏，Python 无校验」）。
+pub const EF_SEARCH_MAX: usize = 1024;
+
+/// R9-12：`ef_search` 环境变量名（**三段**，不走两段 `SHM_<SECTION>__<KEY>` 的
+/// `apply_env_overrides`；本函数显式读取，记漂移 D5）。
+pub const EF_SEARCH_ENV: &str = "SHM_GRAPH__HNSW__EF_SEARCH";
+
+/// 合法区间校验：`1..=EF_SEARCH_MAX` → `Some`，否则 `None`。
+fn valid_ef_search(n: i64) -> Option<usize> {
+    if (1..=EF_SEARCH_MAX as i64).contains(&n) {
+        Some(n as usize)
+    } else {
+        None
+    }
+}
+
+/// R9-12：解析 `ef_search`（env 优先、再 `graph.hnsw.ef_search`、缺省 64）。
+///
+/// 口径（孔明 P2）：
+/// - env `SHM_GRAPH__HNSW__EF_SEARCH` 显式读取（三段，非两段 `apply_env_overrides`）；
+///   合法区间 `1..=1024` → 用；非法（0 / 负数 / 非整数 / 非有限 / >1024）→ 回退**默认 64**
+///   + `eprintln` WARNING（不阻断启动）。
+/// - 无该 env → 读 `config` 的 `graph.hnsw.ef_search`（`Int` 或整数 `Float`）；同样 `1..=1024`
+///   校验，非法/缺失 → 默认 64。
+pub fn ef_search_config_from(config: &Config, env: &BTreeMap<String, String>) -> usize {
+    if let Some(raw) = env.get(EF_SEARCH_ENV) {
+        if let Ok(n) = raw.trim().parse::<i64>()
+            && let Some(v) = valid_ef_search(n)
+        {
+            return v;
+        }
+        eprintln!(
+            "shm-server config: WARNING {EF_SEARCH_ENV}={raw:?} invalid -> fallback to \
+             {EF_SEARCH_DEFAULT} (valid 1..={EF_SEARCH_MAX})"
+        );
+        return EF_SEARCH_DEFAULT;
+    }
+    let value = config
+        .get("graph", "hnsw")
+        .and_then(|v| v.as_map())
+        .and_then(|m| m.get("ef_search"));
+    let Some(value) = value else {
+        return EF_SEARCH_DEFAULT;
+    };
+    let parsed = match value {
+        Value::Int(i) => valid_ef_search(*i),
+        Value::Float(f)
+            if f.is_finite() && f.fract() == 0.0 && *f >= 1.0 && *f <= EF_SEARCH_MAX as f64 =>
+        {
+            Some(*f as usize)
+        }
+        _ => None,
+    };
+    match parsed {
+        Some(v) => v,
+        None => {
+            eprintln!(
+                "shm-server config: WARNING graph.hnsw.ef_search={value:?} invalid -> fallback to \
+                 {EF_SEARCH_DEFAULT} (valid 1..={EF_SEARCH_MAX})"
+            );
+            EF_SEARCH_DEFAULT
+        }
+    }
+}

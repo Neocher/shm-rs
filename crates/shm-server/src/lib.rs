@@ -10,6 +10,7 @@ pub mod http;
 pub mod scheduler;
 pub mod server;
 pub mod signal;
+pub mod warm;
 
 pub use config::{ApiConfig, Config, ConfigError, Value, process_env};
 pub use http::{ParseError, parse_request, write_response};

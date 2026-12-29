@@ -16,11 +16,12 @@ use shm_http::{
     OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions, build_bm25_index_for_config,
 };
 use shm_server::config::{
-    Config, bm25_config_from, flush_config_from, parse_embed_endpoint, process_env,
-    process_env_with_dev_mode, resolve_data_dir,
+    Config, bm25_config_from, ef_search_config_from, flush_config_from, parse_embed_endpoint,
+    process_env, process_env_with_dev_mode, resolve_data_dir,
 };
 use shm_server::flush::{FlushCounters, spawn_flush_scheduler_with_gate};
 use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
+use shm_server::warm;
 use shm_server::{Server, signal};
 use shm_store_overgraph::OverGraphStore;
 
@@ -52,6 +53,9 @@ fn run() -> Result<(), String> {
     let dream_cfg = scheduler::dream_config_from(&config);
     let flush_cfg = flush_config_from(&config);
     let bm25_cfg = bm25_config_from(&config);
+    // R9-12：ef_search（env `SHM_GRAPH__HNSW__EF_SEARCH` 优先 → config `graph.hnsw.ef_search`；
+    // 合法 1..=1024，非法/缺失 → 64）。
+    let ef_search = ef_search_config_from(&config, &env);
     let (max_duration, cpu_affinity, memory_limit) = scheduler::recorded_only(&config);
 
     // R8W-1（design §2）：SHM_DATA_DIR 优先（缺省 `./data`），DB = `{data_dir}/shm_overgraph_db`；
@@ -61,8 +65,11 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("data dir {}: {e}", data_dir.display()))?;
     // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
-    let store = OverGraphStore::open_locked(&db_path)
+    let mut store = OverGraphStore::open_locked(&db_path)
         .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    // R9-12：就地设置 ef_search（保留持锁原实例——`with_ef_search` 是 clone 且不复制
+    // `lock_file`，若用它替换会 drop 持锁实例、提前释放 flock；`with_ef_search` 供共享句柄用）。
+    store.set_ef_search(ef_search);
     // R9-7（P3/P4）：BM25 内存倒排索引——启动建（fail-open：读错 → WARNING + 空索引，不阻断启动）。
     // `bm25_enabled=false` → 不建索引、不注入（bm25 通道空 = 现状零回归）。
     let build_start = std::time::Instant::now();
@@ -139,6 +146,10 @@ fn run() -> Result<(), String> {
         None => OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed)),
     };
 
+    // R9-12：启动预热（bind 前；只读 1 次 `vector_search_dense(q0, k=10)`；fail-open——
+    // 快照缺/解码失败/空库/引擎报错 → 只打日志、继续启动）。
+    let warm_outcome = warm::warm_vector_search(&shared_store, &warm::default_corpus_path());
+    warm::log_outcome(&warm_outcome, ef_search);
     let server = Server::bind(&api.host, api.port)
         .map_err(|e| format!("bind {}:{} failed: {e}", api.host, api.port))?;
     let addr = server

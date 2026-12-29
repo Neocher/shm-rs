@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use shm_http::Bm25Config;
 use shm_server::config::{
-    ApiConfig, Config, ConfigError, Value, bm25_config_from, coerce_value, parse_yaml, process_env,
+    ApiConfig, Config, ConfigError, EF_SEARCH_DEFAULT, EF_SEARCH_ENV, EF_SEARCH_MAX, Value,
+    bm25_config_from, coerce_value, ef_search_config_from, parse_yaml, process_env,
 };
 
 fn repo_defaults_path() -> PathBuf {
@@ -482,4 +483,100 @@ fn bm25_config_from_fallbacks() {
         default,
         "k1=0 / b<0 / top_k<0 回落默认"
     );
+}
+
+// ------------------------------------------------------------------ R9-12 ef_search（T1/T2/T3/T3b）
+
+/// cfgr(ef_search 文本) → config（用 `graph.hnsw.ef_search` 一行文本）。
+fn ef_config(yaml_ef_search: &str) -> Config {
+    let text = format!("graph:\n  hnsw:\n    ef_search: {yaml_ef_search}\n");
+    Config::from_yaml_str(&text, &no_env()).expect("parse ef config")
+}
+
+/// T1：缺 `graph.hnsw.ef_search`（config 无该键）→ 默认 64。
+#[test]
+fn t1_ef_search_defaults_to_64() {
+    assert_eq!(EF_SEARCH_DEFAULT, 64);
+    assert_eq!(EF_SEARCH_MAX, 1024);
+    assert_eq!(EF_SEARCH_ENV, "SHM_GRAPH__HNSW__EF_SEARCH");
+
+    let cfg = Config::from_yaml_str("tau:\n  alpha: 0.5\n", &no_env()).expect("parse");
+    assert_eq!(
+        ef_search_config_from(&cfg, &no_env()),
+        64,
+        "缺 graph.hnsw.ef_search → 默认 64"
+    );
+    // 有 graph 段但语法缺 ef_search 键 → 仍默认 64。
+    let cfg = Config::from_yaml_str("graph:\n  hnsw:\n    m: 16\n", &no_env()).expect("parse");
+    assert_eq!(ef_search_config_from(&cfg, &no_env()), 64);
+}
+
+/// T2：`graph.hnsw.ef_search` 合法/非法值（合法 1..=1024，非法回退 64）。
+#[test]
+fn t2_ef_search_from_config_value() {
+    // 合法
+    assert_eq!(ef_search_config_from(&ef_config("48"), &no_env()), 48);
+    assert_eq!(ef_search_config_from(&ef_config("1"), &no_env()), 1);
+    assert_eq!(ef_search_config_from(&ef_config("1024"), &no_env()), 1024);
+    // 浮点整数值 32.0 → 32（整数 Float 合法）
+    assert_eq!(ef_search_config_from(&ef_config("32.0"), &no_env()), 32);
+    // 非法 → 64
+    assert_eq!(ef_search_config_from(&ef_config("0"), &no_env()), 64);
+    assert_eq!(ef_search_config_from(&ef_config("-5"), &no_env()), 64);
+    assert_eq!(ef_search_config_from(&ef_config("1025"), &no_env()), 64);
+    assert_eq!(ef_search_config_from(&ef_config("3.5"), &no_env()), 64);
+    assert_eq!(ef_search_config_from(&ef_config("\"abc\""), &no_env()), 64);
+    assert_eq!(ef_search_config_from(&ef_config("true"), &no_env()), 64);
+}
+
+/// T3：env `SHM_GRAPH__HNSW__EF_SEARCH` 显式读（三段）→ 覆盖 config；非法 env 回退默认 64。
+#[test]
+fn t3_env_ef_search_overrides_config() {
+    let cfg = ef_config("48");
+    let e96 = env(&[(EF_SEARCH_ENV, "96")]);
+    assert_eq!(ef_search_config_from(&cfg, &e96), 96, "env 优先于 config");
+
+    // 边界
+    assert_eq!(
+        ef_search_config_from(&ef_config("48"), &env(&[(EF_SEARCH_ENV, "1")])),
+        1
+    );
+    assert_eq!(
+        ef_search_config_from(&ef_config("48"), &env(&[(EF_SEARCH_ENV, "1024")])),
+        1024
+    );
+    // 非法（0 / 负数 / 非整数 / 非有限 / >1024）→ 回退默认 64
+    for bad in ["0", "-5", "3.5", "abc", "1025", "2048", "nan", "inf", ""] {
+        assert_eq!(
+            ef_search_config_from(&cfg, &env(&[(EF_SEARCH_ENV, bad)])),
+            64,
+            "非法 env {bad:?} 必须回退默认 64"
+        );
+    }
+    // 环境里没有该键 → 走 config
+    assert_eq!(
+        ef_search_config_from(&cfg, &env(&[("OTHER", "7")])),
+        48,
+        "无 ef env → 读 config"
+    );
+}
+
+/// T3b（负向）：三段 env 不被两段 `apply_env_overrides` 采纳（不会落到
+/// `graph.hnsw.ef_search`）；`ef_search_config_from` 是**显式读**该 env。
+#[test]
+fn t3b_three_segment_env_not_consumed_by_two_segment_mechanism() {
+    let e = env(&[(EF_SEARCH_ENV, "96")]);
+    let cfg = Config::from_yaml_str("graph:\n  hnsw:\n    ef_search: 48\n", &e).expect("parse");
+    // 两段机制（parts.len()==2）跳过三段 key → config 里的 48 不变。
+    assert_eq!(
+        cfg.get("graph", "hnsw")
+            .and_then(|v| v.as_map())
+            .and_then(|m| m.get("ef_search"))
+            .and_then(|v| v.as_i64()),
+        Some(48),
+        "三段 env 不得被 apply_env_overrides 采纳"
+    );
+    assert!(cfg.raw().get("graph__hnsw").is_none());
+    // 显式读 env 才拿到 96。
+    assert_eq!(ef_search_config_from(&cfg, &e), 96);
 }
