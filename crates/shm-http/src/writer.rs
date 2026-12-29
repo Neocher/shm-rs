@@ -24,6 +24,7 @@ use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::bm25::Bm25Index;
+use crate::fact_queue::FactQueueHandle;
 use crate::{
     DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
     MultimodalInput, MultimodalResult, PromoteOutcome, RelationItem, RelationsOutcome,
@@ -142,6 +143,11 @@ pub struct WriterOptions {
     ///
     /// 在写门 `lock_write()` 内、store 变更成功后更新（add/remove）；失败路径不触碰索引。
     pub bm25: Option<Arc<RwLock<Bm25Index>>>,
+    /// R9-13：LLM 事实抽取异步队列句柄（`None` → 不入队，既有行为零回归）。
+    ///
+    /// `run_pipeline` 在 `persist_episode` 成功（`Created`）且
+    /// `content.chars().count() >= MIN_CONTENT_CHARS` 后仅 `try_send`（非阻塞；满则丢弃）。
+    pub fact_queue: Option<FactQueueHandle>,
 }
 
 impl Default for WriterOptions {
@@ -157,6 +163,7 @@ impl Default for WriterOptions {
             flush_after_batch: true,
             write_gate: None,
             bm25: None,
+            fact_queue: None,
         }
     }
 }
@@ -176,6 +183,8 @@ pub struct OverGraphWriterBackend {
     flush_count: Arc<AtomicUsize>,
     write_gate: Option<Arc<Mutex<()>>>,
     bm25: Option<Arc<RwLock<Bm25Index>>>,
+    /// R9-13：LLM 事实抽取异步队列句柄（`None` → 不入队）。
+    fact_queue: Option<FactQueueHandle>,
     /// R9-9：按 source 的进程内窗口缓冲（`(created_at, episode_id)`，插入序 ≈ 升序；
     /// 每次判定前剪枝 `< now-3600` 并截到最新 20 条；D-window 漂移）。
     recent: Mutex<BTreeMap<String, Vec<(f64, String)>>>,
@@ -225,6 +234,7 @@ impl OverGraphWriterBackend {
             flush_count: Arc::new(AtomicUsize::new(0)),
             write_gate: opts.write_gate,
             bm25: opts.bm25,
+            fact_queue: opts.fact_queue,
             recent: Mutex::new(BTreeMap::new()),
             hedge_seq: AtomicU64::new(0),
         }
@@ -898,6 +908,19 @@ impl WriterBackend for OverGraphWriterBackend {
             && let Err(e) = self.persist_episode(&episode_id, input, tau_initial, &entities)
         {
             outcome = PipelineOutcome::Error(e.to_string());
+        }
+        // R9-13：episode 落库成功 + 内容够长才入队（非阻塞 try_send；满则丢弃 + eprintln）。
+        // 写路径零阻塞：绝不在 run_pipeline 里同步调用 LLM。
+        if outcome == PipelineOutcome::Created
+            && let Some(queue) = &self.fact_queue
+            && input.content.chars().count() >= crate::fact_queue::MIN_CONTENT_CHARS
+        {
+            let job = crate::fact_queue::FactJob {
+                episode_id: episode_id.clone(),
+                content: input.content.clone(),
+                created_at: input.created_at,
+            };
+            let _ = queue.enqueue(job);
         }
         WriteResult {
             outcome,

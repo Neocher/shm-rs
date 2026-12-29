@@ -486,6 +486,7 @@ dependencies = [
  "serde_json",
  "shm-engine",
  "shm-http",
+ "shm-llm",
  "shm-store",
  "shm-store-overgraph",
 ]

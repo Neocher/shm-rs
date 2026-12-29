@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use shm_http::{
     AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, EvidenceFile,
-    FileDreamCandidateStore, HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend,
-    OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions, build_bm25_index_for_config,
+    FactExtractor, FactQueue, FactQueueConfig, FactQueueHandle, FactSink, FileDreamCandidateStore,
+    HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend, OverGraphStoreBackend,
+    OverGraphWriterBackend, WriterOptions, build_bm25_index_for_config,
 };
 use shm_server::config::{
-    Config, bm25_config_from, ef_search_config_from, flush_config_from, parse_embed_endpoint,
-    process_env, process_env_with_dev_mode, resolve_data_dir,
+    Config, bm25_config_from, ef_search_config_from, flush_config_from, llm_config_from,
+    parse_embed_endpoint, process_env, process_env_with_dev_mode, resolve_data_dir,
 };
 use shm_server::flush::{FlushCounters, spawn_flush_scheduler_with_gate};
 use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
@@ -53,6 +54,8 @@ fn run() -> Result<(), String> {
     let dream_cfg = scheduler::dream_config_from(&config);
     let flush_cfg = flush_config_from(&config);
     let bm25_cfg = bm25_config_from(&config);
+    // R9-13：`llm` 段（`enabled` 默认 false → 无队列 → 零回归；`queue_capacity` 默认 1024）。
+    let llm_cfg = llm_config_from(&config);
     // R9-12：ef_search（env `SHM_GRAPH__HNSW__EF_SEARCH` 优先 → config `graph.hnsw.ef_search`；
     // 合法 1..=1024，非法/缺失 → 64）。
     let ef_search = ef_search_config_from(&config, &env);
@@ -123,6 +126,33 @@ fn run() -> Result<(), String> {
     let flush_store = store.clone();
     // R9-6 P4：写单通道门（worker 写段 / flush 线程 / dream persist 三方互斥；单锁无嵌套）。
     let write_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    // R9-13：LLM 事实抽取异步队列（`llm.enabled=true` 才建；默认关闭 → 无队列 → R9-6 序列不变）。
+    // 事实写与 writer 共享同一把写门；审计复用现有 `AuditBackend`（每 job 一次 append，fail-open）。
+    let fact_queue: Option<FactQueueHandle> = if llm_cfg.enabled {
+        let client = Arc::new(shm_server::llm_fact::build_client());
+        let extractor: Arc<dyn FactExtractor> =
+            Arc::new(shm_server::llm_fact::LlmFactExtractor::new(client));
+        let sink = FactSink {
+            store: Arc::new(store.clone()),
+            write_gate: Some(Arc::clone(&write_gate)),
+            audit: Some(Arc::clone(&audit)),
+        };
+        let handle = FactQueue::start(
+            FactQueueConfig {
+                capacity: llm_cfg.queue_capacity,
+            },
+            sink,
+            extractor,
+        );
+        eprintln!(
+            "shm-server llm: fact queue enabled (capacity={})",
+            llm_cfg.queue_capacity
+        );
+        Some(handle)
+    } else {
+        eprintln!("shm-server llm: fact queue disabled (llm.enabled=false)");
+        None
+    };
     let writer = OverGraphWriterBackend::with_options(
         store,
         WriterOptions {
@@ -131,6 +161,7 @@ fn run() -> Result<(), String> {
             flush_after_batch: flush_cfg.flush_after_batch,
             write_gate: Some(Arc::clone(&write_gate)),
             bm25: bm25.clone(),
+            fact_queue: fact_queue.clone(),
             ..WriterOptions::default()
         },
     );
@@ -243,6 +274,11 @@ fn run() -> Result<(), String> {
     // ④ 退出钩子 flush_close 恰一次（flush memtable → 新 segment + close 落盘）。
     // 所有后台线程 join 后才 close，close 后无线程再触碰 store。
     let result = server.serve_with_context(http_cfg, ctx, None);
+    // R9-13：`llm.enabled=true` 时在 worker pool drain 完成后、`scheduler.stop_and_join` 之前
+    // 关事实队列（事实写依赖 store，必须早于 close；默认关闭整步跳过）。
+    if let Some(handle) = &fact_queue {
+        handle.shutdown();
+    }
     shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
         // R9-6：store 为 `Arc<OverGraphStore>`；全部后台线程与 `AppContext` 已 drop，
         // Arc 唯一引用 → `get_mut` 取原实例承担 `flush()/close()`（不靠克隆句柄 close，

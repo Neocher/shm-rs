@@ -7,6 +7,7 @@
 pub mod config;
 pub mod flush;
 pub mod http;
+pub mod llm_fact;
 pub mod scheduler;
 pub mod server;
 pub mod signal;

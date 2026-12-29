@@ -206,6 +206,8 @@ llm:
   timeout: 60.0                  # 超时秒数
   max_retries: 3                 # 最大重试次数
   fallback_endpoints: []         # 备用端点列表（按顺序尝试）
+  enabled: false                 # R9-13: LLM 事实抽取异步队列总开关（默认关 → 零回归）
+  queue_capacity: 1024           # R9-13: 有界队列容量（满则丢弃新任务）
 
 defense:
   enabled: true                    # 防御引擎开关
