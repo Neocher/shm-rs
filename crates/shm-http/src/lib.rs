@@ -26,6 +26,7 @@ use shm_store::{
 };
 
 pub mod dream_candidate;
+pub mod dream_persist;
 pub mod dream_run;
 pub mod dream_status;
 pub mod embed;
@@ -49,6 +50,7 @@ pub use dream_candidate::{
     CommunitySummary, DreamCandidateRecord, DreamCandidateStore, DreamCandidateSummary,
     InMemoryDreamCandidateStore, MergeOp, PruneOp,
 };
+pub use dream_persist::{DREAM_STATE_VERSION, DreamStateFile, load_state, write_state_file};
 pub use dream_run::{
     DreamDataSource, DreamRun, EmptyDreamDataSource, candidate_record, dream_id,
     finalize_dream_run, run_dream_pipeline, run_dream_pipeline_default,

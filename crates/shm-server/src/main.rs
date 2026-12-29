@@ -127,7 +127,9 @@ fn run() -> Result<(), String> {
     // R8W-3：共享 dream 数据源（`OverGraphDreamDataSource` 替换 `EmptyDreamDataSource`）。
     // R9-4：生产 spawner = 可 join 追踪器（`DreamBackground`），收尾按序 join 后再 close。
     let background = DreamBackground::new();
+    // R9-5：dream 生命周期状态落文件侧车（`data/dream_state.json`；重启后 health 连续）。
     let shared = DreamShared::new(scheduler::system_now())
+        .with_state_file(data_dir.join("dream_state.json"))
         .with_source(Arc::clone(&dream_source))
         .with_spawner(background.spawner());
     // R9-1：后台 flush 线程（共享 `store.clone()`；独立于 dream scheduler，互不共享状态）。
