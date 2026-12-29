@@ -729,6 +729,40 @@ pub enum RelationsOutcome {
     Unavailable { message: String },
 }
 
+/// R9-10：`POST /dream/candidates/{id}/apply` 落库所需操作（从候选记录重建）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DreamApplyOps {
+    /// 待删除的 `EpisodeNode` node_id。
+    pub prune: Vec<String>,
+    /// 待合并 `(source, target)`（`source` 被并入 `target` 后删除）。
+    pub merge: Vec<(String, String)>,
+    /// 待落库社区 `(community id, member episode ids)`（1:1 对齐 `PersistStage::persist`）。
+    pub communities: Vec<(String, Vec<String>)>,
+}
+
+/// R9-10：`WriterBackend::apply_dream` 结果（handler 据此映射响应 / 标 applied / 追加审计）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DreamApplyOutcome {
+    /// 已执行；携带写门外 `AuditBackend::append` 所需材料（实际执行的 delete/update op +
+    /// `BlockStats`）。
+    Applied {
+        audit_ops: Vec<shm_governance::audit::AuditOperation>,
+        audit_stats: shm_governance::audit::BlockStats,
+    },
+    /// prune 将删除 >50% EpisodeNode → 中止（零落库、不标 applied）。
+    Aborted { prune: usize, total: usize },
+    /// 干跑计划（零写、不标 applied）；`blocked` 为会被 protected/quarantine 跳过的
+    /// node_id（去重排序）。
+    Planned {
+        would_prune: usize,
+        would_merge: usize,
+        would_create_communities: usize,
+        blocked: Vec<String>,
+    },
+    /// 存储不可用 / 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
+    Unavailable,
+}
+
 /// 写入后端（测试可注入占位；真实实现见 [`OverGraphWriterBackend`]）。
 ///
 /// P4：除 `run_pipeline` 外新增 `promote` / `media_store_available` / `save_media` /
@@ -791,6 +825,11 @@ pub trait WriterBackend: Send + Sync {
     /// batch 末尾 flush（R9-1 P3；默认后端 no-op）。`flush_after_batch=true` 时 batch handler
     /// 在返回前调用一次；`false` 时后端实现内部不 flush。
     fn flush_after_batch(&self) {}
+
+    /// R9-10：梦境候选 apply 真落库（守卫 + prune/merge/community；默认 `Unavailable` → 503）。
+    fn apply_dream(&self, _ops: &DreamApplyOps, _dry_run: bool) -> DreamApplyOutcome {
+        DreamApplyOutcome::Unavailable
+    }
 }
 
 /// retrieve 结果（`results` 复用 shm-retrieval `FusedItem` 类型）。
@@ -1008,6 +1047,21 @@ impl WriterBackend for InMemoryWriterBackend {
         let seq = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         PromoteOutcome::Created {
             episode_id: format!("promote:{seq}"),
+        }
+    }
+
+    /// 占位后端（P6）：`apply_dream` 恒 `Applied` 且审计材料全零（保既有 `dream_candidates`
+    /// #5/#6 零断言改动；无 DB → 无落库副作用）。
+    fn apply_dream(&self, _ops: &DreamApplyOps, _dry_run: bool) -> DreamApplyOutcome {
+        DreamApplyOutcome::Applied {
+            audit_ops: Vec::new(),
+            audit_stats: shm_governance::audit::BlockStats {
+                created: 0,
+                updated: 0,
+                deleted: 0,
+                before_size: 0,
+                after_size: 0,
+            },
         }
     }
 
