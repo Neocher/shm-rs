@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "capture_rw_parity.py"
 _spec = importlib.util.spec_from_file_location("capture_rw_parity", SCRIPT)
@@ -98,6 +99,25 @@ class CaptureRwParityTest(unittest.TestCase):
         self.assertFalse(mod._hard_refuse_write(Path("/tmp/rw_parity_x")))
         self.assertFalse(mod._hard_refuse_write(self.tmp / "golden.json"))
 
+    def test_require_tmp_rejects_non_tmp(self):
+        # T9：副本落点必须在系统 tmp 下（_require_tmp True = 拒绝）。hermetic：只看路径。
+        self.assertFalse(mod._require_tmp(self.tmp))
+        self.assertFalse(mod._require_tmp(Path("/tmp/rw_parity_x")))
+        self.assertTrue(mod._require_tmp(Path("/home/user/not_tmp/rw_parity_x")))
+        # 仅字符串前缀相同不算在 tmp 下（组件级判定，非字符串前缀）。
+        self.assertTrue(mod._require_tmp(Path("/tmpfoo/rw_parity_x")))
+
+    def test_main_refuses_production_fixture(self):
+        # 建议项 4 / T8：fixture 指向生产 data/ → main() 在存在性检查前拒绝，exit 2。
+        # SHM_FIXTURE_DIR=<...>/data → fixture_db=<...>/data/shm_overgraph_db（命中生产源）。
+        os.environ["SHM_FIXTURE_DIR"] = str(Path(PROD_DATA).parent)
+        argv = ["capture_rw_parity.py"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            code = _call_main(argv)
+        self.assertEqual(code, 2, "夹具源指向生产 data/ 应 exit 2")
+        self.assertFalse(mod.GOLDEN_PATH.exists(), "拒绝路径不得写 golden")
+
     # ── golden 结构校验 ──
     def test_validate_golden_schema_ok(self):
         self.assertEqual(mod._validate_golden_schema(_valid_golden()), [])
@@ -112,6 +132,39 @@ class CaptureRwParityTest(unittest.TestCase):
         g["fixture_fingerprint"] = {"manifest_sha256": "abc"}
         errs = mod._validate_golden_schema(g)
         self.assertTrue(any("node_count_open" in e for e in errs))
+
+    def test_main_schema_validation_failure_exits_5(self):
+        # T7：schema 校验失败 → FAIL + exit 5，不写 golden（hermetic：patch 捕获侧/校验）。
+        fixture = self.tmp / "fixture"
+        (fixture / "shm_overgraph_db").mkdir(parents=True)
+        (fixture / "shm_overgraph_db" / "manifest.current").write_text("{}", encoding="utf-8")
+        (fixture / "prod_fixture_manifest.json").write_text(
+            json.dumps(
+                {"source_manifest_sha256": "abc", "node_count_open": 1, "node_count_segments": 1}
+            ),
+            encoding="utf-8",
+        )
+        surfaces = {
+            k: {"verdict": "match"}
+            for k in (
+                "node_counts",
+                "edge_count_total",
+                "written_nodes",
+                "written_edges",
+                "vector_topk",
+            )
+        }
+        with (
+            mock.patch.object(mod, "_gen_write_set", lambda: {"nodes": [], "edges": [], "queries": []}),
+            mock.patch.object(mod, "_write_set_json", lambda ws: json.dumps(ws)),
+            mock.patch.object(mod, "_py_apply_and_read", lambda copy_dir, ws: {}),
+            mock.patch.object(mod, "_rust_side", lambda copy_dir, ws_path: {}),
+            mock.patch.object(mod, "_compare", lambda p, r: surfaces),
+            mock.patch.object(mod, "_validate_golden_schema", lambda g: ["boom"]),
+        ):
+            code, _ = self._run(fixture)
+        self.assertEqual(code, 5, "schema 校验失败应 exit 5")
+        self.assertFalse(mod.GOLDEN_PATH.exists(), "schema 校验失败不得写 golden")
 
     def test_validate_golden_schema_mismatch_surface(self):
         g = _valid_golden()

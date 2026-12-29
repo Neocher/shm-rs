@@ -9,6 +9,8 @@
 //! - 权威契约 = `shm-store` 的 `Store`/`Transaction`/`Query`（task 09 冻结），本 crate 不改其语义。
 //! - `EngineError` 不向外泄漏：仅在映射边界转 `StoreError::Other`/`NotFound`/`UnknownLabel`。
 
+use std::path::Path;
+
 pub mod dense;
 pub mod error;
 pub mod store;
@@ -23,3 +25,19 @@ pub use store::OverGraphStore;
 pub use tx::OverGraphTx;
 pub use vector_index::OverGraphVectorIndex;
 pub use writer::StoreWriter;
+
+/// 生产库路径硬拒绝：路径含相邻组件 `data` → `shm_overgraph_db` 即判生产。
+///
+/// 单一真源：tests/common 薄委托、examples/rw_parity 与 tests/rw_parity 均复用本函数。
+pub fn is_production_path(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    comps
+        .windows(2)
+        .any(|w| w[0] == "data" && w[1] == "shm_overgraph_db")
+}

@@ -198,8 +198,8 @@ fn props_to_json(props: &Props) -> Value {
     Value::Object(m)
 }
 
-/// 施加写集 + 读回，产出与 golden `python_side` 同结构的 Rust 侧真值。
-fn recompute_side(store: &mut OverGraphStore, ws: &WriteSet) -> Value {
+/// 施加写集（节点/边 upsert 循环，冻结 `Store::execute` 直执行路径）。
+fn apply_write_set(store: &mut OverGraphStore, ws: &WriteSet) {
     for n in &ws.nodes {
         store
             .execute(&Query::UpsertNode {
@@ -220,7 +220,11 @@ fn recompute_side(store: &mut OverGraphStore, ws: &WriteSet) -> Value {
             })
             .expect("upsert edge");
     }
+}
 
+/// 只读读回写后状态（**不含任何 upsert**），产出与 golden `python_side` 同结构的
+/// Rust 侧真值。事务路径（B1）commit 后只调本函数，绝不重放写集。
+fn read_side(store: &mut OverGraphStore, ws: &WriteSet) -> Value {
     let mut node_counts = BTreeMap::new();
     for l in NodeLabel::ALL {
         let n = match store.execute(&Query::CountNodes { label: Some(l) }) {
@@ -294,6 +298,12 @@ fn recompute_side(store: &mut OverGraphStore, ws: &WriteSet) -> Value {
         "written_edge_props": written_edge_props,
         "vector_topk": vector_topk,
     })
+}
+
+/// 施加写集 + 读回（直执行路径 == apply + read）。
+fn recompute_side(store: &mut OverGraphStore, ws: &WriteSet) -> Value {
+    apply_write_set(store, ws);
+    read_side(store, ws)
 }
 
 /// 逐面断言 Rust 侧 == golden python_side（向量 score ≤1e-6，其余精确）。
@@ -385,6 +395,13 @@ fn rw_parity_matches_python_golden() {
     let ws = parse_write_set(&gj["write_set"]);
     let python_side = &gj["python_side"];
 
+    // 源守卫（B2/P4）：夹具源不得落在生产 data/ 下（目的地 fresh_dir 已守卫）。
+    assert!(
+        !common::is_production_path(&db_dir),
+        "夹具源不得落在生产 data/ 下：{}",
+        db_dir.display()
+    );
+
     // 夹具 → 唯一 tmp 副本（夹具本体只读，写集施加在副本上）。
     let copy = fresh_dir("fixture_copy");
     copy_dir_recursive(&db_dir, &copy);
@@ -415,6 +432,11 @@ fn rw_parity_matches_python_golden() {
         "W1 drift: CountNodes{{None}}={live} != per_label_sum={per_label_sum}（live 近似，不判 fail）"
     );
     assert!(live > 0, "live 计数应 > 0");
+    assert_ne!(
+        live, per_label_sum,
+        "W1 漂移失效：CountNodes{{None}}({live}) == per-label 求和({per_label_sum})，\
+         夹具或计数口径已变，更新漂移说明（SDD-002 §6 W1）"
+    );
 
     // #9 事务路径（begin_tx→stage→commit）写后状态 == 直执行路径。
     let copy2 = fresh_dir("tx_copy");
@@ -440,7 +462,9 @@ fn rw_parity_matches_python_golden() {
     let mut tx = store2.begin_tx().expect("begin_tx");
     tx.stage(ops).expect("stage");
     tx.commit().expect("commit");
-    let tx_side = recompute_side(&mut store2, &ws);
+    // B1：commit 后只读读回（read_side 不含任何 upsert），绝不重放写集——
+    // 事务路径写丢了什么，tx_side 就直接与 python_side 不一致而 FAIL。
+    let tx_side = read_side(&mut store2, &ws);
     assert_side_equal(&tx_side, python_side);
 
     drop(store);
@@ -461,11 +485,20 @@ fn vector_search_label_filter_drift_is_real() {
         eprintln!("SKIP: 夹具或 golden 缺失，跳过 drift 断言");
         return;
     }
+    // 源守卫（B2）：夹具源不得落在生产 data/ 下。
+    assert!(
+        !common::is_production_path(&db_dir),
+        "夹具源不得落在生产 data/ 下：{}",
+        db_dir.display()
+    );
     let gj: Value =
         serde_json::from_str(&fs::read_to_string(&golden_fp).expect("read golden")).expect("json");
     let q0 = decode_hex(gj["write_set"]["queries"][0].as_str().expect("query 0 hex"));
 
-    let mut store = OverGraphStore::open_dense(&db_dir).expect("open_dense fixture");
+    // 在 tmp 副本上跑（夹具本体只读，绝不直接打开；P5）。
+    let copy = fresh_dir("drift");
+    copy_dir_recursive(&db_dir, &copy);
+    let mut store = OverGraphStore::open_dense(&copy).expect("open_dense copy");
     // 冻结路径：label_filter=None（execute(VectorSearch)）。
     let all_hits = match store
         .execute(&Query::VectorSearch {
@@ -491,6 +524,7 @@ fn vector_search_label_filter_drift_is_real() {
          实测两者 top-k 相同，说明夹具无非 EpisodeNode 向量或断言失效"
     );
     drop(store);
+    let _ = fs::remove_dir_all(&copy);
 }
 
 /// #7 幂等边：重复 upsert 同三元组不重复计数（`get_edge_by_triple` 守卫，store.rs P5）。

@@ -78,6 +78,17 @@ def _hard_refuse_write(path: Path) -> bool:
     return resolved == prod_data or prod_data in resolved.parents
 
 
+def _require_tmp(path: Path) -> bool:
+    """要求路径落在系统临时目录内。返回 True 表示应拒绝（不在 tmp 下）。"""
+    resolved = path.resolve()
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    try:
+        resolved.relative_to(tmp_root)
+    except ValueError:
+        return True
+    return False
+
+
 def _validate_golden_schema(golden: dict) -> list[str]:
     """golden 结构校验，返回错误列表（空 = 通过）。"""
     errs = []
@@ -351,6 +362,11 @@ def main() -> int:
     fixture_db = fixture_root / DB_DIR_NAME
     manifest_path = fixture_root / MANIFEST_NAME
 
+    # 生产源硬拒绝（B2）：夹具源指向生产 data/ → 存在性检查前即拒（只读也不碰生产）。
+    if _hard_refuse_write(fixture_db):
+        print(f"FAIL: 夹具源 {fixture_db} 落在生产 data/ 下，拒绝读取", file=sys.stderr)
+        return 2
+
     if not fixture_db.joinpath("manifest.current").is_file() or not manifest_path.is_file():
         if args.skip:
             print("skipped: 夹具缺失，--skip 静默跳过", file=sys.stderr)
@@ -375,6 +391,10 @@ def main() -> int:
 
     # cp -a 两份副本到 /tmp（copyA=Python，copyB=Rust；一次性，写后即弃）
     tmp_root = Path(tempfile.mkdtemp(prefix="rw_parity_"))
+    if _require_tmp(tmp_root):
+        print(f"FAIL: 副本目录 {tmp_root} 不在系统 tmp 下，拒绝写入", file=sys.stderr)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        return 2
     if _hard_refuse_write(tmp_root):
         print(f"FAIL: 副本目录 {tmp_root} 落在生产 data/ 下，拒绝写入", file=sys.stderr)
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -402,6 +422,13 @@ def main() -> int:
             "python_side": pside,
             "surfaces": surfaces,
         }
+        # schema 校验（建议项 1）：errs 非空 → FAIL + 退出码 5，不写 golden。
+        errs = _validate_golden_schema(golden)
+        if errs:
+            print("FAIL: golden schema 校验失败：", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+            return 5
         GOLDEN_PATH.parent.mkdir(parents=True, exist_ok=True)
         GOLDEN_PATH.write_text(
             json.dumps(golden, sort_keys=True, indent=2, ensure_ascii=False) + "\n",

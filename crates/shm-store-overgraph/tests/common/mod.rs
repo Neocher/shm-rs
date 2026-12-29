@@ -33,18 +33,9 @@ pub fn db_guard() -> MutexGuard<'static, ()> {
     DB_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// 生产库路径硬拒绝：路径含相邻组件 `data` → `shm_overgraph_db` 即判生产。
+/// 生产库路径硬拒绝（薄委托：单一真源在 `shm_store_overgraph::is_production_path`）。
 pub fn is_production_path(p: &Path) -> bool {
-    let comps: Vec<String> = p
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str().map(str::to_string),
-            _ => None,
-        })
-        .collect();
-    comps
-        .windows(2)
-        .any(|w| w[0] == "data" && w[1] == "shm_overgraph_db")
+    shm_store_overgraph::is_production_path(p)
 }
 
 /// 唯一 tmp 目录（不预创建，交由 overgraph create_if_missing 创建）。

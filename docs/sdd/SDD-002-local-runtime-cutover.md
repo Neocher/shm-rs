@@ -99,3 +99,17 @@
 | 67 路由语义面大 | R4–R7 拆分子任务；先 R3 路由表骨架 + 4 个消费者端点，再逐步补齐 |
 | 写路径依赖 LLM（`extract_facts`）异步/超时 | LLM 调用可失败不阻塞（同 Python 15s 超时） |
 | 性能回退 | 用 `benchmarks/` 基线做验收门 |
+
+### 6.1 R1 读写对拍漂移（W1–W7）
+
+来源：`crates/shm-store-overgraph/tests/rw_parity.rs` + `scripts/capture_rw_parity.py` 的 Python↔Rust 读写对拍（TASK-20261228-07；返修 TASK-20261229-07 补可证伪断言与本节记录）。口径与 `tasks/TASK-20261229-07/design.md` §9 一致。
+
+| ID | 漂移 | 裁定 |
+|---|---|---|
+| W1 | `CountNodes{None}` = `node_count()`（近似 live）≠ per-label 求和 | 只进漂移表，不判 fail（R0-03 已定；返修 TASK-20261229-07 起加 `assert_ne!` 可证伪断言） |
+| W2 | 非标量 props（Bytes/Array/Map）shm-store 无变体 | 写集不含；读侧跳过 |
+| W3 | HNSW tie 序近似、不保证 id 字典序 | 写集向量互异分离规避 |
+| W4 | `str(node_id)` 兜底 key 竞态 | 副本不并发，不触发 |
+| W5 | `VectorSearch` 的 `label_filter`：Python 默认 `[EpisodeNode]`，`Query::VectorSearch` 无 label 字段 | 孔明拍板 A：Rust 侧经 `OverGraphStore::vector_search_dense` helper 显式传 `label_filter=[EpisodeNode]` |
+| W6 | 边 props 含 `None`：Python `_ensure_edge` 不剔 None（engine 存 None）、Rust `props_to_overgraph` 剔 Null | 写集边 props 不含 None 规避；Rust 侧行为以注释记录 |
+| W7 | 冻结 `Query` 无「按 label 边计数」变体（仅 `CountNodes`） | 边计数只比总数 `stats().edge_count`（Python 侧 sum(count_edges_by_label)） |
