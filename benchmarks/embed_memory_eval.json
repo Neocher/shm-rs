@@ -1,0 +1,181 @@
+{
+  "schema": "embed_memory_eval_v1",
+  "schema_version": 1,
+  "captured_at": null,
+  "peak_is_lower_bound": true,
+  "environment": {
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "nproc": 12,
+    "mem_total_kb": 32143408,
+    "mem_available_kb": 25989528
+  },
+  "device": {
+    "running": {
+      "device": "cuda",
+      "cpu_rss_kb": 165628,
+      "cpu_hwm_kb": 3497780,
+      "gpu": {
+        "memory_used_mib": 3272,
+        "memory_total_mib": 6144
+      },
+      "note": "运行中生产 sidecar 只读快照（/proc/<pid>/status + nvidia-smi）；与 cpu 模式实测口径不同。"
+    },
+    "cpu_mode": {
+      "measured": true,
+      "vmrss_kb": 2255436,
+      "vmhwm_kb": 2271048,
+      "threads": 31,
+      "output_identical": true,
+      "recall_unchanged": true
+    },
+    "note": "cpu 模式实测（临时副本 sidecar，--device cpu，ONNX 外置权重）；1.27GB 为任务单口径的 CPU 模式量级，本报告以实测 VmRSS/VmHWM 为准；当前运行实例（device.cuda 口径）的 CPU RSS 与 GPU 显存另见 device.running。"
+  },
+  "measure_baseline": {
+    "intra": 8,
+    "arena": true,
+    "pattern": true,
+    "graph_level": null,
+    "vmrss_kb": 2255436,
+    "vmhwm_kb": 2271048,
+    "measured_bytes": 2309566464,
+    "peak_bytes": 2325553152,
+    "output_identical": true,
+    "max_abs_diff": 0.0,
+    "recall_unchanged": true
+  },
+  "measure_variants": {
+    "intra4": {
+      "intra": 4,
+      "arena": true,
+      "pattern": true,
+      "graph_level": null,
+      "vmrss_kb": 2255232,
+      "vmhwm_kb": 2270784,
+      "measured_bytes": 2309357568,
+      "peak_bytes": 2325282816,
+      "output_identical": true,
+      "max_abs_diff": 0.0,
+      "recall_unchanged": true,
+      "delta_vs_baseline_bytes": -208896
+    },
+    "arena_off": {
+      "intra": 8,
+      "arena": false,
+      "pattern": true,
+      "graph_level": null,
+      "vmrss_kb": 2255516,
+      "vmhwm_kb": 2270992,
+      "measured_bytes": 2309648384,
+      "peak_bytes": 2325495808,
+      "output_identical": true,
+      "max_abs_diff": 0.0,
+      "recall_unchanged": true,
+      "delta_vs_baseline_bytes": 81920
+    },
+    "pattern_off": {
+      "intra": 8,
+      "arena": true,
+      "pattern": false,
+      "graph_level": null,
+      "vmrss_kb": 2255488,
+      "vmhwm_kb": 2271064,
+      "measured_bytes": 2309619712,
+      "peak_bytes": 2325569536,
+      "output_identical": true,
+      "max_abs_diff": 0.0,
+      "recall_unchanged": true,
+      "delta_vs_baseline_bytes": 53248
+    }
+  },
+  "memory_breakdown": {
+    "vmrss_kb": 2255436,
+    "vmhwm_kb": 2271048,
+    "rss_anon_kb": 1918728,
+    "rss_file_kb": 336708,
+    "rss_shmem_kb": 0,
+    "pss_kb": 2248880,
+    "private_clean_kb": 327420,
+    "private_dirty_kb": 1918728,
+    "threads": 31,
+    "onnx_model_bytes": 80311,
+    "onnx_data_bytes": 2266886160
+  },
+  "instance_count": {
+    "recommendation": "single",
+    "rationale": "单实例单线程串行 sidecar；bge-m3 ONNX 外置权重常驻约 2.27GB，多实例每实例一份权重（只读页 page-cache 部分共享），内存近似线性放大；优先单实例 + 提高 batch_limit / 调 ORT 参数，多实例前须先实测对比。"
+  },
+  "ort_params": [
+    {
+      "name": "ORT_INTRA_THREADS",
+      "default": 8,
+      "hypothesis": "线程栈/工作缓冲随线程数变化；降为 4 省少量（数值内核确定，需对拍）",
+      "measured_bytes": 2309357568,
+      "output_identical": true,
+      "recall_unchanged": true,
+      "verdict": "not_recommended",
+      "delta_vs_baseline_bytes": -208896
+    },
+    {
+      "name": "enable_cpu_mem_arena",
+      "default": true,
+      "hypothesis": "关掉可省 arena 预留峰值，略增分配抖动（数值不变，需对拍）",
+      "measured_bytes": 2309648384,
+      "output_identical": true,
+      "recall_unchanged": true,
+      "verdict": "not_recommended",
+      "delta_vs_baseline_bytes": 81920
+    },
+    {
+      "name": "enable_mem_pattern",
+      "default": true,
+      "hypothesis": "关掉省内存规划缓存（数值不变，需对拍）",
+      "measured_bytes": 2309619712,
+      "output_identical": true,
+      "recall_unchanged": true,
+      "verdict": "not_recommended",
+      "delta_vs_baseline_bytes": 53248
+    },
+    {
+      "name": "graph_optimization_level",
+      "default": "all",
+      "hypothesis": "调低省图优化缓存（可能影响精度，必须对拍）",
+      "measured_bytes": null,
+      "output_identical": null,
+      "recall_unchanged": null,
+      "verdict": "needs_measure"
+    }
+  ],
+  "memory_high": {
+    "recommended_bytes": 4630511616,
+    "soft_vs_hard": "soft",
+    "measured": true,
+    "rationale": "recommended_bytes = 向上取整 64MiB 的 max(2*稳态 VmRSS, 加载峰值 VmHWM)；MemoryHigh 软限触发回收不 OOM-kill；MemoryMax 硬限易在加载峰值 OOM-kill，不推荐。",
+    "risk": "软限回收不改变输出；若回收导致编码延迟上升，须与输出一致/延迟实测同一门。"
+  },
+  "risks": [
+    {
+      "id": "D-device",
+      "detail": "生产运行实例以 --device cuda 运行（与 unit 默认 cpu 不一致）；本报告 cpu 口径与 cuda 口径分开看待。"
+    },
+    {
+      "id": "D-peak-lower-bound",
+      "detail": "VmHWM 为历史峰值，仅作加载期峰值下界估计（peak_is_lower_bound=true）。"
+    },
+    {
+      "id": "D-unit-limits",
+      "detail": "未改 deploy/systemd/shm-embed.service；MemoryHigh/MemoryAccounting 另立任务。"
+    }
+  ],
+  "maps_summary": {
+    "model_onnx_data_mapped_segments": 0,
+    "model_onnx_data_mapped_bytes": 0,
+    "shared_lib_segments": 1355,
+    "anonymous_segments": 239
+  },
+  "ort_rule": {
+    "output_identical_tolerance": 1e-06,
+    "topk_reference": "snapshots/vector_topk.json",
+    "require_memory_measure": true
+  },
+  "note": "R9-14 embed sidecar memory assessment (measure mode; stdlib; structure-only assertions)"
+}
