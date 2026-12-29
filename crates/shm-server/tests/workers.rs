@@ -940,7 +940,20 @@ fn w12_workers_one_is_byte_identical_to_multi_worker() {
                 *slot = serde_json::json!(0);
             }
         }
-        format!("{head}\r\n\r\n{v}")
+        // 归一后 body 长度可能变化（原 rss/vms 位数不同 → content-length 不同，CI 实测 452 vs 453），
+        // 故按归一后的 body 重写 content-length 头；其余头逐字节比较。
+        let body_norm = v.to_string();
+        let head_norm: Vec<String> = head
+            .lines()
+            .map(|l| {
+                if l.to_ascii_lowercase().starts_with("content-length:") {
+                    format!("content-length: {}", body_norm.len())
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        format!("{}\r\n\r\n{body_norm}", head_norm.join("\r\n"))
     }
     assert_eq!(
         norm_health(&out1[0]),
