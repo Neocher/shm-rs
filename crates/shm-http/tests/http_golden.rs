@@ -490,7 +490,24 @@ fn deterministic() {
     let req = HttpRequest::new("GET", "/health");
     let a = handle(req.clone(), &cfg, &ctx);
     let b = handle(req, &cfg, &ctx);
-    assert_eq!(a.to_bytes(), b.to_bytes());
+    // R9-11（孔明裁定 A）：`stats.memory.rss_mb` / `stats.memory.vms_mb` 是每次真读 /proc 的易变值；
+    // 比较前把这两字段归零（仅在存在时，保留 number 类型），其余字段（含 FixedClock 固定
+    // timestamp）仍逐字节一致。
+    let norm = |body: &str| -> String {
+        let mut v: Value = serde_json::from_str(body).expect("health body JSON");
+        for key in ["rss_mb", "vms_mb"] {
+            if let Some(slot) = v
+                .get_mut("stats")
+                .and_then(|s| s.get_mut("memory"))
+                .and_then(|m| m.get_mut(key))
+                .filter(|s| s.is_number())
+            {
+                *slot = serde_json::json!(0);
+            }
+        }
+        v.to_string()
+    };
+    assert_eq!(norm(&a.body), norm(&b.body));
 }
 
 // ── 20. 免认证白名单 /health 无 token 不 401 ────────────────────────────────

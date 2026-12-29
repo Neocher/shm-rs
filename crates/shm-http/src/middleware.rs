@@ -97,14 +97,19 @@ impl Default for BodySizeLimit {
 pub struct RateLimiter {
     config: RateLimitConfig,
     clock: Arc<dyn Clock>,
+    /// R9-11：构造时刻（秒，同注入时钟）→ `/health` `uptime_seconds` 起点。
+    started_at: u64,
     hits: Mutex<BTreeMap<String, VecDeque<u64>>>,
 }
 
 impl RateLimiter {
     pub fn new(config: RateLimitConfig, clock: Arc<dyn Clock>) -> Self {
+        // R9-11：签名不变；起点在构造时取注入时钟（生产 ≈ 进程启动）。
+        let started_at = clock.now();
         Self {
             config,
             clock,
+            started_at,
             hits: Mutex::new(BTreeMap::new()),
         }
     }
@@ -112,6 +117,11 @@ impl RateLimiter {
     /// 当前时间（秒；健康时间戳 / `created_at` 也走此注入时钟）。
     pub fn now(&self) -> u64 {
         self.clock.now()
+    }
+
+    /// 运行时长（秒；自构造时刻起；时钟回退时钳 0）。
+    pub fn uptime(&self) -> u64 {
+        self.now().saturating_sub(self.started_at)
     }
 
     pub fn retry_after(&self) -> u64 {

@@ -34,6 +34,7 @@ pub mod handlers;
 pub mod memory_reads;
 pub mod middleware;
 pub mod ontology;
+pub mod procfs;
 pub mod request;
 pub mod response;
 pub mod retrieval_overgraph;
@@ -1145,6 +1146,11 @@ impl AppContext {
     /// 当前时间（秒，来自注入时钟）。
     pub fn now(&self) -> u64 {
         self.rate_limiter.now()
+    }
+
+    /// 运行时长（秒；自 `RateLimiter` 构造时刻起，时钟回退钳 0；R9-11）。
+    pub fn uptime(&self) -> u64 {
+        self.rate_limiter.uptime()
     }
 }
 

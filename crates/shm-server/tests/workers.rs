@@ -921,9 +921,36 @@ fn w12_workers_one_is_byte_identical_to_multi_worker() {
     flag4.store(true, Ordering::SeqCst);
     join4.join().expect("join4");
 
+    // R9-11（孔明裁定 A）：/health 的 stats.memory.rss_mb / vms_mb 是每次真读 /proc 的易变值；
+    // 仅对 /health 两个响应把这两字段归零（保留 number 类型）后逐字节比较，其余 5 个请求一字不改。
+    fn norm_health(resp: &str) -> String {
+        let Some((head, body)) = resp.split_once("\r\n\r\n") else {
+            return resp.to_string();
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(body) else {
+            return resp.to_string();
+        };
+        for key in ["rss_mb", "vms_mb"] {
+            if let Some(slot) = v
+                .get_mut("stats")
+                .and_then(|s| s.get_mut("memory"))
+                .and_then(|m| m.get_mut(key))
+                .filter(|s| s.is_number())
+            {
+                *slot = serde_json::json!(0);
+            }
+        }
+        format!("{head}\r\n\r\n{v}")
+    }
     assert_eq!(
-        out1, out4,
-        "workers=1 必须与多 worker 逐字节等价（同注入时钟 FixedClock(0)）"
+        norm_health(&out1[0]),
+        norm_health(&out4[0]),
+        "workers=1 的 /health 必须与多 worker 逐字节等价（仅易变 memory 两字段归零）"
+    );
+    assert_eq!(
+        &out1[1..],
+        &out4[1..],
+        "workers=1 必须与多 worker 逐字节等价（其余请求，同注入时钟 FixedClock(0)）"
     );
 }
 
