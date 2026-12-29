@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shm_http::{
-    AuditBackend, AuditChainFile, DreamDataSource, DreamShared, EvidenceFile,
+    AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, EvidenceFile,
     FileDreamCandidateStore, HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend,
     OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions,
 };
@@ -21,7 +21,7 @@ use shm_server::config::{
     resolve_data_dir,
 };
 use shm_server::flush::{FlushCounters, spawn_flush_scheduler};
-use shm_server::scheduler::{self, PipelineDreamRunner, spawn_scheduler};
+use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
 use shm_server::{Server, signal};
 use shm_store_overgraph::OverGraphStore;
 
@@ -70,7 +70,8 @@ fn run() -> Result<(), String> {
     // R8W-3：文件侧车（全部由 data_dir 派生）——audit / evidence / dream_candidates。
     let audit: Arc<dyn AuditBackend> =
         Arc::new(AuditChainFile::new(data_dir.join("audit_chain.json")));
-    let candidates: Box<dyn shm_http::DreamCandidateStore> = Box::new(
+    // R9-4（P1）：`Arc`（后台线程须持 owned 句柄）。
+    let candidates: Arc<dyn shm_http::DreamCandidateStore> = Arc::new(
         FileDreamCandidateStore::new(data_dir.join("dream_candidates")),
     );
     let evidence = EvidenceFile::new(data_dir.join("evidence_tracker.json")).load_stats();
@@ -124,7 +125,11 @@ fn run() -> Result<(), String> {
 
     // R6：共享 dream 快照（调度线程写 ↔ AppContext `/health` 读）。
     // R8W-3：共享 dream 数据源（`OverGraphDreamDataSource` 替换 `EmptyDreamDataSource`）。
-    let shared = DreamShared::new(scheduler::system_now()).with_source(Arc::clone(&dream_source));
+    // R9-4：生产 spawner = 可 join 追踪器（`DreamBackground`），收尾按序 join 后再 close。
+    let background = DreamBackground::new();
+    let shared = DreamShared::new(scheduler::system_now())
+        .with_source(Arc::clone(&dream_source))
+        .with_spawner(background.spawner());
     // R9-1：后台 flush 线程（共享 `store.clone()`；独立于 dream scheduler，互不共享状态）。
     let flush_handle = spawn_flush_scheduler(
         flush_store,
@@ -154,18 +159,19 @@ fn run() -> Result<(), String> {
         candidates,
         evidence,
     );
-    // accept 循环结束（serve 返回）后按固定顺序收尾（硬要求 3）：
-    // 1) flush 线程 stop_and_join → 2) dream 调度线程 stop_and_join → 3) 退出钩子 flush_close
-    // 恰一次（flush memtable → 新 segment + close 落盘）；两步都先停后台线程，close 后无线程
-    // 再触碰 store。
+    // accept 循环结束（serve 返回）后按固定顺序收尾（R9-4 硬要求 2）：
+    // ① dream 调度线程 stop_and_join（它持 store.clone()，idle dream 可能在跑）
+    // ② join 显式 dream 后台 jobs（有界；SIGTERM 时若 dream 在跑，退出最多延后 ~22s，
+    //    systemd `TimeoutStopSec` 90s 足够）
+    // ③ flush 线程 stop_and_join
+    // ④ 退出钩子 flush_close 恰一次（flush memtable → 新 segment + close 落盘）。
+    // 所有后台线程 join 后才 close，close 后无线程再触碰 store。
     let result = server.serve_with_context(http_cfg, ctx, None);
-    flush_handle.stop_and_join();
-    scheduler_handle.stop_and_join();
-    {
+    shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
         let mut s = shared_store.borrow_mut();
         let _ = s.flush();
         let _ = s.close();
-    }
+    });
     result.map_err(|e| format!("serve failed: {e}"))
 }
 

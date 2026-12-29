@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 use shm_http::{
@@ -65,7 +66,7 @@ fn make_ctx(
         rate_limiter: RateLimiter::new(rl, clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }
@@ -196,7 +197,7 @@ fn http_search_vector_matches_golden() {
             rate_limiter: RateLimiter::new(default_rl(), clock),
             working_memory: shm_http::WorkingMemory::new(),
             dream: shm_http::DreamShared::default(),
-            candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+            candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
             ontology: shm_http::OntologyRegistry::default(),
             evidence: None,
         };

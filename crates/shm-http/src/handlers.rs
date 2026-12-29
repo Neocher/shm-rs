@@ -1347,63 +1347,97 @@ fn not_readonly_blocked() -> HttpResponse {
     )
 }
 
+/// 后台 dispatch 一个显式 dream 8 步 job（R9-4）：受理即返回、8 步在后台线程跑。
+///
+/// 闭包含 `catch_unwind`（硬要求 4）：panic → `abort_if_epoch` + `record_error_if_epoch(
+/// "panic")` + `eprintln`，`is_running` 不会永久 true。
+fn spawn_explicit_dream(
+    ctx: &crate::AppContext,
+    epoch: u64,
+    dream_id: String,
+    now_u: u64,
+    now: f64,
+) {
+    let dream = ctx.dream.clone();
+    let source = ctx.dream.source();
+    let candidates = std::sync::Arc::clone(&ctx.candidates);
+    let audit = ctx.store.audit_backend();
+    let job: crate::dream_status::DreamJob = Box::new(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
+            crate::dream_run::finalize_dream_run(
+                result,
+                &dream,
+                now_u,
+                now,
+                candidates.as_ref(),
+                audit.as_deref(),
+                epoch,
+                &dream_id,
+            );
+        }));
+        if outcome.is_err() {
+            dream.abort_if_epoch(epoch, now);
+            dream.record_error_if_epoch(epoch, "panic");
+            eprintln!("dream job panicked (dream_id={dream_id}); aborted");
+        }
+    });
+    ctx.dream.spawn(job);
+}
+
+/// 受理成功（`begin_explicit` 返回 epoch）后的统一异步响应：`{dream_id, status:"running",
+/// error:null}`（`dream_id = dream_{now_u}_{epoch}`），并派发后台 job。
+fn accept_explicit_dream(ctx: &crate::AppContext, now_u: u64, epoch: u64) -> HttpResponse {
+    let now = now_u as f64;
+    let id = crate::dream_run::dream_id(now_u, epoch);
+    spawn_explicit_dream(ctx, epoch, id.clone(), now_u, now);
+    HttpResponse::json(
+        200,
+        format!("{{\"dream_id\":\"{id}\",\"status\":\"running\",\"error\":null}}"),
+    )
+}
+
+/// 已运行拒绝分支：返回当前 epoch 的 `dream_id`（不 bump epoch、不 spawn）。
+fn running_without_spawn(ctx: &crate::AppContext, now_u: u64) -> HttpResponse {
+    let id = crate::dream_run::dream_id(now_u, ctx.dream.current_epoch());
+    HttpResponse::json(
+        200,
+        format!("{{\"dream_id\":\"{id}\",\"status\":\"running\",\"error\":null}}"),
+    )
+}
+
 /// POST /memories/dream/trigger
 ///
-/// 三态（golden `{dream_id, status, error}`）：
-/// - 已运行 → 200 `status:"running"`，不跑管线、`run_count` 不变；
-/// - 未运行 → `trigger_explicit` → 同步跑 8 步 → `Ok` 200 `status:"ok"`（`run_count`+1）/
-///   `Err` 200 `status:"error"` + `abort` 释放 `is_running`、不计数；
+/// R9-4 异步化：受理即回 `200 {dream_id, status:"running", error:null}`（`<10ms`），
+/// 8 步在后台线程跑（成功 → 候选落盘 + 审计块；失败 → `last_error` + 日志，不计数）。
+/// - 已运行 → 200 `status:"running"`，不 bump epoch、不 spawn、`run_count` 不变；
 /// - 调度器不可用 → 503 `{"detail":"Dream scheduler not available"}`。
 pub fn dream_trigger(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     if !ctx.dream.is_available() {
         return unavailable("Dream scheduler not available");
     }
     let now_u = ctx.now();
-    let now = now_u as f64;
-    if ctx.dream.trigger_explicit().is_none() {
-        let id = crate::dream_run::dream_id(now_u, ctx.dream.snapshot().run_count);
-        return HttpResponse::json(
-            200,
-            format!("{{\"dream_id\":\"{id}\",\"status\":\"running\",\"error\":null}}"),
-        );
+    match ctx.dream.begin_explicit() {
+        None => running_without_spawn(ctx, now_u),
+        Some(epoch) => accept_explicit_dream(ctx, now_u, epoch),
     }
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let source = ctx.dream.source();
-    let result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
-    crate::dream_run::finalize_dream_run(
-        result,
-        &ctx.dream,
-        now_u,
-        now,
-        &*ctx.candidates,
-        ctx.store.as_ref(),
-    )
 }
 
 /// POST /dream/reset
 ///
-/// `force_stop`（只清 `is_running`，D4）→ 重新显式触发 → 同步跑 8 步 → 统一 trigger
-/// 形状 `{dream_id, status, error}`（D2）。不可用 → 503。
+/// **单锁原子** `begin_reset()`（清 `is_running` + 置位 + `run_epoch += 1` 同一把锁内，
+/// 返修 B2：不再 `force_stop()` → `begin_explicit()` 两次加锁，调度线程 `tick_with_epoch`
+/// 无窗口可抢 `is_running` 导致 reset 不推进 epoch）→ 立即回
+/// `200 {dream_id, status:"running", error:null}` + 派发后台 job（旧 job 收口被 stale 守卫
+/// 吞掉，D7）。不可用 → 503。
 pub fn dream_reset(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     if !ctx.dream.is_available() {
         return unavailable("Dream scheduler not available");
     }
     let now_u = ctx.now();
-    let now = now_u as f64;
-    ctx.dream.force_stop();
-    // force_stop 之后 `trigger_explicit` 必 `Some(Explicit)`。
-    let _ = ctx.dream.trigger_explicit();
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let source = ctx.dream.source();
-    let result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
-    crate::dream_run::finalize_dream_run(
-        result,
-        &ctx.dream,
-        now_u,
-        now,
-        &*ctx.candidates,
-        ctx.store.as_ref(),
-    )
+    let epoch = ctx.dream.begin_reset();
+    accept_explicit_dream(ctx, now_u, epoch)
 }
 
 /// GET /dream/candidates

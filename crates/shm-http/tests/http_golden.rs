@@ -3,6 +3,7 @@
 //! hermetic：不起 server、不 bind 端口，构造 `HttpRequest` 直调 `handle()`，注入 `FixedClock`。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 use shm_engine::PipelineOutcome;
@@ -44,7 +45,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         rate_limiter: RateLimiter::new(rl, clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

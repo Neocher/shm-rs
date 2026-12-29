@@ -4,6 +4,7 @@
 //! `handle()`。断言全部可证伪（错权重/错归一/错排序/错校验/未降级 → 必挂）。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 use shm_http::{
@@ -44,7 +45,7 @@ fn ctx_with(retrieval: Box<dyn RetrievalBackend>) -> AppContext {
         rate_limiter: RateLimiter::new(default_rl(), default_clock()),
         working_memory: shm_http::WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

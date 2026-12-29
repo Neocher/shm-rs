@@ -62,7 +62,7 @@ fn make_ctx(store: Box<dyn StoreBackend>) -> AppContext {
         rate_limiter: RateLimiter::new(admin_cfg().rate_limit, clock()),
         working_memory: WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

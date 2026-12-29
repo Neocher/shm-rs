@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
@@ -95,7 +96,7 @@ fn make_ctx(writer: Box<dyn WriterBackend>, retrieval: Box<dyn RetrievalBackend>
         ),
         working_memory: WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence: None,
     }

@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use shm_http::{
@@ -86,7 +87,7 @@ fn ctx_with(store: Box<dyn StoreBackend>) -> AppContext {
         rate_limiter: RateLimiter::new(default_rl(), clock),
         working_memory: WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence: None,
     }

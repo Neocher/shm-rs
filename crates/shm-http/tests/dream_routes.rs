@@ -12,9 +12,10 @@ use shm_engine::dream::DREAM_ORDER;
 use shm_engine::{DreamError, DreamStep, MemberNode};
 use shm_http::router::{ROUTES, RouteTarget};
 use shm_http::{
-    AppContext, Clock, DreamDataSource, DreamShared, EmptyDreamDataSource, FixedClock, HttpConfig,
-    HttpRequest, InMemoryRetrievalBackend, InMemoryStoreBackend, InMemoryWriterBackend,
-    RateLimitConfig, RateLimiter, TokenInfo, finalize_dream_run, handle, run_dream_pipeline,
+    AppContext, Clock, DreamDataSource, DreamJob, DreamShared, DreamSpawner, EmptyDreamDataSource,
+    FixedClock, HttpConfig, HttpRequest, InMemoryRetrievalBackend, InMemoryStoreBackend,
+    InMemoryWriterBackend, RateLimitConfig, RateLimiter, TokenInfo, finalize_dream_run, handle,
+    run_dream_pipeline, sync_spawner,
 };
 
 fn admin_cfg() -> HttpConfig {
@@ -43,9 +44,27 @@ fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared) -> AppContext {
         ),
         working_memory: shm_http::WorkingMemory::new(),
         dream,
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+    }
+}
+
+/// 捕获 spawner：把派发的 job 存起来不执行（确定性「非阻塞」证明，零 sleep/零真线程）。
+fn capture_shared() -> (DreamShared, Arc<Mutex<Vec<DreamJob>>>) {
+    let jobs: Arc<Mutex<Vec<DreamJob>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&jobs);
+    let spawner: DreamSpawner = Arc::new(move |job| {
+        sink.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+    });
+    (DreamShared::new(0.0).with_spawner(spawner), jobs)
+}
+
+/// 手动执行已捕获的全部后台 job。
+fn drain_jobs(jobs: &Arc<Mutex<Vec<DreamJob>>>) {
+    let taken: Vec<DreamJob> = std::mem::take(&mut *jobs.lock().unwrap_or_else(|e| e.into_inner()));
+    for job in taken {
+        job();
     }
 }
 
@@ -72,18 +91,35 @@ fn detail_only(body: &str) -> bool {
 
 #[test]
 fn trigger_runs_eight_steps_and_records_run() {
+    // R9-4：#1 受理即回 running（8 步不在请求路径上同步执行）；手动 drain 后收口。
     let (_c, clock) = clock_at(0);
-    let ctx = make_ctx(clock, DreamShared::new(0.0));
+    let (dream, jobs) = capture_shared();
+    let ctx = make_ctx(clock, dream);
     let resp = handle(post("/memories/dream/trigger", "{}"), &admin_cfg(), &ctx);
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
         resp.body,
-        "{\"dream_id\":\"dream_0_1\",\"status\":\"ok\",\"error\":null}"
+        "{\"dream_id\":\"dream_0_1\",\"status\":\"running\",\"error\":null}"
     );
     let snap = ctx.dream.snapshot();
-    assert_eq!(snap.run_count, 1, "complete 必须计数 +1");
+    assert_eq!(snap.run_count, 0, "受理即回：8 步尚未跑，不得计数");
+    assert!(snap.running, "后台 job 未收口前 is_running=true");
+    assert_eq!(
+        jobs.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        1,
+        "必须派发 1 个后台 job"
+    );
+    assert_eq!(ctx.candidates.list(10).len(), 0, "后台未跑：无候选");
+
+    // 手动执行捕获 job → 后台收口（count+1 + 候选落盘 + 释放 is_running）。
+    drain_jobs(&jobs);
+    let snap = ctx.dream.snapshot();
+    assert_eq!(snap.run_count, 1, "后台 complete 必须计数 +1");
     assert_eq!(snap.last_dream_time, Some(0.0), "last_run_time=now");
     assert!(!snap.running, "完成后 is_running 必须释放");
+    let cands = ctx.candidates.list(10);
+    assert_eq!(cands.len(), 1, "后台收口必须落 1 条候选");
+    assert_eq!(cands[0].dream_id, "dream_0_1", "候选 id == 响应 id");
 }
 
 // ───────────────────────── #2 已运行 → running（不跑管线、不计数）──
@@ -146,19 +182,31 @@ fn pipeline_executes_all_eight_steps_in_dream_order() {
 
 #[test]
 fn reset_clears_running_and_retriggers() {
+    // R9-4：reset 清 running + 新 epoch 受理（dream_0_1）→ 异步 running；drain 后计数 +1。
     let (_c, clock) = clock_at(0);
-    let ctx = make_ctx(clock, DreamShared::new(0.0));
+    let (dream, jobs) = capture_shared();
+    let ctx = make_ctx(clock, dream);
     assert!(ctx.dream.trigger_explicit().is_some(), "预置 running");
     assert!(ctx.dream.is_running());
     let resp = handle(post("/dream/reset", "{}"), &admin_cfg(), &ctx);
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
         resp.body,
-        "{\"dream_id\":\"dream_0_1\",\"status\":\"ok\",\"error\":null}"
+        "{\"dream_id\":\"dream_0_1\",\"status\":\"running\",\"error\":null}"
     );
     let st = ctx.dream.state();
-    assert_eq!(st.run_count, 1, "reset 必须重新触发并 complete 计数 +1");
-    assert!(!st.scheduler.is_running, "reset 完成后释放 is_running");
+    assert_eq!(st.run_count, 0, "受理即回：drain 前不计数");
+    assert!(st.scheduler.is_running, "新 job 受理后 is_running=true");
+    assert_eq!(
+        jobs.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        1,
+        "reset 必须派发新 job"
+    );
+
+    drain_jobs(&jobs);
+    let st = ctx.dream.state();
+    assert_eq!(st.run_count, 1, "reset 后台 complete 计数 +1");
+    assert!(!st.scheduler.is_running, "reset 收口后释放 is_running");
 }
 
 // ───────────────────────── #6 reset 503 ─────────────────────────
@@ -250,7 +298,7 @@ fn notify_rejects_non_array_node_ids_and_non_string_source_422() {
 #[test]
 fn reset_route_is_implemented_not_placeholder() {
     let (_c, clock) = clock_at(0);
-    let ctx = make_ctx(clock, DreamShared::new(0.0));
+    let ctx = make_ctx(clock, DreamShared::new(0.0).with_spawner(sync_spawner()));
     let resp = handle(post("/dream/reset", "{}"), &admin_cfg(), &ctx);
     assert_ne!(
         resp.status, 501,
@@ -297,23 +345,25 @@ fn golden_route_count_remains_67_set_equal() {
 
 #[test]
 fn fixed_clock_drives_everything_without_sleep() {
-    // 同一 FixedClock 秒内：两次 trigger（先 complete）→ dream_id 互异（P6/C）。
+    // 同一 FixedClock 秒内：两次受理（同步 spawner 内联收口）→ dream_id 互异（P3 epoch 唯一）。
     let (_c, clock) = clock_at(0);
-    let ctx = make_ctx(clock, DreamShared::new(0.0));
+    let ctx = make_ctx(clock, DreamShared::new(0.0).with_spawner(sync_spawner()));
     let cfg = admin_cfg();
 
     let r1 = handle(post("/memories/dream/trigger", "{}"), &cfg, &ctx);
     assert_eq!(r1.status, 200, "{}", r1.body);
     let b1: Value = serde_json::from_str(&r1.body).expect("json");
     assert_eq!(b1["dream_id"], "dream_0_1");
+    assert_eq!(b1["status"], "running", "受理响应恒 running");
 
     let r2 = handle(post("/memories/dream/trigger", "{}"), &cfg, &ctx);
     assert_eq!(r2.status, 200, "{}", r2.body);
     let b2: Value = serde_json::from_str(&r2.body).expect("json");
     assert_eq!(b2["dream_id"], "dream_0_2");
+    assert_eq!(b2["status"], "running", "受理响应恒 running");
     assert_ne!(
         b1["dream_id"], b2["dream_id"],
-        "同秒两次 trigger 的 dream_id 必须互异"
+        "同秒两次受理的 dream_id 必须互异"
     );
     assert_eq!(ctx.dream.snapshot().run_count, 2);
 }
@@ -324,7 +374,7 @@ fn fixed_clock_drives_everything_without_sleep() {
 fn pipeline_error_aborts_without_counting() {
     let (_c, clock) = clock_at(0);
     let ctx = make_ctx(clock, DreamShared::new(0.0));
-    assert!(ctx.dream.trigger_explicit().is_some(), "预置 running");
+    let epoch = ctx.dream.begin_explicit().expect("受理");
 
     let resp = finalize_dream_run(
         Err(DreamError::StepFailed(DreamStep::Persist)),
@@ -332,17 +382,25 @@ fn pipeline_error_aborts_without_counting() {
         0,
         0.0,
         &*ctx.candidates,
-        ctx.store.as_ref(),
+        None,
+        epoch,
+        "dream_0_1",
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
         resp.body,
-        "{\"dream_id\":\"dream_0_0\",\"status\":\"error\",\"error\":\"pipeline_failed\"}"
+        "{\"dream_id\":\"dream_0_1\",\"status\":\"error\",\"error\":\"pipeline_failed\"}"
     );
     let snap = ctx.dream.snapshot();
     assert!(!snap.running, "abort 必须释放 is_running");
     assert_eq!(snap.run_count, 0, "失败不得计数");
     assert_eq!(snap.last_dream_time, None, "失败不得算作已跑过");
+    assert_eq!(
+        ctx.dream.last_error().as_deref(),
+        Some("pipeline_failed"),
+        "失败必须记录 last_error"
+    );
+    assert_eq!(ctx.candidates.list(10).len(), 0, "失败不得落候选");
 }
 
 // ───────────────────────── #14 假源空 → 仍 Ok（run.report.created==1）────
@@ -476,10 +534,7 @@ fn prune_applies_hebbian_tau_decay_to_connections() {
 fn finalize_ok_saves_candidate_with_matching_dream_id() {
     let (_c, clock) = clock_at(0);
     let ctx = make_ctx(clock, DreamShared::new(0.0));
-    assert!(
-        ctx.dream.trigger_explicit().is_some(),
-        "预置 running（finalize 只收口）"
-    );
+    let epoch = ctx.dream.begin_explicit().expect("受理（finalize 只收口）");
     let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
     let run = run_dream_pipeline(0.0, &EmptyDreamDataSource, &sink).expect("8 步成功");
     let resp = finalize_dream_run(
@@ -488,7 +543,9 @@ fn finalize_ok_saves_candidate_with_matching_dream_id() {
         0,
         0.0,
         &*ctx.candidates,
-        ctx.store.as_ref(),
+        None,
+        epoch,
+        "dream_0_1",
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
     let body: Value = serde_json::from_str(&resp.body).expect("json");
