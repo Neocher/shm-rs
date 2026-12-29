@@ -121,14 +121,20 @@ pub fn spawn_scheduler(
     let join = thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
             let now = now_fn();
+            // R9-4 硬要求 3：同一把锁内取触发判定 + 当前 epoch；完成/失败都走 epoch 守卫
+            // （reset 取代旧 idle dream 时 `complete_if_epoch` 返回 false → 零副作用）。
+            let epoch_slot = std::cell::Cell::new(None::<u64>);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some(mode) = shared.tick(now, &cfg) {
+                if let Some((mode, epoch)) = shared.tick_with_epoch(now, &cfg) {
+                    epoch_slot.set(Some(epoch));
                     runner.run(mode, now);
-                    shared.complete(now);
+                    shared.complete_if_epoch(epoch, now);
                 }
             }));
             if result.is_err() {
-                shared.abort(now);
+                if let Some(epoch) = epoch_slot.get() {
+                    shared.abort_if_epoch(epoch, now);
+                }
                 eprintln!("scheduler: tick panicked; run aborted, thread continues");
             }
             sleep_interruptible(&stop_flag, tick);
@@ -138,6 +144,27 @@ pub fn spawn_scheduler(
         stop,
         join: Some(join),
     }
+}
+
+/// 收尾顺序（R9-4 硬要求 2）：serve 退出后、`close()` 之前依次：
+/// ① 停 dream 调度线程并 join（它持 `store.clone()`，idle dream 可能在跑）
+/// ② join 显式 dream 后台 jobs（有界；SIGTERM 时 dream 在跑最多延后 ~22s，
+///    systemd `TimeoutStopSec` 90s 足够）
+/// ③ 停 flush 线程并 join
+/// ④ 调用方收尾（`store.flush()` + `store.close()`）。
+///
+/// 顺序保证：任何后台线程都可能在共享 `DatabaseEngine` 句柄上读/写，必须全部 join
+/// 后才可 close。`close` 以闭包注入，便于断言「后台 job 未结束前 close() 不被调用」。
+pub fn shutdown_after_serve<F: FnOnce()>(
+    scheduler: SchedulerHandle,
+    background: &shm_http::DreamBackground,
+    flush: crate::flush::FlushHandle,
+    close: F,
+) {
+    scheduler.stop_and_join();
+    background.join_all();
+    flush.stop_and_join();
+    close();
 }
 
 /// 从 `config` 的 `dream` 段读三阈值（缺省 300 / 200 / 600）。非法类型/负数按缺省回退。

@@ -17,8 +17,8 @@ use shm_http::{
     AppContext, AuditBackend, AuditChainFile, Clock, DreamDataSource, DreamShared,
     FileDreamCandidateStore, FixedClock, HttpConfig, HttpRequest, InMemoryDreamCandidateStore,
     InMemoryRetrievalBackend, InMemoryWriterBackend, OntologyRegistry, OverGraphDreamDataSource,
-    OverGraphStoreBackend, RateLimitConfig, RateLimiter, TokenInfo, WorkingMemory,
-    finalize_dream_run, handle,
+    OverGraphStoreBackend, RateLimitConfig, RateLimiter, StoreBackend, TokenInfo, WorkingMemory,
+    finalize_dream_run, handle, sync_spawner,
 };
 use shm_store::{NodeLabel, PropValue, Props, Query, Store};
 use shm_store_overgraph::OverGraphStore;
@@ -101,7 +101,7 @@ fn seed_episode(
 
 fn make_ctx(
     audit: Arc<dyn AuditBackend>,
-    candidates: Box<dyn DreamCandidateStore>,
+    candidates: Arc<dyn DreamCandidateStore>,
     store_for_source: OverGraphStore,
     store_for_backend: OverGraphStore,
 ) -> AppContext {
@@ -122,7 +122,10 @@ fn make_ctx(
             clock,
         ),
         working_memory: WorkingMemory::new(),
-        dream: DreamShared::new(0.0).with_source(source),
+        // R9-4：同步 spawner（trigger 在 handle 内联跑完 8 步；候选/run_count 断言不变）。
+        dream: DreamShared::new(0.0)
+            .with_source(source)
+            .with_spawner(sync_spawner()),
         candidates,
         ontology: OntologyRegistry::default(),
         evidence: None,
@@ -279,17 +282,21 @@ fn g2_trigger_runs_eight_steps_candidates_and_audit_block() {
     let cand_dir = dir.join("dream_candidates");
     let ctx = make_ctx(
         audit.clone(),
-        Box::new(FileDreamCandidateStore::new(&cand_dir)),
+        Arc::new(FileDreamCandidateStore::new(&cand_dir)),
         store.clone(),
         store.clone(),
     );
     let cfg = admin_cfg();
 
-    // 8 步管线经真实数据源：trigger → 200 ok。
+    // 8 步管线经真实数据源：R9-4 异步受理 → 响应恒 running；同步 spawner 已跑完 8 步。
     let resp = handle(post_trigger(), &cfg, &ctx);
     assert_eq!(resp.status, 200, "{}", resp.body);
     let body: Value = serde_json::from_str(&resp.body).unwrap();
-    assert_eq!(body["status"], "ok", "trigger 必须 ok: {}", resp.body);
+    assert_eq!(
+        body["status"], "running",
+        "trigger 受理响应必须 running: {}",
+        resp.body
+    );
     assert_eq!(body["dream_id"], "dream_0_1");
     assert_eq!(ctx.dream.snapshot().run_count, 1);
 
@@ -399,7 +406,7 @@ fn dream_audit_append_failure_is_fail_open() {
 
     let ctx = make_ctx(
         audit.clone(),
-        Box::new(FileDreamCandidateStore::new(dir.join("dream_candidates"))),
+        Arc::new(FileDreamCandidateStore::new(dir.join("dream_candidates"))),
         store.clone(),
         store.clone(),
     );
@@ -410,7 +417,10 @@ fn dream_audit_append_failure_is_fail_open() {
         resp.body
     );
     let body: Value = serde_json::from_str(&resp.body).unwrap();
-    assert_eq!(body["status"], "ok", "fail-open：响应仍 status ok");
+    assert_eq!(
+        body["status"], "running",
+        "fail-open：受理响应仍 status running"
+    );
     assert_eq!(
         fs::read(&audit_path).unwrap(),
         before,
@@ -435,18 +445,26 @@ fn dream_err_branch_does_not_append_audit() {
     let shared = DreamShared::new(0.0);
     let candidates = InMemoryDreamCandidateStore::default();
 
+    let audit_handle = backend.audit_backend();
     let resp = finalize_dream_run(
         Err(DreamError::StepFailed(DreamStep::Persist)),
         &shared,
         0,
         0.0,
         &candidates,
-        &backend,
+        audit_handle.as_deref(),
+        0,
+        "dream_0_0",
     );
     assert_eq!(resp.status, 200);
     assert_eq!(
         resp.body,
         "{\"dream_id\":\"dream_0_0\",\"status\":\"error\",\"error\":\"pipeline_failed\"}"
+    );
+    assert_eq!(
+        shared.last_error().as_deref(),
+        Some("pipeline_failed"),
+        "Err 分支必须记录 last_error"
     );
     assert!(
         !audit_path.exists(),

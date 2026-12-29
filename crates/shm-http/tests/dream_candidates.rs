@@ -4,12 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 use shm_http::{
     AppContext, Clock, DreamCandidateRecord, DreamShared, FixedClock, HttpConfig, HttpRequest,
     InMemoryDreamCandidateStore, InMemoryRetrievalBackend, InMemoryStoreBackend,
-    InMemoryWriterBackend, RateLimitConfig, RateLimiter, TokenInfo, handle,
+    InMemoryWriterBackend, RateLimitConfig, RateLimiter, TokenInfo, handle, sync_spawner,
 };
 
 fn admin_cfg() -> HttpConfig {
@@ -37,8 +38,9 @@ fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared) -> AppContext {
             clock,
         ),
         working_memory: shm_http::WorkingMemory::new(),
-        dream,
-        candidates: Box::new(InMemoryDreamCandidateStore::default()),
+        // R9-4：同步 spawner（trigger 在 handle 内联收口；候选断言不变）。
+        dream: dream.with_spawner(sync_spawner()),
+        candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

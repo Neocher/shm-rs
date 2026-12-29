@@ -149,7 +149,7 @@ fn make_ctx(writer: Box<dyn shm_http::WriterBackend>) -> AppContext {
         ),
         working_memory: WorkingMemory::new(),
         dream: shm_http::DreamShared::default(),
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

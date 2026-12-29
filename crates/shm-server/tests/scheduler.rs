@@ -62,7 +62,7 @@ fn ctx_with_dream(dream: DreamShared) -> AppContext {
         ),
         working_memory: WorkingMemory::new(),
         dream,
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

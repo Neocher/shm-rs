@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 use shm_http::{
@@ -105,8 +106,8 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         writer: Box::new(InMemoryWriterBackend::default()),
         rate_limiter: RateLimiter::new(rl, clock),
         working_memory: shm_http::WorkingMemory::new(),
-        dream: shm_http::DreamShared::default(),
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        dream: shm_http::DreamShared::default().with_spawner(shm_http::sync_spawner()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

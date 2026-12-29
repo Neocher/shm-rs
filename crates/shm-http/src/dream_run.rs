@@ -196,53 +196,77 @@ pub fn dream_id(now_u: u64, run_count: u64) -> String {
     format!("dream_{now_u}_{run_count}")
 }
 
-/// 一次同步 8 步执行的结果落到 `DreamShared` 并生成 200 响应：
-/// - `Ok` → `complete(now)`（计数 +1）→ 候选落 `candidates` → 追加 1 个 governance BLAKE3
-///   审计块（`backend.audit_append`，失败 fail-open：不改响应、不截断 audit 文件）→
-///   `{dream_id, status:"ok", error:null}`；
-/// - `Err` → `abort(now)`（释放 `is_running`、不计数）→ 不写候选、不追加 audit →
-///   `{dream_id, status:"error", error:"pipeline_failed"}`。
+/// 一次后台 8 步执行的结果落到 `DreamShared` 并生成 200 响应（R9-4 异步化收口）：
+/// - **stale 守卫**：`shared.complete_if_epoch(epoch, now)` / `abort_if_epoch(epoch, now)`
+///   返回 `false`（`run_epoch != epoch`，即已被 reset 取代）→ 整体 no-op、零副作用，
+///   返回占位 `running`（后台丢弃）。
+/// - `Ok` → 计数 +1、清 `last_error` → 候选落 `candidates`（`dream_id` 用受理时 id）→
+///   追加 1 个 governance BLAKE3 审计块（`audit: Some` 时；失败 fail-open）→
+///   `{dream_id, status:"ok", error:null}`（后台丢弃）。
+/// - `Err` → `abort_if_epoch`（释放 `is_running`、不计数）+ `record_error_if_epoch(
+///   "pipeline_failed")` → 不写候选、不追加 audit → `{dream_id, status:"error",
+///   error:"pipeline_failed"}`（后台丢弃）。
 ///
-/// 单点收口 handler 的三态映射，便于 `Err` 分支可证伪测试（design 硬要求 1）。
+/// 单点收口 handler 的三态映射，便于 `Err`/stale 分支可证伪测试。
+#[allow(clippy::too_many_arguments)]
 pub fn finalize_dream_run(
     result: Result<DreamRun, DreamError>,
     shared: &DreamShared,
-    now_u: u64,
+    _now_u: u64,
     now: f64,
     candidates: &dyn DreamCandidateStore,
-    backend: &dyn crate::StoreBackend,
+    audit: Option<&dyn crate::sidecar::audit::AuditBackend>,
+    epoch: u64,
+    dream_id: &str,
 ) -> HttpResponse {
     match result {
         Ok(run) => {
-            shared.complete(now);
-            let id = dream_id(now_u, shared.snapshot().run_count);
-            let rec = candidate_record(id.clone(), now, &run);
+            if !shared.complete_if_epoch(epoch, now) {
+                // stale job（已被 reset 取代）：零副作用占位响应。
+                return HttpResponse::json(
+                    200,
+                    format!(
+                        "{{\"dream_id\":\"{dream_id}\",\"status\":\"running\",\"error\":null}}"
+                    ),
+                );
+            }
+            let rec = candidate_record(dream_id.to_string(), now, &run);
             candidates.save(rec);
-            append_dream_audit(&run, backend);
+            append_dream_audit(&run, audit);
             HttpResponse::json(
                 200,
-                format!("{{\"dream_id\":\"{id}\",\"status\":\"ok\",\"error\":null}}"),
+                format!("{{\"dream_id\":\"{dream_id}\",\"status\":\"ok\",\"error\":null}}"),
             )
         }
         Err(_) => {
-            shared.abort(now);
-            let id = dream_id(now_u, shared.snapshot().run_count);
+            if !shared.abort_if_epoch(epoch, now) {
+                return HttpResponse::json(
+                    200,
+                    format!(
+                        "{{\"dream_id\":\"{dream_id}\",\"status\":\"running\",\"error\":null}}"
+                    ),
+                );
+            }
+            shared.record_error_if_epoch(epoch, "pipeline_failed");
             HttpResponse::json(
                 200,
                 format!(
-                    "{{\"dream_id\":\"{id}\",\"status\":\"error\",\"error\":\"pipeline_failed\"}}"
+                    "{{\"dream_id\":\"{dream_id}\",\"status\":\"error\",\"error\":\"pipeline_failed\"}}"
                 ),
             )
         }
     }
 }
 
-/// dream 写路径追加审计块（修正 2）：`Ok` 分支调 `backend.audit_append`；失败 fail-open
-/// （`eprintln` 警告，不改 dream 响应、不截断 audit 文件）。
-fn append_dream_audit(run: &DreamRun, backend: &dyn crate::StoreBackend) {
+/// dream 写路径追加审计块（R9-4 修正 2）：`audit: Some` → `audit.append`；失败 fail-open
+/// （`eprintln` 警告，不改 dream 响应、不截断 audit 文件）；`None` → 直接跳过。
+fn append_dream_audit(run: &DreamRun, audit: Option<&dyn crate::sidecar::audit::AuditBackend>) {
+    let Some(audit) = audit else {
+        return;
+    };
     let ops = dream_audit_ops(&run.ctx);
     let stats = dream_audit_stats(&run.ctx);
-    if let Err(e) = backend.audit_append(&ops, &stats) {
+    if let Err(e) = audit.append(&ops, &stats) {
         eprintln!("dream audit append failed (fail-open): {e}");
     }
 }

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use shm_http::{
@@ -384,7 +385,7 @@ pub fn build_context_with_backends(
         writer,
         retrieval,
         dream,
-        Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         None,
     )
 }
@@ -400,7 +401,7 @@ pub fn build_context_with_sidecars(
     writer: Box<dyn WriterBackend>,
     retrieval: Box<dyn RetrievalBackend>,
     dream: shm_http::DreamShared,
-    candidates: Box<dyn shm_http::DreamCandidateStore>,
+    candidates: Arc<dyn shm_http::DreamCandidateStore>,
     evidence: Option<shm_http::EvidenceStats>,
 ) -> AppContext {
     let clock: Rc<dyn Clock> = Rc::new(SystemClock);
@@ -427,7 +428,7 @@ pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) 
         rate_limiter: RateLimiter::new(cfg.rate_limit, clock),
         working_memory: shm_http::WorkingMemory::new(),
         dream,
-        candidates: Box::new(shm_http::InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
     }

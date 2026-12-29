@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shm_engine::PipelineOutcome;
@@ -52,7 +53,10 @@ pub use dream_run::{
     DreamDataSource, DreamRun, EmptyDreamDataSource, candidate_record, dream_id,
     finalize_dream_run, run_dream_pipeline, run_dream_pipeline_default,
 };
-pub use dream_status::{DreamShared, DreamSnapshot, DreamState};
+pub use dream_status::{
+    DreamBackground, DreamJob, DreamShared, DreamSnapshot, DreamSpawner, DreamState, sync_spawner,
+    thread_spawner,
+};
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
     EmbedError, FixedEmbedder, HttpEmbed,
@@ -338,6 +342,13 @@ pub trait StoreBackend {
         _stats: &shm_governance::audit::BlockStats,
     ) -> Result<String, String> {
         Err("audit backend not configured".to_string())
+    }
+
+    /// R9-4（P4）：取出可 `Send + Sync` 的审计后端句柄，供后台 dream job 追加审计块。
+    ///
+    /// 默认 `None`（占位/内存后端）；仅 `OverGraphStoreBackend` 覆写返回 `audit.clone()`。
+    fn audit_backend(&self) -> Option<Arc<dyn AuditBackend>> {
+        None
     }
 }
 
@@ -986,7 +997,8 @@ pub struct AppContext {
     /// R6 dream 调度共享快照（与 shm-server 调度线程共用；`/health` 读它）。
     pub dream: DreamShared,
     /// R6 梦境候选存储（显式 trigger/reset 写、`/dream/candidates*` 读/改；P1）。
-    pub candidates: Box<dyn DreamCandidateStore>,
+    /// R9-4（P1）：`Arc`（后台线程须持 owned 句柄）。
+    pub candidates: Arc<dyn DreamCandidateStore>,
     /// R7 本体注册表（进程内，带 11 实体 + 7 边基线；`/ontology/types|edges|stats` 与 503 组）。
     pub ontology: OntologyRegistry,
     /// R7-2 evidence 追踪器快照（`None` = 未初始化 → `GET /evidence/stats` 返 200 disabled）。
@@ -1065,7 +1077,7 @@ pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
         ),
         working_memory: WorkingMemory::new(),
         dream: DreamShared::default(),
-        candidates: Box::new(InMemoryDreamCandidateStore::default()),
+        candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence: None,
     }

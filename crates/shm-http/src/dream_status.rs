@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use shm_engine::dream::{
     DreamSchedulerConfig, SchedulerState, TriggerMode, check_and_trigger, finish, trigger_explicit,
@@ -18,14 +19,86 @@ use shm_engine::dream::{
 
 use crate::dream_run::{DreamDataSource, EmptyDreamDataSource};
 
+/// 一个后台 dream job（可跨线程的一次性闭包）。
+pub type DreamJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// 可注入的 spawn 抽象（默认 [`thread_spawner`]；测试注入同步/捕获 spawner）。
+pub type DreamSpawner = Arc<dyn Fn(DreamJob) + Send + Sync>;
+
+/// 默认生产 spawner：`std::thread::spawn`（detached）。
+pub fn thread_spawner() -> DreamSpawner {
+    Arc::new(|job| {
+        std::thread::spawn(job);
+    })
+}
+
+/// 测试用同步 spawner：在调用线程内立即执行（无真线程、无 sleep）。
+pub fn sync_spawner() -> DreamSpawner {
+    Arc::new(|job| job())
+}
+
+/// 生产用可 join 的 spawner：记录每个后台 job 的 `JoinHandle`，进程收尾时按序 join
+/// （R9-4 硬要求 2：serve 退出后、close() 之前 join 显式 dream 后台 job）。
+#[derive(Clone, Default)]
+pub struct DreamBackground {
+    handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl std::fmt::Debug for DreamBackground {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DreamBackground")
+            .field("pending", &self.pending())
+            .finish()
+    }
+}
+
+impl DreamBackground {
+    /// 新建空追踪器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回追踪 spawner：每个 job 起独立线程并把 `JoinHandle` 记入共享表。
+    pub fn spawner(&self) -> DreamSpawner {
+        let handles = Arc::clone(&self.handles);
+        Arc::new(move |job| {
+            let handle = std::thread::spawn(job);
+            handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle);
+        })
+    }
+
+    /// 有界 join 全部已派发后台 job（按派发顺序 join；job 结束前阻塞）。
+    pub fn join_all(&self) {
+        let pending: Vec<JoinHandle<()>> = {
+            let mut g = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        for handle in pending {
+            let _ = handle.join();
+        }
+    }
+
+    /// 已派发但尚未 join 的 job 数（观测/测试用）。
+    pub fn pending(&self) -> usize {
+        self.handles.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 /// 调度共享状态：engine 纯状态 + 成功运行计数 + 是否跑过（决定 `last_dream_time`
-/// 输出 `null` 还是数字）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// 输出 `null` 还是数字）+ 受理 epoch（stale-run 守卫）+ 最近后台错误（仅进程内观测）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct DreamState {
     pub scheduler: SchedulerState,
     pub run_count: u64,
     /// 是否至少完成过一轮 dream（`false` → `/health` 的 `last_dream_time` 为 `null`）。
     pub has_run: bool,
+    /// 受理计数：每次 `begin_explicit` 受理 +1、永不复用（dream_id 后缀 + stale 守卫）。
+    pub run_epoch: u64,
+    /// 最近一次后台失败原因（`complete` 清除；不暴露 /health 键）。
+    pub last_error: Option<String>,
 }
 
 impl Default for DreamState {
@@ -39,6 +112,8 @@ impl Default for DreamState {
             },
             run_count: 0,
             has_run: false,
+            run_epoch: 0,
+            last_error: None,
         }
     }
 }
@@ -61,6 +136,8 @@ pub struct DreamShared {
     /// R8W-3（孔明裁定 A）：dream 数据源（默认 `EmptyDreamDataSource`；生产为
     /// `OverGraphDreamDataSource`）。trigger/reset 与调度线程共用同一 source。
     source: Arc<dyn DreamDataSource>,
+    /// R9-4：后台 job 派发抽象（默认 `thread_spawner`；测试注入同步/捕获 spawner）。
+    spawn: DreamSpawner,
 }
 
 impl std::fmt::Debug for DreamShared {
@@ -93,10 +170,24 @@ impl DreamShared {
                 },
                 run_count: 0,
                 has_run: false,
+                run_epoch: 0,
+                last_error: None,
             })),
             available: Arc::new(AtomicBool::new(true)),
             source: Arc::new(EmptyDreamDataSource),
+            spawn: thread_spawner(),
         }
+    }
+
+    /// 注入后台 job spawner（构造期 builder；默认 [`thread_spawner`]）。
+    pub fn with_spawner(mut self, spawn: DreamSpawner) -> Self {
+        self.spawn = spawn;
+        self
+    }
+
+    /// 派发一个后台 job（经注入 spawner）。
+    pub fn spawn(&self, job: DreamJob) {
+        (self.spawn)(job);
     }
 
     /// 注入 dream 数据源（构造期 builder；默认 `EmptyDreamDataSource`）。
@@ -129,9 +220,27 @@ impl DreamShared {
 
     /// 显式触发（包 engine `trigger_explicit`）：`is_running=false` → 置位返
     /// `Some(Explicit)`；已运行 → `None`（拒绝，绝不并发重叠）。
+    /// 不 bump `run_epoch`（R9-4：受理计数只由 [`Self::begin_explicit`] 递增；测试预置用）。
     pub fn trigger_explicit(&self) -> Option<TriggerMode> {
         let mut s = self.lock();
         trigger_explicit(&mut s.scheduler)
+    }
+
+    /// 显式 trigger/reset 受理（R9-4）：**锁内原子**判 `is_running` → 置位 + `run_epoch += 1`
+    /// → 返回 `Some(epoch)`；已运行 → `None`（不 bump、不置位）。
+    pub fn begin_explicit(&self) -> Option<u64> {
+        let mut s = self.lock();
+        if s.scheduler.is_running {
+            return None;
+        }
+        s.scheduler.is_running = true;
+        s.run_epoch += 1;
+        Some(s.run_epoch)
+    }
+
+    /// 当前受理 epoch（已运行拒绝分支的 dream_id 后缀；调度线程 idle 跑时可能为 0）。
+    pub fn current_epoch(&self) -> u64 {
+        self.lock().run_epoch
     }
 
     /// 强制停止：只清 `is_running`（不碰 `last_run_time` / `new_node_count` /
@@ -147,23 +256,79 @@ impl DreamShared {
 
     /// 触发判定（确定性纯调用，不起线程）：`Some(mode)` 时 `is_running` 已置 `true`。
     pub fn tick(&self, now: f64, cfg: &DreamSchedulerConfig) -> Option<TriggerMode> {
+        self.tick_with_epoch(now, cfg).map(|(mode, _)| mode)
+    }
+
+    /// 同 [`Self::tick`]，但**同一把锁内**返回当前 `run_epoch`（R9-4 硬要求 3：调度线程
+    /// idle dream 完成路径用捕获的 epoch 走 `complete_if_epoch`，被 reset 取代则 no-op）。
+    pub fn tick_with_epoch(
+        &self,
+        now: f64,
+        cfg: &DreamSchedulerConfig,
+    ) -> Option<(TriggerMode, u64)> {
         let mut s = self.lock();
-        check_and_trigger(&mut s.scheduler, now, cfg)
+        let mode = check_and_trigger(&mut s.scheduler, now, cfg)?;
+        Some((mode, s.run_epoch))
     }
 
     /// 一轮成功完成：`finish`（释放 `is_running` + Python `finally` 语义）+ 计数 + 记
-    /// `has_run`。
+    /// `has_run` + 清 `last_error`（不校验 epoch；调度线程/既有单测直用）。
     pub fn complete(&self, now: f64) {
         let mut s = self.lock();
         finish(&mut s.scheduler, now);
         s.run_count += 1;
         s.has_run = true;
+        s.last_error = None;
+    }
+
+    /// R9-4 硬要求 1/3：**锁内原子** epoch 守卫的 complete —— `run_epoch != epoch` →
+    /// `false` 且零副作用（不 finish、不计数、不清 last_error）；相等 → complete 并返 `true`。
+    pub fn complete_if_epoch(&self, epoch: u64, now: f64) -> bool {
+        let mut s = self.lock();
+        if s.run_epoch != epoch {
+            return false;
+        }
+        finish(&mut s.scheduler, now);
+        s.run_count += 1;
+        s.has_run = true;
+        s.last_error = None;
+        true
     }
 
     /// 一轮失败/panic：只 `finish` 释放 `is_running` 与间隔门，不计数（线程存活）。
     pub fn abort(&self, now: f64) {
         let mut s = self.lock();
         finish(&mut s.scheduler, now);
+    }
+
+    /// R9-4 硬要求 1：**锁内原子** epoch 守卫的 abort —— epoch 不符 → `false` 零副作用。
+    pub fn abort_if_epoch(&self, epoch: u64, now: f64) -> bool {
+        let mut s = self.lock();
+        if s.run_epoch != epoch {
+            return false;
+        }
+        finish(&mut s.scheduler, now);
+        true
+    }
+
+    /// 记录最近后台错误（epoch 守卫版：旧 job 不得写新 epoch 的 `last_error`）。
+    pub fn record_error_if_epoch(&self, epoch: u64, msg: &str) -> bool {
+        let mut s = self.lock();
+        if s.run_epoch != epoch {
+            return false;
+        }
+        s.last_error = Some(msg.to_string());
+        true
+    }
+
+    /// 记录最近后台错误（无 epoch 守卫；测试/诊断用）。
+    pub fn record_error(&self, msg: &str) {
+        self.lock().last_error = Some(msg.to_string());
+    }
+
+    /// 最近一次后台失败原因（`None` = 最近一轮成功或从未失败）。
+    pub fn last_error(&self) -> Option<String> {
+        self.lock().last_error.clone()
     }
 
     /// 写路径累计新节点（`new_node_count += count`）；本任务无调用方（D1）。
@@ -186,7 +351,7 @@ impl DreamShared {
 
     /// 状态副本（测试/诊断用）。
     pub fn state(&self) -> DreamState {
-        *self.lock()
+        self.lock().clone()
     }
 
     /// `/health` 快照。`last_dream_time` 仅在成功跑过一轮后为 `Some(last_run_time)`。

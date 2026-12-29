@@ -366,6 +366,11 @@ impl StoreBackend for OverGraphStoreBackend {
         }
     }
 
+    /// R9-4（P4）：后台 dream job 用 `Arc<dyn AuditBackend>`（`AuditBackend: Send + Sync`）。
+    fn audit_backend(&self) -> Option<Arc<dyn AuditBackend>> {
+        self.audit.clone()
+    }
+
     /// `/health` 真实统计（R9-3：5s TTL 缓存，P1）：`node_count` 近似 live、
     /// `hyperedge_count` 精确 `CountNodes{HyperedgeNode}`、`vector_index_size` 恒 0（D7）。
     ///
