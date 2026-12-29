@@ -1478,9 +1478,14 @@ pub fn dream_candidate_get(dream_id: &str, ctx: &crate::AppContext) -> HttpRespo
 ///
 /// 响应形状（design §6）：
 /// - `Applied` → 200 `success:true`；
-/// - `Aborted` → 200 `success:false` + `Apply aborted: ...`；
+/// - `Aborted` → 200 `success:false` + `Apply aborted: ...`（>50% 熔断先于 `dry_run`，
+///   干跑同样返回 `Aborted`）；
 /// - `Planned` → 200 `{"dry_run":true,...}`；
 /// - `Unavailable` → 503 `{"detail":"GraphLite store not available"}`。
+///
+/// 守卫口径（R5/X4/S5/S6）：`protected`/`quarantine` 命中的 op 在实执行时被整条 skip
+/// （不进 `audit_ops`、不改库）；干跑时其 node_id 进 `blocked[]`（去重排序）——
+/// `skipped_protected` 不另设字段，由 `blocked` 承载。
 pub fn dream_candidate_apply(
     req: &HttpRequest,
     dream_id: &str,

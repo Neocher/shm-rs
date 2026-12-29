@@ -7,7 +7,7 @@
 //!
 //! 测试可经 [`OverGraphWriterBackend::store`] 取共享句柄读回（`Store::execute(GetNode)`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
@@ -48,7 +48,7 @@ const MERGE_CONTENT_MAX: usize = 2000;
 const APPLY_REASON_PRUNE: &str = "dream_apply: prune";
 /// R9-10：apply 审计 op 的 reason（merge 合并）。
 const APPLY_REASON_MERGE: &str = "dream_apply: merge";
-/// R9-10：apply 审计 op 的 reason（merge target 缺失/空 → 只删 source）。
+/// R9-10：apply 审计 op 的 reason（merge target 缺失 → 只删 source；R2 起 target 存在即合并）。
 const APPLY_REASON_MERGE_DELETE_ONLY: &str = "dream_apply: merge delete-only";
 
 /// 追加一条 error detail：最多 3 条、每条截断 80 字符（对齐 Python `error_details`）。
@@ -618,12 +618,9 @@ impl OverGraphWriterBackend {
                 blocked.insert(target.clone());
                 continue;
             }
-            // target 存在且 content 非空 → 会走「写 merged + 删 source」的合并路径。
-            let target_has_content = target_props
-                .as_ref()
-                .map(|tp| !Self::episode_content(tp).is_empty())
-                .unwrap_or(false);
-            if target_has_content {
+            // R2：target 节点存在 → 走「写 merged + 删 source」合并路径（target content 空也合并）；
+            // target 缺失 → 只删 source（delete-only），不计入 would_merge。
+            if target_props.is_some() {
                 would_merge += 1;
             }
         }
@@ -639,7 +636,14 @@ impl OverGraphWriterBackend {
     ///
     /// pre-flight（`count_nodes` fail-closed + `prune > 50%` 中止）在此前已完成；
     /// 执行期逐 op 收错（首个 store 错误 → `Unavailable`，不引跨 op 事务，P2）。
-    fn apply_dream_locked(&self, ops: &DreamApplyOps, total: usize) -> DreamApplyOutcome {
+    ///
+    /// R4：`precomputed` 是写门外预计算的 merge 重嵌向量（键 = `merged` 内容）。
+    fn apply_dream_locked(
+        &self,
+        ops: &DreamApplyOps,
+        total: usize,
+        precomputed: &HashMap<String, Option<Vec<f32>>>,
+    ) -> DreamApplyOutcome {
         use shm_governance::audit::{AuditOperation, OpType};
 
         let mut audit_ops: Vec<AuditOperation> = Vec::new();
@@ -693,12 +697,10 @@ impl OverGraphWriterBackend {
             {
                 continue; // target 受保护 → 整条 skip（不改 content、不删 source）
             }
-            let target_has_content = target_props
-                .as_ref()
-                .map(|tp| !Self::episode_content(tp).is_empty())
-                .unwrap_or(false);
-            if !target_has_content {
-                // target 空或缺失 → 只删 source（delete 不涉及向量；source 已过守卫）。
+            // R2：只要 target 节点存在就合并（即便 target content 为空，
+            // 对齐 Python `_apply_merge_ops`：target 行存在即 `(target + " | merged: " + source)[:2000]`）；
+            // 只有 target 缺失才只删 source（delete-only）。
+            let Some(tp) = target_props else {
                 if self
                     .store
                     .delete_node(NodeLabel::EpisodeNode, source)
@@ -715,8 +717,7 @@ impl OverGraphWriterBackend {
                     reason: APPLY_REASON_MERGE_DELETE_ONLY.to_string(),
                 });
                 continue;
-            }
-            let tp = target_props.expect("target_props Some");
+            };
             let target_content = Self::episode_content(&tp);
             let source_content = Self::episode_content(&source_props);
             // 按 char（非 byte）截断到 2000 字符。
@@ -726,7 +727,13 @@ impl OverGraphWriterBackend {
                 .collect();
             // B0：必须重嵌向量；None（未注入 embed / embed 失败 / 维度错）→ 整条 skip，
             // 绝不写 None 抹 target 既有 dense 向量。
-            let Some(dense) = self.embed_content(&merged) else {
+            // R4：embed 在写门外预计算（`precomputed` 以 merged 内容为键）；仅当门内状态与
+            // 门外读到的不一致（罕见并发竞态）才回落门内调用。
+            let dense = match precomputed.get(&merged) {
+                Some(d) => d.clone(),
+                None => self.embed_content(&merged),
+            };
+            let Some(dense) = dense else {
                 continue;
             };
             let mut new_props = tp;
@@ -748,8 +755,16 @@ impl OverGraphWriterBackend {
             self.bm25_remove(source);
             self.bm25_add(target, &merged);
             updated += 1;
+            // R3：merge 记两条审计 op —— Update(target)（被改的）+ Delete(source)（被删的）。
             audit_ops.push(AuditOperation {
                 op_type: OpType::Update,
+                node_id: target.clone(),
+                old_value: None,
+                new_value: None,
+                reason: APPLY_REASON_MERGE.to_string(),
+            });
+            audit_ops.push(AuditOperation {
+                op_type: OpType::Delete,
                 node_id: source.clone(),
                 old_value: None,
                 new_value: None,
@@ -782,6 +797,13 @@ impl OverGraphWriterBackend {
                 key: he_key,
             };
             for member in members {
+                // R1：成员不存在（已被同次 apply 的 prune/merge 删掉，或本就不在库）→ 跳过该边，
+                // 不 503（对齐 Python `_persist_one_community`：`mview is None → continue`）。
+                match self.store.get_node(NodeLabel::EpisodeNode, member) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(_) => return DreamApplyOutcome::Unavailable,
+                }
                 if self
                     .store
                     .upsert_edge(
@@ -815,6 +837,46 @@ impl OverGraphWriterBackend {
                 after_size,
             },
         }
+    }
+
+    /// R4：写门外预计算 merge 重嵌向量（键 = `merged` 内容 → `Option<dense>`）。
+    ///
+    /// 只对「source/target 均存在且均未受保护」的 merge 调 `embed_content`（与写门内判定同口径）；
+    /// 读失败/缺失一律跳过，由写门内重新读取并决定 skip / delete-only / Unavailable。
+    fn precompute_merge_embeds(&self, ops: &DreamApplyOps) -> HashMap<String, Option<Vec<f32>>> {
+        let mut out: HashMap<String, Option<Vec<f32>>> = HashMap::new();
+        for (source, target) in &ops.merge {
+            if source == target {
+                continue;
+            }
+            let Ok(Some((_, source_props))) = self.store.get_node(NodeLabel::EpisodeNode, source)
+            else {
+                continue;
+            };
+            if Self::is_protected_or_quarantined(&source_props) {
+                continue;
+            }
+            let Ok(Some((_, target_props))) = self.store.get_node(NodeLabel::EpisodeNode, target)
+            else {
+                continue;
+            };
+            if Self::is_protected_or_quarantined(&target_props) {
+                continue;
+            }
+            let merged: String = format!(
+                "{} | merged: {}",
+                Self::episode_content(&target_props),
+                Self::episode_content(&source_props)
+            )
+            .chars()
+            .take(MERGE_CONTENT_MAX)
+            .collect();
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(merged) {
+                let dense = self.embed_content(e.key());
+                e.insert(dense);
+            }
+        }
+        out
     }
 }
 
@@ -1023,11 +1085,18 @@ impl WriterBackend for OverGraphWriterBackend {
     /// ② `prune.len() > 0.5 * total`（严格 >；`total==0 && prune>0` → 中止）→ `Aborted`
     /// ③ `dry_run` → 只读计划 → `Planned` ④ 执行 → `Applied`（不 flush，裁定 d）。
     fn apply_dream(&self, ops: &DreamApplyOps, dry_run: bool) -> DreamApplyOutcome {
+        // R4：merge 的 `embed_content` 在写门外预计算（写门内不包 embed；键 = merged 内容）。
+        let precomputed = if dry_run {
+            HashMap::new()
+        } else {
+            self.precompute_merge_embeds(ops)
+        };
         let _guard = self.lock_write();
         let total = match self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
             Ok(n) => n,
             Err(_) => return DreamApplyOutcome::Unavailable,
         };
+        // X2 口径：>50% 熔断先于 dry_run（干跑同样被中止，不返回 Planned）。
         if (ops.prune.len() as f64) > 0.5 * (total as f64) {
             return DreamApplyOutcome::Aborted {
                 prune: ops.prune.len(),
@@ -1037,7 +1106,7 @@ impl WriterBackend for OverGraphWriterBackend {
         if dry_run {
             return self.plan_dream_apply(ops);
         }
-        self.apply_dream_locked(ops, total)
+        self.apply_dream_locked(ops, total, &precomputed)
     }
 
     /// batch 末尾 flush（R9-1 P3）：`flush_after_batch=true` 时恰好一次；`false` 时零次。

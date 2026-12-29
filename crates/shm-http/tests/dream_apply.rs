@@ -11,14 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use serde_json::Value;
+use shm_engine::MemberNode;
 use shm_governance::audit::{AuditOperation, AuditTrace, BlockStats};
 use shm_http::{
-    AppContext, AuditBackend, Bm25Index, Clock, CommunitySummary, DreamCandidateRecord,
-    DreamCandidateStore, DreamShared, Embed, EmbedError, FixedClock, HttpConfig, HttpRequest,
-    HttpResponse, InMemoryDreamCandidateStore, MergeOp, OverGraphRetrievalBackend,
-    OverGraphStoreBackend, OverGraphWriterBackend, PruneOp, RateLimitConfig, RateLimiter,
-    RetrievalBackend, SidecarError, StoreBackend, TokenInfo, WriterBackend, WriterOptions,
-    build_bm25_index, handle,
+    AppContext, AuditBackend, Bm25Index, Clock, CommunitySummary, DreamApplyOps,
+    DreamCandidateRecord, DreamCandidateStore, DreamDataSource, DreamShared, Embed, EmbedError,
+    FixedClock, HttpConfig, HttpRequest, HttpResponse, InMemoryDreamCandidateStore,
+    InMemoryWriterBackend, MergeOp, OverGraphRetrievalBackend, OverGraphStoreBackend,
+    OverGraphWriterBackend, PruneOp, RateLimitConfig, RateLimiter, RetrievalBackend, SidecarError,
+    StoreBackend, TokenInfo, WriterBackend, WriterOptions, build_bm25_index, candidate_record,
+    handle, run_dream_pipeline,
 };
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props};
 use shm_store_overgraph::{DENSE_DIM, OverGraphStore};
@@ -1019,21 +1021,33 @@ fn a13_success_appends_audit_block_outside_write_gate() {
         "审计 append 必须在写门之外（append 时 try_lock 成功）"
     );
     let ops = spy.ops();
+    // R3：merge 记两条（Update(target=e3) + Delete(source=e2)），prune 记一条 Delete(e1)，
+    // 共 3 条；skipped（e4 protected）不进 ops。
     assert_eq!(
         ops.len(),
-        2,
-        "ops = 实际 prune delete + merge update，不含 skipped: {ops:?}"
-    );
-    // delete op（e1）与 update op（e2：source）。
-    assert!(
-        ops.iter()
-            .any(|o| o.op_type == shm_governance::audit::OpType::Delete && o.node_id == "e1"),
-        "应含 e1 delete: {ops:?}"
+        3,
+        "ops = prune delete(e1) + merge update(e3/target) + merge delete(e2/source)，不含 skipped: {ops:?}"
     );
     assert!(
         ops.iter()
-            .any(|o| o.op_type == shm_governance::audit::OpType::Update && o.node_id == "e2"),
-        "应含 e2 update: {ops:?}"
+            .any(|o| o.op_type == shm_governance::audit::OpType::Delete
+                && o.node_id == "e1"
+                && o.reason == "dream_apply: prune"),
+        "应含 e1 delete（prune）: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|o| o.op_type == shm_governance::audit::OpType::Update
+                && o.node_id == "e3"
+                && o.reason == "dream_apply: merge"),
+        "R3：merge 的 Update 必须指向被改写的 target（e3）: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|o| o.op_type == shm_governance::audit::OpType::Delete
+                && o.node_id == "e2"
+                && o.reason == "dream_apply: merge"),
+        "R3：merge 的 Delete 指向被删的 source（e2）: {ops:?}"
     );
     assert!(
         ops.iter()
@@ -1043,7 +1057,10 @@ fn a13_success_appends_audit_block_outside_write_gate() {
     let stats = spy.stats().expect("stats recorded");
     assert_eq!(stats.created, 1, "实建社区数");
     assert_eq!(stats.updated, 1, "实际 merge 成功数");
-    assert_eq!(stats.deleted, 1, "实际 prune 删除数（e4 protected 不计）");
+    assert_eq!(
+        stats.deleted, 1,
+        "R3 口径：stats.deleted 只算 prune 删除数（e4 protected 不计；merge 的 source 删除不计入）"
+    );
     assert_eq!(stats.before_size, 4);
     assert_eq!(
         stats.after_size, 2,
@@ -1304,4 +1321,603 @@ fn a18_merge_syncs_bm25_target_hit_source_miss() {
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
     cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R1(a)：社区成员被同次 apply 的 prune/merge 删除 → 跳过该边（不 503），社区节点照建
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn r1a_community_skips_members_pruned_or_merged_in_same_apply() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r1a");
+    // p1 将被 prune；p2 存活；m1 是 merge source（被删）；t1 是 merge target（存活）。
+    seed_episode(&store, "p1", "prune me", &[], None);
+    seed_episode(&store, "p2", "alive", &[], None);
+    seed_episode(&store, "m1", "merge src", &[], None);
+    seed_episode(&store, "t1", "merge tgt", &[], None);
+    let writer = writer_with(
+        &store,
+        Some(Arc::new(MockEmbed::ok_default(one_hot(3)))),
+        None,
+        None,
+    );
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record(
+        "dream_r1a",
+        &["p1"],
+        &[("m1", "t1")],
+        &[("c1", &["p1", "p2", "m1"])],
+    ));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let resp = apply(&ctx, &cfg, "dream_r1a");
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    let detail = handle(get("/dream/candidates/dream_r1a"), &cfg, &ctx);
+    assert_eq!(
+        json(&detail.body)["applied"],
+        true,
+        "R1：缺成员不得 503，应成功并标 applied: {}",
+        detail.body
+    );
+
+    // 社区节点 + 超边节点照建；只有存活的 p2 有边（p1 被 prune、m1 被 merge 删）。
+    assert!(
+        handle_store
+            .get_node(NodeLabel::CommunityNode, "c1")
+            .expect("get community")
+            .is_some(),
+        "R1：社区节点必须落库"
+    );
+    assert!(
+        handle_store
+            .get_node(NodeLabel::HyperedgeNode, "he_c1")
+            .expect("get hyperedge")
+            .is_some(),
+        "R1：超边节点必须落库"
+    );
+    let edges = handle_store
+        .edges(
+            &NodeRef {
+                label: NodeLabel::HyperedgeNode,
+                key: "he_c1".to_string(),
+            },
+            Some(EdgeLabel::HyperedgeMember),
+        )
+        .expect("edges");
+    let members: Vec<String> = edges
+        .iter()
+        .filter(|e| e.to.label == NodeLabel::EpisodeNode)
+        .map(|e| e.to.key.clone())
+        .collect();
+    assert_eq!(
+        members,
+        vec!["p2".to_string()],
+        "R1：p1（prune）/m1（merge）无边，只有存活 p2 有边: {members:?}"
+    );
+    assert!(
+        get_props(&handle_store, "p1").is_none(),
+        "p1 必须被 prune 删"
+    );
+    assert!(
+        get_props(&handle_store, "m1").is_none(),
+        "m1 必须被 merge 删"
+    );
+    assert!(get_props(&handle_store, "p2").is_some(), "p2 存活");
+    assert_eq!(
+        get_content(&handle_store, "t1").as_deref(),
+        Some("merge tgt | merged: merge src")
+    );
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R1(b)：真实 8 步管线产候选（e1 τ 过期被 PRUNE、社区含 e1）→ apply 成功、无 503
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct ExpiredPlusFreshSource {
+    now: f64,
+}
+
+impl DreamDataSource for ExpiredPlusFreshSource {
+    fn load_nodes(&self) -> Vec<MemberNode> {
+        vec![
+            // e1：极老（age=100000 > 7200 → 不被 age 保护；τ≈0 < 0.1；degree=1 ≤ 1）→ PRUNE。
+            MemberNode {
+                id: "e1".to_string(),
+                content: "old episode".to_string(),
+                created_at: self.now - 100_000.0,
+                tau_value: 1.0,
+                protected: false,
+                quarantine: false,
+            },
+            // e2：新鲜（age=0 < 7200 → 受保护保留）。
+            MemberNode {
+                id: "e2".to_string(),
+                content: "fresh episode".to_string(),
+                created_at: self.now,
+                tau_value: 1.0,
+                protected: false,
+                quarantine: false,
+            },
+        ]
+    }
+
+    fn load_connections(&self) -> BTreeMap<String, BTreeMap<String, f64>> {
+        let mut map: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        let mut c: BTreeMap<String, f64> = BTreeMap::new();
+        c.insert("e2".to_string(), 0.9);
+        map.insert("e1".to_string(), c);
+        map
+    }
+}
+
+#[test]
+fn r1b_pipeline_candidate_pruned_member_in_community_applies_without_503() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r1b");
+    seed_episode(&store, "e1", "old episode", &[], None);
+    seed_episode(&store, "e2", "fresh episode", &[], None);
+    let now = 10_000.0;
+    let sink: Arc<Mutex<Vec<shm_store::Query>>> = Arc::new(Mutex::new(Vec::new()));
+    let run = run_dream_pipeline(now, &ExpiredPlusFreshSource { now }, &sink).expect("8 步成功");
+    let rec = candidate_record("dream_pipe_r1b".to_string(), now, &run);
+    assert!(
+        rec.prune_ops.iter().any(|p| p.node_id == "e1"),
+        "管线应把 τ 过期的 e1 标为 PRUNE: {:?}",
+        rec.prune_ops
+    );
+    assert!(
+        rec.community_summaries
+            .iter()
+            .any(|c| c.member_ids.iter().any(|m| m == "e1")),
+        "社区须含 e1（Cluster 先于 Prune）: {:?}",
+        rec.community_summaries
+    );
+
+    let writer = writer_with(&store, None, None, None);
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(rec);
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let resp = apply(&ctx, &cfg, "dream_pipe_r1b");
+    assert_eq!(
+        resp.status, 200,
+        "R1(b)：真实管线候选 apply 不应 503: {}",
+        resp.body
+    );
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert!(
+        get_props(&handle_store, "e1").is_none(),
+        "e1 必须被 prune 删"
+    );
+    assert!(get_props(&handle_store, "e2").is_some(), "e2 存活");
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R2：target 存在但 content 为空 → 仍合并（merged = " | merged: " + source），不丢内容
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn r2_merge_into_existing_empty_target_writes_merged_content() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r2");
+    seed_episode(&store, "t", "", &[], None);
+    seed_episode(&store, "s", "S0", &[], None);
+    let writer = writer_with(
+        &store,
+        Some(Arc::new(MockEmbed::ok_default(one_hot(3)))),
+        None,
+        None,
+    );
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r2", &[], &[("s", "t")], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    // 干跑：target 存在（即便 content 空）→ would_merge 计 1。
+    let dry = apply_dry(&ctx, &cfg, "dream_r2");
+    assert_eq!(dry.status, 200, "{}", dry.body);
+    assert_eq!(json(&dry.body)["would_merge"], 1, "{}", dry.body);
+    assert_eq!(get_content(&handle_store, "t").as_deref(), Some(""));
+
+    let resp = apply(&ctx, &cfg, "dream_r2");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_eq!(
+        get_content(&handle_store, "t").as_deref(),
+        Some(" | merged: S0"),
+        "R2：target 空内容也必须合并（Python: ('' + ' | merged: ' + S)[:2000]）"
+    );
+    assert!(get_props(&handle_store, "s").is_none(), "source 必须被删");
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R4：merge 的 embed 调用在写门外（写门内不包 embed）
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct GateSpyEmbed {
+    gate: Arc<Mutex<()>>,
+    unlocked: AtomicBool,
+    calls: AtomicUsize,
+    dense: Vec<f32>,
+}
+
+impl Embed for GateSpyEmbed {
+    fn embed(&self, _key: &str) -> Result<Vec<f32>, EmbedError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        // 写门已被释放 → try_lock 成功（同线程持锁时 try_lock 必 Err）。
+        self.unlocked
+            .store(self.gate.try_lock().is_ok(), Ordering::SeqCst);
+        Ok(self.dense.clone())
+    }
+}
+
+#[test]
+fn r4_merge_embed_runs_outside_write_gate() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r4");
+    seed_episode(&store, "t", "T0", &[], None);
+    seed_episode(&store, "s", "S0", &[], None);
+    let gate = Arc::new(Mutex::new(()));
+    let spy = Arc::new(GateSpyEmbed {
+        gate: Arc::clone(&gate),
+        unlocked: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+        dense: one_hot(4),
+    });
+    let writer = writer_with(
+        &store,
+        Some(Arc::clone(&spy) as Arc<dyn Embed>),
+        None,
+        Some(Arc::clone(&gate)),
+    );
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r4", &[], &[("s", "t")], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let resp = apply(&ctx, &cfg, "dream_r4");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_eq!(
+        get_content(&handle_store, "t").as_deref(),
+        Some("T0 | merged: S0")
+    );
+    assert!(
+        spy.calls.load(Ordering::SeqCst) >= 1,
+        "merge 必须调用 embed（B0 重嵌）"
+    );
+    assert!(
+        spy.unlocked.load(Ordering::SeqCst),
+        "R4：embed 必须在写门之外调用（embed 时 try_lock 应成功）"
+    );
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R5/X2/X3：口径与小项断言
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn r5_dry_run_non_bool_returns_422() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r5dry");
+    seed_episode(&store, "e1", "one", &[], None);
+    let writer = writer_with(&store, None, None, None);
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r5dry", &["e1"], &[], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let resp = handle(
+        post("/dream/candidates/dream_r5dry/apply", "{}").with_query("dry_run", "foo"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(resp.status, 422, "{}", resp.body);
+    assert_eq!(resp.body, "{\"detail\":\"dry_run must be a boolean\"}");
+    assert!(get_props(&handle_store, "e1").is_some(), "422 不得写库");
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+#[test]
+fn r5_merge_source_protected_is_skipped() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r5src");
+    seed_episode(&store, "t", "T0", &[], None);
+    seed_episode(
+        &store,
+        "s",
+        "S0",
+        &[("protected", PropValue::Str("1".to_string()))],
+        None,
+    );
+    let writer = writer_with(
+        &store,
+        Some(Arc::new(MockEmbed::ok_default(one_hot(5)))),
+        None,
+        None,
+    );
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r5src", &[], &[("s", "t")], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let dry = apply_dry(&ctx, &cfg, "dream_r5src");
+    assert_eq!(json(&dry.body)["would_merge"], 0, "{}", dry.body);
+    assert_eq!(json(&dry.body)["blocked"], serde_json::json!(["s"]));
+
+    let resp = apply(&ctx, &cfg, "dream_r5src");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_eq!(
+        get_content(&handle_store, "t").as_deref(),
+        Some("T0"),
+        "source 受保护 → 整条 skip，target 不得改"
+    );
+    assert_eq!(
+        get_content(&handle_store, "s").as_deref(),
+        Some("S0"),
+        "source 受保护 → 不得删 source"
+    );
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+#[test]
+fn r5_merge_target_missing_deletes_source_only() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r5tgt");
+    seed_episode(&store, "s", "S0", &[], None);
+    let writer = writer_with(
+        &store,
+        Some(Arc::new(MockEmbed::ok_default(one_hot(5)))),
+        None,
+        None,
+    );
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r5tgt", &[], &[("s", "ghost_t")], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let dry = apply_dry(&ctx, &cfg, "dream_r5tgt");
+    assert_eq!(
+        json(&dry.body)["would_merge"],
+        0,
+        "target 缺失 → delete-only，不计 would_merge: {}",
+        dry.body
+    );
+
+    let resp = apply(&ctx, &cfg, "dream_r5tgt");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert!(
+        get_props(&handle_store, "s").is_none(),
+        "target 缺失 → 只删 source"
+    );
+    assert!(get_props(&handle_store, "ghost_t").is_none());
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+#[test]
+fn r5_merge_source_equals_target_is_skipped() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r5same");
+    seed_episode(&store, "e", "E0", &[], None);
+    let writer = writer_with(
+        &store,
+        Some(Arc::new(MockEmbed::ok_default(one_hot(5)))),
+        None,
+        None,
+    );
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r5same", &[], &[("e", "e")], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let dry = apply_dry(&ctx, &cfg, "dream_r5same");
+    assert_eq!(json(&dry.body)["would_merge"], 0, "{}", dry.body);
+    let resp = apply(&ctx, &cfg, "dream_r5same");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_eq!(
+        get_content(&handle_store, "e").as_deref(),
+        Some("E0"),
+        "source==target → skip（防自杀，不得自合并/自删）"
+    );
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+#[test]
+fn r5_discarded_candidate_apply_returns_success_false() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("r5disc");
+    seed_episode(&store, "e1", "one", &[], None);
+    let writer = writer_with(&store, None, None, None);
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_r5disc", &["e1"], &[], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let disc = handle(
+        post("/dream/candidates/dream_r5disc/discard", "{}"),
+        &cfg,
+        &ctx,
+    );
+    assert_eq!(disc.status, 200, "{}", disc.body);
+
+    let resp = apply(&ctx, &cfg, "dream_r5disc");
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(json(&resp.body)["success"], false, "{}", resp.body);
+    assert!(
+        get_props(&handle_store, "e1").is_some(),
+        "discarded 不得写库"
+    );
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// X2：>50% 熔断先于 dry_run（干跑同样 Aborted，不返回 Planned）。
+#[test]
+fn x2_dry_run_over_half_prune_is_aborted() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("x2");
+    seed_episode(&store, "e1", "one", &[], None);
+    seed_episode(&store, "e2", "two", &[], None);
+    let writer = writer_with(&store, None, None, None);
+    let handle_store = writer.store();
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    // prune 2 of 2 = 100% > 50%。
+    candidates.save(make_record("dream_x2", &["e1", "e2"], &[], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        Arc::clone(&candidates),
+    );
+    let cfg = admin_cfg();
+
+    let dry = apply_dry(&ctx, &cfg, "dream_x2");
+    assert_eq!(dry.status, 200, "{}", dry.body);
+    let v = json(&dry.body);
+    assert_eq!(
+        v["success"], false,
+        "X2：干跑超 50% 也 Aborted: {}",
+        dry.body
+    );
+    assert!(v["dry_run"].is_null(), "{}", dry.body);
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Apply aborted"),
+        "{}",
+        dry.body
+    );
+    assert!(get_props(&handle_store, "e1").is_some(), "干跑不得删");
+    assert!(get_props(&handle_store, "e2").is_some(), "干跑不得删");
+
+    drop(ctx);
+    let _ = handle_store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// X3：占位后端 `InMemoryWriterBackend::apply_dream(dry_run=true)` 返回 Planned（纯计数）。
+#[test]
+fn x3_in_memory_backend_dry_run_returns_planned() {
+    let backend = InMemoryWriterBackend::default();
+    let ops = DreamApplyOps {
+        prune: vec!["p".to_string()],
+        merge: vec![("a".to_string(), "b".to_string())],
+        communities: vec![("c".to_string(), vec!["x".to_string()])],
+    };
+    match backend.apply_dream(&ops, true) {
+        shm_http::DreamApplyOutcome::Planned {
+            would_prune,
+            would_merge,
+            would_create_communities,
+            blocked,
+        } => {
+            assert_eq!(would_prune, 1);
+            assert_eq!(would_merge, 1);
+            assert_eq!(would_create_communities, 1);
+            assert!(blocked.is_empty());
+        }
+        other => panic!("dry_run 应返回 Planned，实际 {other:?}"),
+    }
+    // 非 dry_run 仍 Applied（保既有行为）。
+    assert!(matches!(
+        backend.apply_dream(&ops, false),
+        shm_http::DreamApplyOutcome::Applied { .. }
+    ));
 }

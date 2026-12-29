@@ -753,6 +753,10 @@ pub enum DreamApplyOutcome {
     Aborted { prune: usize, total: usize },
     /// 干跑计划（零写、不标 applied）；`blocked` 为会被 protected/quarantine 跳过的
     /// node_id（去重排序）。
+    ///
+    /// 口径（X4/S5/S6）：`skipped_protected` 不另设字段——干跑时由 `blocked` 承载
+    /// （即会被 skip 的 node_id 集合）；实执行时被 skip 的 op 不进 `audit_ops`（设计 §5
+    /// 「不含 skipped」），故只能从 `Planned.blocked` 或重跑干跑观测。
     Planned {
         would_prune: usize,
         would_merge: usize,
@@ -1050,9 +1054,18 @@ impl WriterBackend for InMemoryWriterBackend {
         }
     }
 
-    /// 占位后端（P6）：`apply_dream` 恒 `Applied` 且审计材料全零（保既有 `dream_candidates`
-    /// #5/#6 零断言改动；无 DB → 无落库副作用）。
-    fn apply_dream(&self, _ops: &DreamApplyOps, _dry_run: bool) -> DreamApplyOutcome {
+    /// 占位后端（P6）：无 DB → 不落库。`dry_run=true` 返回纯计数 `Planned`（X3：与真实后端
+    /// 干跑口径一致，零写、不标 applied）；否则 `Applied` 且审计材料全零（保既有
+    /// `dream_candidates` #5/#6 零断言改动）。
+    fn apply_dream(&self, ops: &DreamApplyOps, dry_run: bool) -> DreamApplyOutcome {
+        if dry_run {
+            return DreamApplyOutcome::Planned {
+                would_prune: ops.prune.len(),
+                would_merge: ops.merge.iter().filter(|(s, t)| s != t).count(),
+                would_create_communities: ops.communities.len(),
+                blocked: Vec::new(),
+            };
+        }
         DreamApplyOutcome::Applied {
             audit_ops: Vec::new(),
             audit_stats: shm_governance::audit::BlockStats {
