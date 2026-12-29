@@ -43,5 +43,14 @@ jobs:
           cargo fmt --manifest-path Cargo.toml --check
           cargo clippy --manifest-path Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path Cargo.toml
+          # Verus 信任账户要求构建目录在 checkout 之外（job 级 CARGO_TARGET_DIR 指向 checkout 内会被拒:
+          # ACCOUNT TARGET … is inside the checkout）。这里改用 runner 临时目录下权限 700 的独立目录。
+          export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/pdd-kit-targets"
+          mkdir -p "$CARGO_TARGET_DIR"
+          chmod 700 "$CARGO_TARGET_DIR"
           pdd-kit tool verus ready
-          node .github/pdd-kit/trust-gate.mjs verus --crate crates/shm-core
+          for CRATE in crates/shm-core crates/shm-model; do
+            pdd-kit tool verus report --crate "$CRATE"
+            pdd-kit tool verus trust --crate "$CRATE"
+            node .github/pdd-kit/trust-gate.mjs verus --crate "$CRATE"
+          done
