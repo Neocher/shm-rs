@@ -16,13 +16,14 @@
 //! - D-community：`get_community_nodes` 用分页 helper 限页 [`COMMUNITY_SCAN_LIMIT`]
 //!   （`POST /conceptual/analyze` 只判可达性、不消费列表；防 51k 社区全量拉取）。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Query, QueryResult, Store};
 use shm_store_overgraph::OverGraphStore;
 
+use crate::middleware::{Clock, SystemClock};
 use crate::sidecar::audit::AuditBackend;
 use crate::{
     CommunityNode, EntityRelations, EpisodeRead, HealthStats, NodeSummary, RelNeighbor,
@@ -32,17 +33,42 @@ use crate::{
 /// `get_community_nodes` 限页上限（防 CommunityNode 全量进内存）。
 pub const COMMUNITY_SCAN_LIMIT: usize = 500;
 
+/// `/health` 统计缓存 TTL（秒）；对齐 Python `_HEALTH_STATS_TTL = 5.0`（R9-3）。
+/// 命中判定严格 `<`（4 秒命中、5 秒重算）。
+pub const HEALTH_STATS_TTL: u64 = 5;
+
+/// `/health` 缓存（R9-3，P1）：`Cell` 内部可变性（单线程 serve，无 `RefCell` 嵌套）。
+///
+/// R-06 迁移路径：`Rc`→`Arc` 时改 `AtomicU64`（秒）+ `AtomicU64` 计数快照或
+/// `Arc<Mutex<HealthStatsCache>>`；`Clock` trait 届时加 `Send + Sync`。
+#[derive(Debug, Default)]
+struct HealthStatsCache {
+    /// 上次成功计算成功写入缓存的 unix 秒；0 仅作初值（`cached` 为 `None` 时短路首算）。
+    last_refresh: Cell<u64>,
+    /// 成功计算的缓存值（`None` = 尚未缓存）。
+    cached: Cell<Option<HealthStats>>,
+}
+
 /// 真实 store 后端（共享 `OverGraphStore` 句柄 + 可选 audit 侧车后端）。
 pub struct OverGraphStoreBackend {
     store: Rc<RefCell<OverGraphStore>>,
     /// R8W-3：`audit_chain.json` 侧车（`None` → `get_audit_trace` 503 / `audit_append` Err）。
     audit: Option<Arc<dyn AuditBackend>>,
+    /// R9-3：`health_stats()` 缓存时钟（默认 `SystemClock`；测试经 `with_clock` 注入）。
+    clock: Rc<dyn Clock>,
+    /// R9-3：`health_stats()` 5s TTL 缓存。
+    cache: HealthStatsCache,
 }
 
 impl OverGraphStoreBackend {
     /// 由共享句柄构造（与 writer 同一 `Rc<RefCell<..>>`；无 audit 侧车）。
     pub fn new(store: Rc<RefCell<OverGraphStore>>) -> Self {
-        Self { store, audit: None }
+        Self {
+            store,
+            audit: None,
+            clock: Rc::new(SystemClock),
+            cache: HealthStatsCache::default(),
+        }
     }
 
     /// 带 audit 侧车后端构造（R8W-3，孔明裁定 A：零 AppContext 结构改动）。
@@ -50,7 +76,15 @@ impl OverGraphStoreBackend {
         Self {
             store,
             audit: Some(audit),
+            clock: Rc::new(SystemClock),
+            cache: HealthStatsCache::default(),
         }
+    }
+
+    /// 注入 `health_stats()` 缓存时钟（R9-3，P4 消费式 builder；`new`/`with_audit` 签名不变）。
+    pub fn with_clock(mut self, clock: Rc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// 共享句柄（测试/健康检查）。
@@ -332,9 +366,22 @@ impl StoreBackend for OverGraphStoreBackend {
         }
     }
 
-    /// `/health` 真实统计（逐次直查 DB，无缓存）：`node_count` 近似 live、
+    /// `/health` 真实统计（R9-3：5s TTL 缓存，P1）：`node_count` 近似 live、
     /// `hyperedge_count` 精确 `CountNodes{HyperedgeNode}`、`vector_index_size` 恒 0（D7）。
+    ///
+    /// - 命中：`now.saturating_sub(last_refresh) < HEALTH_STATS_TTL`（严格 `<`，
+    ///   4s 命中、5s 重算）且 `cached` 有值 → 返缓存，**不 borrow store、不查 DB**。
+    /// - 首次：`cached == None` 短路 → 重算并写缓存。
+    /// - 失败（`stats()`/`CountNodes` Err）：返 `None`，**不写缓存、不返回旧缓存**
+    ///   （对齐旧 `unwrap_or_default()`；下次调用按 `last_refresh` 是否过期重算）。
     fn health_stats(&self) -> Option<HealthStats> {
+        let now = self.clock.now();
+        // 命中：`cached` 只在成功计算后 Some，天然区分首算（不用 last_refresh != 0 哨兵）。
+        if let Some(cached) = self.cache.cached.get()
+            && now.saturating_sub(self.cache.last_refresh.get()) < HEALTH_STATS_TTL
+        {
+            return Some(cached);
+        }
         let mut store = self.store.borrow_mut();
         let stats = store.stats().ok()?;
         let hyperedge_count = match store.execute(&Query::CountNodes {
@@ -344,10 +391,14 @@ impl StoreBackend for OverGraphStoreBackend {
             Ok(_) => 0,
             Err(_) => return None,
         };
-        Some(HealthStats {
+        let h = HealthStats {
             node_count: stats.node_count,
             hyperedge_count,
             vector_index_size: 0,
-        })
+        };
+        // 仅在成功写入缓存时推进 last_refresh；失败路径不动 cached/last_refresh。
+        self.cache.last_refresh.set(now);
+        self.cache.cached.set(Some(h));
+        Some(h)
     }
 }
