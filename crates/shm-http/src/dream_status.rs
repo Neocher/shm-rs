@@ -9,6 +9,7 @@
 //! D4 `write_queue` 恒 `{}`；D5 `last_dream_time`（f64）与 `timestamp`（u64）双时钟；
 //! D6 初始 `last_run_time = last_activity_time = 启动时刻`（不实现 6h 启动兜底）。
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -138,6 +139,8 @@ pub struct DreamShared {
     source: Arc<dyn DreamDataSource>,
     /// R9-4：后台 job 派发抽象（默认 `thread_spawner`；测试注入同步/捕获 spawner）。
     spawn: DreamSpawner,
+    /// R9-5：生命周期状态的文件侧车（`None` → 不落盘；`with_state_file` 注入）。
+    state_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for DreamShared {
@@ -176,6 +179,55 @@ impl DreamShared {
             available: Arc::new(AtomicBool::new(true)),
             source: Arc::new(EmptyDreamDataSource),
             spawn: thread_spawner(),
+            state_file: None,
+        }
+    }
+
+    /// R9-5：注入文件侧车路径并在构造期 `load_state`（fail-open）覆盖持久字段。
+    ///
+    /// 加载后硬置 `is_running=false`、`run_epoch=0`；`has_run=false` 时忽略文件
+    /// `last_run_time` 用 `start`（见 [`crate::dream_persist::load_state`]）。
+    pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let start = self.lock().scheduler.last_run_time;
+        let loaded = crate::dream_persist::load_state(&path, start);
+        {
+            let mut s = self.lock();
+            s.run_count = loaded.run_count;
+            s.has_run = loaded.has_run;
+            s.scheduler.last_run_time = loaded.last_run_time;
+            s.scheduler.last_activity_time = loaded.last_activity_time;
+            s.scheduler.new_node_count = loaded.new_node_count;
+            s.scheduler.is_running = false;
+            s.run_epoch = 0;
+            s.last_error = None;
+        }
+        self.state_file = Some(path);
+        self
+    }
+
+    /// R9-5：锁内取持久字段快照（释放锁后由 [`Self::persist`] 做 IO）。
+    fn snapshot_for_persist(&self) -> crate::dream_persist::DreamStateFile {
+        let s = self.lock();
+        crate::dream_persist::DreamStateFile {
+            version: crate::dream_persist::DREAM_STATE_VERSION,
+            run_count: s.run_count,
+            last_run_time: s.scheduler.last_run_time,
+            last_activity_time: s.scheduler.last_activity_time,
+            has_run: s.has_run,
+            new_node_count: s.scheduler.new_node_count,
+        }
+    }
+
+    /// R9-5：锁外落盘（`state_file` 为 `None` 短路；失败只 `eprintln!`，fail-open，
+    /// 不置 `last_error`、不阻塞 dream）。
+    fn persist(&self) {
+        let Some(path) = self.state_file.clone() else {
+            return;
+        };
+        let state = self.snapshot_for_persist();
+        if let Err(e) = crate::dream_persist::write_state_file(&path, &state) {
+            eprintln!("dream state persist failed ({}): {e}", path.display());
         }
     }
 
@@ -290,40 +342,52 @@ impl DreamShared {
     /// 一轮成功完成：`finish`（释放 `is_running` + Python `finally` 语义）+ 计数 + 记
     /// `has_run` + 清 `last_error`（不校验 epoch；调度线程/既有单测直用）。
     pub fn complete(&self, now: f64) {
-        let mut s = self.lock();
-        finish(&mut s.scheduler, now);
-        s.run_count += 1;
-        s.has_run = true;
-        s.last_error = None;
+        {
+            let mut s = self.lock();
+            finish(&mut s.scheduler, now);
+            s.run_count += 1;
+            s.has_run = true;
+            s.last_error = None;
+        }
+        self.persist();
     }
 
     /// R9-4 硬要求 1/3：**锁内原子** epoch 守卫的 complete —— `run_epoch != epoch` →
     /// `false` 且零副作用（不 finish、不计数、不清 last_error）；相等 → complete 并返 `true`。
     pub fn complete_if_epoch(&self, epoch: u64, now: f64) -> bool {
-        let mut s = self.lock();
-        if s.run_epoch != epoch {
-            return false;
+        {
+            let mut s = self.lock();
+            if s.run_epoch != epoch {
+                return false;
+            }
+            finish(&mut s.scheduler, now);
+            s.run_count += 1;
+            s.has_run = true;
+            s.last_error = None;
         }
-        finish(&mut s.scheduler, now);
-        s.run_count += 1;
-        s.has_run = true;
-        s.last_error = None;
+        self.persist();
         true
     }
 
     /// 一轮失败/panic：只 `finish` 释放 `is_running` 与间隔门，不计数（线程存活）。
     pub fn abort(&self, now: f64) {
-        let mut s = self.lock();
-        finish(&mut s.scheduler, now);
+        {
+            let mut s = self.lock();
+            finish(&mut s.scheduler, now);
+        }
+        self.persist();
     }
 
     /// R9-4 硬要求 1：**锁内原子** epoch 守卫的 abort —— epoch 不符 → `false` 零副作用。
     pub fn abort_if_epoch(&self, epoch: u64, now: f64) -> bool {
-        let mut s = self.lock();
-        if s.run_epoch != epoch {
-            return false;
+        {
+            let mut s = self.lock();
+            if s.run_epoch != epoch {
+                return false;
+            }
+            finish(&mut s.scheduler, now);
         }
-        finish(&mut s.scheduler, now);
+        self.persist();
         true
     }
 
