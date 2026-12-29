@@ -692,3 +692,73 @@ fn stale_panic_does_not_overwrite_new_epoch_last_error() {
     assert_eq!(st.last_error.as_deref(), Some("panic"));
     assert_eq!(st.run_count, 0, "panic 不计数");
 }
+
+// ── #13 B3：handler 级 /dream/reset 并发压力（tick 抢占时每次都必须推进 epoch） ──
+//
+// 直接走 `handle(POST /dream/reset)`（不走 `DreamShared::begin_reset`）：若 handler 退回
+// `force_stop()` → `begin_explicit()` 两次加锁，ticker 会在两锁之间抢到 `is_running` →
+// 响应返回旧 epoch 的 dream_id（重复）且不派发新 job → 本断言 FAIL。
+#[test]
+fn reset_handler_advances_epoch_under_concurrent_tick() {
+    let audit = Arc::new(CountingAudit {
+        appends: AtomicUsize::new(0),
+    });
+    let audit_dyn: Arc<dyn AuditBackend> = audit.clone();
+    let (dream, jobs) = capture_shared();
+    let mut ctx = make_ctx(
+        fixed_clock(0),
+        dream,
+        Box::new(AuditStore { audit: audit_dyn }),
+    );
+    // 压力测试需 >100 次请求：放宽限流窗口（限流非本断言对象）。
+    ctx.rate_limiter = RateLimiter::new(
+        RateLimitConfig {
+            window: 60,
+            max: 1_000_000,
+            retry_after: 60,
+        },
+        fixed_clock(0),
+    );
+
+    let cfg = default_scheduler_cfg();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let shared = ctx.dream.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                // now=601：min_interval 600 / idle 300 均满足；is_running=false 就抢占成 idle。
+                let _ = shared.tick_with_epoch(601.0, &cfg);
+            }
+        })
+    };
+
+    const ROUNDS: usize = 2000;
+    let http_cfg = admin_cfg();
+    for i in 1..=ROUNDS {
+        let resp = handle(post("/dream/reset", "{}"), &http_cfg, &ctx);
+        assert_eq!(resp.status, 200, "round {i}: {}", resp.body);
+        assert_eq!(
+            resp.body,
+            format!("{{\"dream_id\":\"dream_0_{i}\",\"status\":\"running\",\"error\":null}}"),
+            "round {i}: /dream/reset 必须每次推进 epoch 并返回新 dream_id"
+        );
+        // 上一轮 job 已 take_job 收口：本轮 /dream/reset 必须恰好派发 1 个新 job。
+        assert_eq!(
+            jobs_len(&jobs),
+            1,
+            "round {i}: /dream/reset 必须派发新 job（累计应派发 {i} 个）"
+        );
+        take_job(&jobs)();
+        assert_eq!(jobs_len(&jobs), 0, "round {i}: take_job 后队列必须清空");
+        assert_eq!(
+            ctx.dream.snapshot().run_count,
+            i as u64,
+            "round {i}: 新 job 收口后 run_count 必须 +1"
+        );
+    }
+    stop.store(true, Ordering::SeqCst);
+    ticker.join().expect("ticker 线程");
+    assert_eq!(ctx.dream.current_epoch(), ROUNDS as u64);
+    assert_eq!(audit.appends.load(Ordering::SeqCst), ROUNDS);
+}
