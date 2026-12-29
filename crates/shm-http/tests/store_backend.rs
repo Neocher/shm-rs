@@ -3,9 +3,8 @@
 //! hermetic：DB 落 `temp_dir()`（`fresh_dir` 硬拒绝生产 `data/` 路径）；不联网、不起 socket。
 //! overgraph 全局参与者池 + 异步 drop → 本文件 DB 打开测试用全局 Mutex 串行化。
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -57,18 +56,19 @@ fn props(pairs: &[(&str, PropValue)]) -> Props {
 }
 
 /// 打开 tmp DB（`open`；store 后端不要求 dense 配置）并包成 backend。
-fn open_backend(name: &str) -> (Rc<RefCell<OverGraphStore>>, OverGraphStoreBackend, PathBuf) {
+fn open_backend(name: &str) -> (Arc<OverGraphStore>, OverGraphStoreBackend, PathBuf) {
     let dir = fresh_dir(name);
     let path = dir.join("shm_overgraph_db");
     let store = OverGraphStore::open(&path).expect("open tmp store");
-    let rc = Rc::new(RefCell::new(store));
-    let backend = OverGraphStoreBackend::new(Rc::clone(&rc));
+    let rc = Arc::new(store);
+    let backend = OverGraphStoreBackend::new(Arc::clone(&rc));
     (rc, backend, dir)
 }
 
-fn upsert(store: &Rc<RefCell<OverGraphStore>>, label: NodeLabel, key: &str, p: Props) {
+fn upsert(store: &Arc<OverGraphStore>, label: NodeLabel, key: &str, p: Props) {
     store
-        .borrow_mut()
+        .as_ref()
+        .clone()
         .execute(&Query::UpsertNode {
             label,
             key: key.to_string(),
@@ -78,8 +78,8 @@ fn upsert(store: &Rc<RefCell<OverGraphStore>>, label: NodeLabel, key: &str, p: P
         .expect("UpsertNode");
 }
 
-fn close_store(store: &Rc<RefCell<OverGraphStore>>) {
-    let _ = store.borrow_mut().close();
+fn close_store(store: &Arc<OverGraphStore>) {
+    let _ = store.as_ref().clone().close();
 }
 
 // ── T1：写入 EpisodeNode → get_episode 读回 ─────────────────────────────────
@@ -172,8 +172,8 @@ fn t7_health_stats_tracks_real_counts() {
     let (store, backend, dir) = open_backend("t7");
     // R9-3（P6）：语义更新——由「每次调用都重算」→「5s TTL 后重算」。
     // 注入 FixedClock 并在写后 advance(5) 强制过期（不是放宽断言）。
-    let clock = Rc::new(FixedClock::new(1000));
-    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+    let clock = Arc::new(FixedClock::new(1000));
+    let backend = backend.with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     // 占位后端（in-memory）→ None（硬编码 0 保留）。
     assert_eq!(InMemoryStoreBackend::default().health_stats(), None);
 
@@ -224,8 +224,8 @@ fn t7_health_stats_tracks_real_counts() {
 fn ttl_health_stats_hits_within_ttl_and_recomputes_at_exactly_5s() {
     let _g = db_guard();
     let (store, backend, dir) = open_backend("ttl_hit");
-    let clock = Rc::new(FixedClock::new(100));
-    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+    let clock = Arc::new(FixedClock::new(100));
+    let backend = backend.with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
     // (a) 首次必算：cached=None 短路 → 真实计数。
     let first = backend.health_stats().expect("first Some");
@@ -253,8 +253,8 @@ fn ttl_health_stats_hits_within_ttl_and_recomputes_at_exactly_5s() {
 fn ttl_health_stats_hits_when_clock_starts_at_zero() {
     let _g = db_guard();
     let (store, backend, dir) = open_backend("ttl_zero");
-    let clock = Rc::new(FixedClock::new(0));
-    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+    let clock = Arc::new(FixedClock::new(0));
+    let backend = backend.with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
     let first = backend.health_stats().expect("first Some");
     assert_eq!(first.node_count, 0);
@@ -274,8 +274,8 @@ fn ttl_health_stats_hits_when_clock_starts_at_zero() {
 fn ttl_health_stats_failure_is_not_cached_and_old_cache_is_not_returned() {
     let _g = db_guard();
     let (store, backend, dir) = open_backend("ttl_fail");
-    let clock = Rc::new(FixedClock::new(100));
-    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+    let clock = Arc::new(FixedClock::new(100));
+    let backend = backend.with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
     let first = backend.health_stats().expect("first Some");
     assert_eq!(first.node_count, 0);
@@ -303,11 +303,11 @@ fn ttl_health_stats_failure_is_not_cached_and_old_cache_is_not_returned() {
 fn health_handler_realtime_fields_while_counts_cached() {
     let _g = db_guard();
     let (store, backend, dir) = open_backend("ttl_handler");
-    let cache_clock = Rc::new(FixedClock::new(100));
-    let backend = backend.with_clock(Rc::clone(&cache_clock) as Rc<dyn Clock>);
+    let cache_clock = Arc::new(FixedClock::new(100));
+    let backend = backend.with_clock(Arc::clone(&cache_clock) as Arc<dyn Clock>);
 
-    let ctx_clock = Rc::new(FixedClock::new(100));
-    let mut ctx = test_context(Rc::clone(&ctx_clock) as Rc<dyn Clock>);
+    let ctx_clock = Arc::new(FixedClock::new(100));
+    let mut ctx = test_context(Arc::clone(&ctx_clock) as Arc<dyn Clock>);
     ctx.store = Box::new(backend);
     let cfg = HttpConfig::default();
 
@@ -460,7 +460,7 @@ fn session_memories_follow_session_member_edges() {
         props(&[("content", PropValue::Str("second".to_string()))]),
     );
     {
-        let mut s = store.borrow_mut();
+        let mut s = store.as_ref().clone();
         for ep in ["e1", "e2"] {
             s.execute(&Query::UpsertEdge {
                 from: NodeRef {
@@ -518,7 +518,8 @@ fn entity_relations_and_neighbors_reuse_store_reads() {
     upsert(&store, NodeLabel::EntityNode, "a", props(&[]));
     upsert(&store, NodeLabel::EntityNode, "b", props(&[]));
     store
-        .borrow_mut()
+        .as_ref()
+        .clone()
         .execute(&Query::UpsertEdge {
             from: NodeRef {
                 label: NodeLabel::EntityNode,

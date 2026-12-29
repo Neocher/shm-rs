@@ -2,11 +2,9 @@
 //!
 //! hermetic：只写 `temp_dir()` 唯一 DB/侧车目录，不碰生产 data/；不启动真实服务。
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -106,9 +104,8 @@ fn make_ctx(
     store_for_backend: OverGraphStore,
 ) -> AppContext {
     let source = Arc::new(OverGraphDreamDataSource::new(store_for_source));
-    let backend =
-        OverGraphStoreBackend::with_audit(Rc::new(RefCell::new(store_for_backend)), audit);
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let backend = OverGraphStoreBackend::with_audit(Arc::new(store_for_backend), audit);
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     AppContext {
         store: Box::new(backend),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -441,7 +438,7 @@ fn dream_err_branch_does_not_append_audit() {
     let audit_path = dir.join("audit_chain.json");
     let store = OverGraphStore::open(dir.join("db")).expect("open");
     let audit: Arc<dyn AuditBackend> = Arc::new(AuditChainFile::new(&audit_path));
-    let backend = OverGraphStoreBackend::with_audit(Rc::new(RefCell::new(store)), audit);
+    let backend = OverGraphStoreBackend::with_audit(Arc::new(store), audit);
     let shared = DreamShared::new(0.0);
     let candidates = InMemoryDreamCandidateStore::default();
 

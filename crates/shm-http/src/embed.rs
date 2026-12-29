@@ -61,7 +61,7 @@ impl fmt::Display for EmbedError {
 impl std::error::Error for EmbedError {}
 
 /// query 文本 → 向量（真实 embedding 模型是独立 future，本任务仅落 hermetic 实现）。
-pub trait Embed {
+pub trait Embed: Send + Sync {
     /// 查询 key → f32 向量；未知 key → `Err(EmbedError::UnknownKey)`。
     fn embed(&self, key: &str) -> Result<Vec<f32>, EmbedError>;
 }

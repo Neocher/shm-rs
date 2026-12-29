@@ -1,0 +1,114 @@
+{
+  "schema": "r9_worker_benchmark_v1",
+  "note": "P6 R9-6 worker pool benchmark (stdlib; not in verify.sh)",
+  "environment": {
+    "cpu": "12th Gen Intel(R) Core(TM) i5-12400F",
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43"
+  },
+  "before": {
+    "label": "before",
+    "timestamp": "2026-12-29T14:09:56+00:00",
+    "target": "http://127.0.0.1:49387",
+    "seed": 42,
+    "top_k": 20,
+    "health_hit": {
+      "n": 100,
+      "p50_ms": 10.119,
+      "p95_ms": 10.376,
+      "p99_ms": 10.512,
+      "max_ms": 10.635,
+      "rps": 98.5
+    },
+    "retrieve_single": {
+      "n": 30,
+      "p50_ms": 32.616,
+      "p95_ms": 52.001,
+      "p99_ms": 57.031,
+      "max_ms": 57.031,
+      "rps": 29.26
+    },
+    "retrieve_concurrency": {
+      "8": {
+        "n": 160,
+        "p50_ms": 123.564,
+        "p95_ms": 152.072,
+        "p99_ms": 171.33,
+        "max_ms": 173.643,
+        "rps": 62.45
+      },
+      "12": {
+        "n": 240,
+        "p50_ms": 205.569,
+        "p95_ms": 238.71,
+        "p99_ms": 262.296,
+        "max_ms": 264.962,
+        "rps": 58.1
+      }
+    },
+    "write_concurrency": {
+      "n": 40,
+      "p50_ms": 66.352,
+      "p95_ms": 82.803,
+      "p99_ms": 95.194,
+      "max_ms": 95.194,
+      "rps": 107.21,
+      "errors": 0
+    },
+    "git_commit": "e61bec1",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-12400F",
+    "load_1m": 2.13
+  },
+  "after": {
+    "label": "after",
+    "timestamp": "2026-12-29T14:25:43+00:00",
+    "target": "http://127.0.0.1:52367",
+    "seed": 42,
+    "top_k": 20,
+    "health_hit": {
+      "n": 100,
+      "p50_ms": 0.091,
+      "p95_ms": 0.115,
+      "p99_ms": 0.137,
+      "max_ms": 0.158,
+      "rps": 10735.05
+    },
+    "retrieve_single": {
+      "n": 30,
+      "p50_ms": 15.616,
+      "p95_ms": 34.263,
+      "p99_ms": 36.211,
+      "max_ms": 36.211,
+      "rps": 54.87
+    },
+    "retrieve_concurrency": {
+      "8": {
+        "n": 160,
+        "p50_ms": 21.916,
+        "p95_ms": 43.858,
+        "p99_ms": 61.882,
+        "max_ms": 73.577,
+        "rps": 313.69
+      },
+      "12": {
+        "n": 240,
+        "p50_ms": 36.07,
+        "p95_ms": 46.836,
+        "p99_ms": 49.918,
+        "max_ms": 59.165,
+        "rps": 324.76
+      }
+    },
+    "write_concurrency": {
+      "n": 40,
+      "p50_ms": 61.334,
+      "p95_ms": 67.871,
+      "p99_ms": 75.392,
+      "max_ms": 75.392,
+      "rps": 124.71,
+      "errors": 0
+    },
+    "git_commit": "7c1e962",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-12400F",
+    "load_1m": 3.86
+  }
+}

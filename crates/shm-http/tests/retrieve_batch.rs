@@ -3,9 +3,7 @@
 //! hermetic：DB 落 `temp_dir()`（硬拒绝生产 `data/shm_overgraph_db`）；不联网、不起
 //! socket；DB 打开测试用全局 Mutex 串行化（overgraph 全局参与者池 + 异步 drop）。
 
-use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -62,14 +60,14 @@ fn str_prop(s: &str) -> PropValue {
 }
 
 /// 打开 tmp dense DB（512 维 Cosine；空库）。
-fn open_dense(name: &str) -> (Rc<RefCell<OverGraphStore>>, PathBuf) {
+fn open_dense(name: &str) -> (Arc<OverGraphStore>, PathBuf) {
     let dir = fresh_dir(name);
     let path = dir.join("shm_overgraph_db");
     let store = OverGraphStore::open_dense(&path).expect("open_dense");
-    (Rc::new(RefCell::new(store)), dir)
+    (Arc::new(store), dir)
 }
 
-fn upsert_episode(store: &Rc<RefCell<OverGraphStore>>, key: &str, content: &str, created_at: f64) {
+fn upsert_episode(store: &Arc<OverGraphStore>, key: &str, content: &str, created_at: f64) {
     let mut p = Props::new();
     p.insert("id".to_string(), str_prop(key));
     p.insert("content".to_string(), str_prop(content));
@@ -77,7 +75,8 @@ fn upsert_episode(store: &Rc<RefCell<OverGraphStore>>, key: &str, content: &str,
     p.insert("created_at".to_string(), PropValue::Float(created_at));
     p.insert("tau_value".to_string(), PropValue::Float(0.5));
     store
-        .borrow_mut()
+        .as_ref()
+        .clone()
         .execute(&Query::UpsertNode {
             label: NodeLabel::EpisodeNode,
             key: key.to_string(),
@@ -88,12 +87,12 @@ fn upsert_episode(store: &Rc<RefCell<OverGraphStore>>, key: &str, content: &str,
 }
 
 /// 构造 N 个 EpisodeNode（`prefix` + 0..N）并 flush。
-fn corpus(name: &str, ids: &[String]) -> (Rc<RefCell<OverGraphStore>>, PathBuf) {
+fn corpus(name: &str, ids: &[String]) -> (Arc<OverGraphStore>, PathBuf) {
     let (store, dir) = open_dense(name);
     for (i, id) in ids.iter().enumerate() {
         upsert_episode(&store, id, &format!("c{i}"), 1000.0 + i as f64);
     }
-    store.borrow_mut().flush().expect("flush");
+    store.as_ref().clone().flush().expect("flush");
     (store, dir)
 }
 
@@ -112,8 +111,8 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn default_clock() -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(0))
+fn default_clock() -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(0))
 }
 
 fn ctx_with(store: Box<dyn StoreBackend>, retrieval: Box<dyn RetrievalBackend>) -> AppContext {
@@ -160,19 +159,19 @@ fn body_json(resp: &shm_http::HttpResponse) -> Value {
 /// 计数包装：委托给 `OverGraphStoreBackend`，分别统计 `node_summary` / `node_summaries` 调用。
 struct CountingStoreBackend {
     inner: OverGraphStoreBackend,
-    summary_calls: Rc<Cell<usize>>,
-    summaries_calls: Rc<Cell<usize>>,
+    summary_calls: Arc<AtomicUsize>,
+    summaries_calls: Arc<AtomicUsize>,
 }
 
 impl CountingStoreBackend {
-    fn new(store: Rc<RefCell<OverGraphStore>>) -> (Self, Rc<Cell<usize>>, Rc<Cell<usize>>) {
-        let summary_calls = Rc::new(Cell::new(0));
-        let summaries_calls = Rc::new(Cell::new(0));
+    fn new(store: Arc<OverGraphStore>) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let summary_calls = Arc::new(AtomicUsize::new(0));
+        let summaries_calls = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 inner: OverGraphStoreBackend::new(store),
-                summary_calls: Rc::clone(&summary_calls),
-                summaries_calls: Rc::clone(&summaries_calls),
+                summary_calls: Arc::clone(&summary_calls),
+                summaries_calls: Arc::clone(&summaries_calls),
             },
             summary_calls,
             summaries_calls,
@@ -186,12 +185,12 @@ impl StoreBackend for CountingStoreBackend {
     }
 
     fn node_summary(&self, id: &str) -> Option<NodeSummary> {
-        self.summary_calls.set(self.summary_calls.get() + 1);
+        self.summary_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.node_summary(id)
     }
 
     fn node_summaries(&self, ids: &[String]) -> Vec<Option<NodeSummary>> {
-        self.summaries_calls.set(self.summaries_calls.get() + 1);
+        self.summaries_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.node_summaries(ids)
     }
 }
@@ -230,7 +229,7 @@ impl CandidateSource for FixedCandidateSource {
 }
 
 fn fusion_retrieval(ids: &[String]) -> Box<dyn RetrievalBackend> {
-    let clock: Rc<dyn shm_retrieval::Clock> = Rc::new(shm_retrieval::ManualClock::new(0.0));
+    let clock: Arc<dyn shm_retrieval::Clock> = Arc::new(shm_retrieval::ManualClock::new(0.0));
     let source = FixedCandidateSource {
         vector: ids
             .iter()
@@ -274,7 +273,7 @@ fn b1_retrieve_uses_one_batch_summary_call_and_zero_single_reads() {
     let _g = db_guard();
     let ids = ids_e0_through_e19();
     let (store, dir) = corpus("b1", &ids);
-    let (counting, summary_calls, summaries_calls) = CountingStoreBackend::new(Rc::clone(&store));
+    let (counting, summary_calls, summaries_calls) = CountingStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_with(Box::new(counting), fusion_retrieval(&ids));
     let resp = handle(
         post("/memories/retrieve", r#"{"query":"q","top_k":20}"#),
@@ -289,17 +288,17 @@ fn b1_retrieve_uses_one_batch_summary_call_and_zero_single_reads() {
         "20 条候选应全部返回"
     );
     assert_eq!(
-        summaries_calls.get(),
+        summaries_calls.load(Ordering::SeqCst),
         1,
         "20 条结果应只调 1 次 node_summaries（批量）"
     );
     assert_eq!(
-        summary_calls.get(),
+        summary_calls.load(Ordering::SeqCst),
         0,
         "序列化期间不得回落逐条 node_summary（N+1 回归）"
     );
 
-    store.borrow_mut().close().expect("close");
+    store.as_ref().clone().close().expect("close");
     cleanup(&dir);
 }
 
@@ -311,7 +310,7 @@ fn b2_batch_output_byte_identical_to_single_read() {
     let ids = ids_e0_through_e19();
     let (store, dir) = corpus("b2", &ids);
 
-    let (counting, _, _) = CountingStoreBackend::new(Rc::clone(&store));
+    let (counting, _, _) = CountingStoreBackend::new(Arc::clone(&store));
     let ctx_batch = ctx_with(Box::new(counting), fusion_retrieval(&ids));
     let req_body = r#"{"query":"q","top_k":20}"#;
     let batch = handle(
@@ -322,7 +321,7 @@ fn b2_batch_output_byte_identical_to_single_read() {
     assert_eq!(batch.status, 200, "body={}", batch.body);
 
     let single = SingleReadStoreBackend {
-        inner: OverGraphStoreBackend::new(Rc::clone(&store)),
+        inner: OverGraphStoreBackend::new(Arc::clone(&store)),
     };
     let ctx_single = ctx_with(Box::new(single), fusion_retrieval(&ids));
     let one = handle(
@@ -337,7 +336,7 @@ fn b2_batch_output_byte_identical_to_single_read() {
         "批量序列化与逐条序列化输出必须逐字节一致"
     );
 
-    store.borrow_mut().close().expect("close");
+    store.as_ref().clone().close().expect("close");
     cleanup(&dir);
 }
 
@@ -356,7 +355,7 @@ fn b3_missing_key_falls_back_to_legacy_at_same_position() {
         .collect();
     let (store, dir) = corpus("b3", &existing);
 
-    let (counting, summary_calls, summaries_calls) = CountingStoreBackend::new(Rc::clone(&store));
+    let (counting, summary_calls, summaries_calls) = CountingStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_with(Box::new(counting), fusion_retrieval(&ids));
     let resp = handle(
         post("/memories/retrieve", r#"{"query":"q","top_k":20}"#),
@@ -364,9 +363,13 @@ fn b3_missing_key_falls_back_to_legacy_at_same_position() {
         &ctx,
     );
     assert_eq!(resp.status, 200, "body={}", resp.body);
-    assert_eq!(summaries_calls.get(), 1, "仍应只 1 次批量读");
     assert_eq!(
-        summary_calls.get(),
+        summaries_calls.load(Ordering::SeqCst),
+        1,
+        "仍应只 1 次批量读"
+    );
+    assert_eq!(
+        summary_calls.load(Ordering::SeqCst),
         0,
         "缺项由批量返回 None，不回落逐条单读"
     );
@@ -395,7 +398,7 @@ fn b3_missing_key_falls_back_to_legacy_at_same_position() {
 
     // 数组顺序与逐条单读路径一致（批量不得重排）。
     let single = SingleReadStoreBackend {
-        inner: OverGraphStoreBackend::new(Rc::clone(&store)),
+        inner: OverGraphStoreBackend::new(Arc::clone(&store)),
     };
     let ctx_single = ctx_with(Box::new(single), fusion_retrieval(&ids));
     let one = handle(
@@ -413,7 +416,7 @@ fn b3_missing_key_falls_back_to_legacy_at_same_position() {
     };
     assert_eq!(order(&body), order(&body_json(&one)), "数组顺序必须不变");
 
-    store.borrow_mut().close().expect("close");
+    store.as_ref().clone().close().expect("close");
     cleanup(&dir);
 }
 
@@ -424,9 +427,9 @@ fn b4_closed_store_returns_all_legacy_200() {
     let _g = db_guard();
     let ids = ids_e0_through_e19();
     let (store, dir) = corpus("b4", &ids);
-    let (counting, _, summaries_calls) = CountingStoreBackend::new(Rc::clone(&store));
+    let (counting, _, summaries_calls) = CountingStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_with(Box::new(counting), fusion_retrieval(&ids));
-    store.borrow_mut().close().expect("close");
+    store.as_ref().clone().close().expect("close");
 
     let resp = handle(
         post("/memories/retrieve", r#"{"query":"q","top_k":20}"#),
@@ -444,7 +447,11 @@ fn b4_closed_store_returns_all_legacy_200() {
             "批量 Err 后应全 legacy（item={it}）"
         );
     }
-    assert_eq!(summaries_calls.get(), 1, "仍是一次批量路径进入");
+    assert_eq!(
+        summaries_calls.load(Ordering::SeqCst),
+        1,
+        "仍是一次批量路径进入"
+    );
 
     cleanup(&dir);
 }
@@ -490,7 +497,7 @@ fn b5_search_vector_and_retrieve_shapes_unchanged() {
         }
     }
 
-    let (counting, summary_calls, summaries_calls) = CountingStoreBackend::new(Rc::clone(&store));
+    let (counting, summary_calls, summaries_calls) = CountingStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_with(
         Box::new(counting),
         Box::new(StaticRetrieval { ids: ids.clone() }),
@@ -537,13 +544,13 @@ fn b5_search_vector_and_retrieve_shapes_unchanged() {
         );
     }
     assert_eq!(
-        summaries_calls.get(),
+        summaries_calls.load(Ordering::SeqCst),
         2,
         "retrieve + search_vector 各 1 次批量读"
     );
-    assert_eq!(summary_calls.get(), 0, "无单读回落");
+    assert_eq!(summary_calls.load(Ordering::SeqCst), 0, "无单读回落");
 
-    store.borrow_mut().close().expect("close");
+    store.as_ref().clone().close().expect("close");
     cleanup(&dir);
 }
 
@@ -553,9 +560,9 @@ fn b5_search_vector_and_retrieve_shapes_unchanged() {
 fn b6_empty_results_returns_empty_array() {
     let _g = db_guard();
     let (store, dir) = open_dense("b6");
-    let (counting, _, summaries_calls) = CountingStoreBackend::new(Rc::clone(&store));
+    let (counting, _, summaries_calls) = CountingStoreBackend::new(Arc::clone(&store));
     let ctx = ctx_with(Box::new(counting), fusion_retrieval(&[]));
-    let before = store.borrow().read_counts();
+    let before = store.read_counts();
 
     let resp = handle(
         post("/memories/retrieve", r#"{"query":"q","top_k":20}"#),
@@ -568,13 +575,13 @@ fn b6_empty_results_returns_empty_array() {
         "空结果应为 []：{}",
         resp.body
     );
-    assert_eq!(summaries_calls.get(), 1, "空 ids 仍走一次批量入口");
     assert_eq!(
-        store.borrow().read_counts(),
-        before,
-        "空 ids 不得触引擎批量读"
+        summaries_calls.load(Ordering::SeqCst),
+        1,
+        "空 ids 仍走一次批量入口"
     );
+    assert_eq!(store.read_counts(), before, "空 ids 不得触引擎批量读");
 
-    store.borrow_mut().close().expect("close");
+    store.as_ref().clone().close().expect("close");
     cleanup(&dir);
 }

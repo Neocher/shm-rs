@@ -15,7 +15,7 @@ pub enum DefenseVerdict {
 }
 
 /// 可替换防御检查器（阻塞调用；超时由步内包装，fail-closed）。
-pub trait DefenseChecker {
+pub trait DefenseChecker: Send + Sync {
     /// 返回判定；实现可阻塞（`thread::sleep` 等），耗时由 `DefensePrecheckStep` 量测。
     fn pre_check(&self, content: &str, source: &str) -> DefenseVerdict;
 }

@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -230,7 +229,7 @@ pub struct AuditTrace {
 }
 
 /// 节点存在性占位（restore/promote/audit 的 404 判定；真实 store 接 M7/M8）。
-pub trait StoreBackend {
+pub trait StoreBackend: Send + Sync {
     fn node_exists(&self, id: &str) -> bool;
 
     /// 读实体关系（R5-03 `/relations`）：固化 REL 边子集 `{pred: {dst: slot}}`。
@@ -364,17 +363,25 @@ pub fn read_entity_relations<S: Store>(store: &mut S, entity_id: &str) -> Entity
         label: NodeLabel::EntityNode,
         key: entity_id.to_string(),
     };
-    let mut rels: EntityRelations = BTreeMap::new();
-    for edge in read_edges(
+    let out_edges = read_edges(
         store,
         &Query::GetEdges {
             node: node.clone(),
             label: None,
         },
-    ) {
-        if let Some((pred, confidence)) = rel_edge_pred_confidence(&edge) {
+    );
+    let in_edges = read_edges(store, &Query::IncomingEdges { node, label: None });
+    entity_relations_from_edges(&out_edges, &in_edges)
+}
+
+/// 纯函数（R9-6）：由出边/入边列表合并成 [`EntityRelations`]（入边覆盖同 `(pred, dst)`
+/// 槽位并标 `direction="in"`；与 `read_entity_relations` 同一份逻辑，供无锁 `&self` 路径复用）。
+pub fn entity_relations_from_edges(out_edges: &[EdgeRef], in_edges: &[EdgeRef]) -> EntityRelations {
+    let mut rels: EntityRelations = BTreeMap::new();
+    for edge in out_edges {
+        if let Some((pred, confidence)) = rel_edge_pred_confidence(edge) {
             rels.entry(pred).or_default().insert(
-                edge.to.key,
+                edge.to.key.clone(),
                 EntityRelationSlot {
                     confidence,
                     direction: None,
@@ -382,11 +389,11 @@ pub fn read_entity_relations<S: Store>(store: &mut S, entity_id: &str) -> Entity
             );
         }
     }
-    for edge in read_edges(store, &Query::IncomingEdges { node, label: None }) {
-        if let Some((pred, confidence)) = rel_edge_pred_confidence(&edge) {
+    for edge in in_edges {
+        if let Some((pred, confidence)) = rel_edge_pred_confidence(edge) {
             // 入边：dst = 源端点（`from`），覆盖同 (pred, dst) 槽位并标 direction="in"。
             rels.entry(pred).or_default().insert(
-                edge.from.key,
+                edge.from.key.clone(),
                 EntityRelationSlot {
                     confidence,
                     direction: Some("in".to_string()),
@@ -410,14 +417,23 @@ pub fn read_rel_neighbors<S: Store>(
         label: NodeLabel::EntityNode,
         key: entity_id.to_string(),
     };
+    let edges = read_edges(store, &Query::GetEdges { node, label: None });
+    rel_neighbors_from_edges(&edges, predicates)
+}
+
+/// 纯函数（R9-6）：由出边列表过滤成 [`RelNeighbor`]（定序 `(dst_id, predicate)` 升序）。
+pub fn rel_neighbors_from_edges(
+    edges: &[EdgeRef],
+    predicates: Option<&[String]>,
+) -> Vec<RelNeighbor> {
     let mut out: Vec<RelNeighbor> = Vec::new();
-    for edge in read_edges(store, &Query::GetEdges { node, label: None }) {
-        if let Some((pred, confidence)) = rel_edge_pred_confidence(&edge) {
+    for edge in edges {
+        if let Some((pred, confidence)) = rel_edge_pred_confidence(edge) {
             if predicates.is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| p == &pred)) {
                 continue;
             }
             out.push(RelNeighbor {
-                dst_id: edge.to.key,
+                dst_id: edge.to.key.clone(),
                 predicate: pred,
                 confidence,
             });
@@ -493,7 +509,7 @@ impl Default for RetrieveRequest {
 }
 
 /// 检索后端（retrieve 接收全字段 [`RetrieveRequest`]；search_vector 走向量索引）。
-pub trait RetrievalBackend {
+pub trait RetrievalBackend: Send + Sync {
     fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult;
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError>;
 }
@@ -666,7 +682,7 @@ pub enum RelationsOutcome {
 ///
 /// P4：除 `run_pipeline` 外新增 `promote` / `media_store_available` / `save_media` /
 /// `visual_embed_available` / `write_multimodal`，均带默认实现（占位后端可直接继承或覆盖）。
-pub trait WriterBackend {
+pub trait WriterBackend: Send + Sync {
     fn run_pipeline(&self, input: &WriteInput) -> WriteResult;
 
     /// Layer1 → Layer2 提升（默认 `Unavailable` → 503）。
@@ -775,7 +791,7 @@ impl RetrievalBackend for InMemoryRetrievalBackend {
 }
 
 /// 扩展通道闭包（backend 持有所有权，调用时借出 [`ExpansionChannelFn`]）。
-type ExpansionFn = Box<dyn Fn(&[FusedItem]) -> Vec<ExpansionCandidate>>;
+type ExpansionFn = Box<dyn Fn(&[FusedItem]) -> Vec<ExpansionCandidate> + Send + Sync>;
 
 /// 三路全空的候选源（默认空检索语义）。
 pub struct EmptyCandidateSource;
@@ -803,12 +819,12 @@ pub struct FusionRetrievalBackend {
     channels: Vec<(ExpansionChannel, ExpansionFn)>,
     max_append: [usize; 4],
     budget_s: f64,
-    clock: Rc<dyn BudgetClock>,
+    clock: Arc<dyn BudgetClock>,
 }
 
 impl FusionRetrievalBackend {
     /// 由候选源 + 预算时钟构造（默认权重 / `IdentityReranker` / 空扩展通道 / 3.0s 预算）。
-    pub fn new(source: Box<dyn CandidateSource>, clock: Rc<dyn BudgetClock>) -> Self {
+    pub fn new(source: Box<dyn CandidateSource>, clock: Arc<dyn BudgetClock>) -> Self {
         Self {
             source,
             weights: FusionWeights::default(),
@@ -821,7 +837,7 @@ impl FusionRetrievalBackend {
     }
 
     /// 空候选源（三路全空 → 空结果 200）。
-    pub fn empty(clock: Rc<dyn BudgetClock>) -> Self {
+    pub fn empty(clock: Arc<dyn BudgetClock>) -> Self {
         Self::new(Box::new(EmptyCandidateSource), clock)
     }
 
@@ -1014,11 +1030,18 @@ impl AppContext {
     }
 }
 
-/// HTTP 配置（认证 / 限流 / 大小限制）。
+/// 默认 HTTP worker 数（R9-6 P2：`api.workers` 默认 4；合法域 `1..=64`，越界回退 4）。
+pub const DEFAULT_HTTP_WORKERS: usize = 4;
+
+/// HTTP 配置（认证 / 限流 / 大小限制 / R9-6 worker 池）。
 pub struct HttpConfig {
     pub auth: AuthConfig,
     pub rate_limit: RateLimitConfig,
     pub body_size: BodySizeLimit,
+    /// R9-6 P2：worker 线程数（默认 4；构造期不信任调用方，用 `workers.max(1)`）。
+    pub workers: usize,
+    /// R9-6 P2：有界连接队列容量（`0` = auto `workers * 256`；正数 = 固定容量）。
+    pub request_queue: usize,
 }
 
 impl Default for HttpConfig {
@@ -1040,6 +1063,8 @@ impl Default for HttpConfig {
                 retry_after: 60,
             },
             body_size: BodySizeLimit::default(),
+            workers: DEFAULT_HTTP_WORKERS,
+            request_queue: 0,
         }
     }
 }
@@ -1064,7 +1089,7 @@ pub fn handle(req: HttpRequest, cfg: &HttpConfig, ctx: &AppContext) -> HttpRespo
 }
 
 /// 便捷构造：单一 admin token + 默认配置 + 空后端 + 注入时钟。
-pub fn test_context(clock: Rc<dyn Clock>) -> AppContext {
+pub fn test_context(clock: Arc<dyn Clock>) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(FlatVectorRetrievalBackend::empty(512)),

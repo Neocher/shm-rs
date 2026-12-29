@@ -3,7 +3,6 @@
 //! hermetic：FixedClock + 捕获/同步 spawner；不读 `$HOME`、不写 `data/`、不联网。
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
@@ -36,7 +35,7 @@ fn post(path: &str, body: &str) -> HttpRequest {
         .json(body)
 }
 
-fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared, store: Box<dyn StoreBackend>) -> AppContext {
+fn make_ctx(clock: Arc<dyn Clock>, dream: DreamShared, store: Box<dyn StoreBackend>) -> AppContext {
     AppContext {
         store,
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -57,8 +56,8 @@ fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared, store: Box<dyn StoreBacken
     }
 }
 
-fn fixed_clock(t: u64) -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(t))
+fn fixed_clock(t: u64) -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(t))
 }
 
 /// 捕获 spawner：把派发的 job 存起来不执行（确定性「非阻塞」证明，零 sleep/零真线程）。

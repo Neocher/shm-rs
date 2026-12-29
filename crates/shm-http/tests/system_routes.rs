@@ -2,9 +2,7 @@
 //!
 //! hermetic：dev_mode 跳过鉴权与限流，直接经 `shm_http::handle`；fake `StoreBackend` 注入数据。
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use shm_http::{
@@ -22,10 +20,10 @@ struct FakeStore {
     patterns: Option<Vec<ProceduralPattern>>,
     concepts: Option<Vec<Concept>>,
     communities: Option<Vec<CommunityNode>>,
-    last_limit: Cell<Option<usize>>,
-    last_session_id: RefCell<String>,
-    last_min_confidence: Cell<Option<f64>>,
-    last_level: RefCell<Option<Option<String>>>,
+    last_limit: Mutex<Option<usize>>,
+    last_session_id: Mutex<String>,
+    last_min_confidence: Mutex<Option<f64>>,
+    last_level: Mutex<Option<Option<String>>>,
 }
 
 impl StoreBackend for FakeStore {
@@ -34,18 +32,18 @@ impl StoreBackend for FakeStore {
     }
 
     fn get_session_memories(&self, session_id: &str, limit: usize) -> Option<Vec<SessionMemory>> {
-        *self.last_session_id.borrow_mut() = session_id.to_string();
-        self.last_limit.set(Some(limit));
+        *self.last_session_id.lock().unwrap() = session_id.to_string();
+        *self.last_limit.lock().unwrap() = Some(limit);
         self.memories.clone()
     }
 
     fn get_procedural_patterns(&self, min_confidence: f64) -> Option<Vec<ProceduralPattern>> {
-        self.last_min_confidence.set(Some(min_confidence));
+        *self.last_min_confidence.lock().unwrap() = Some(min_confidence);
         self.patterns.clone()
     }
 
     fn get_concepts(&self, level: Option<&str>) -> Option<Vec<Concept>> {
-        *self.last_level.borrow_mut() = Some(level.map(str::to_string));
+        *self.last_level.lock().unwrap() = Some(level.map(str::to_string));
         self.concepts.clone()
     }
 
@@ -71,7 +69,7 @@ fn default_rl() -> RateLimitConfig {
 }
 
 fn ctx_with(store: Box<dyn StoreBackend>, evidence: Option<EvidenceStats>) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     AppContext {
         store,
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -202,8 +200,8 @@ fn session_memories_limit_validation_and_passthrough() {
         ]),
         ..Default::default()
     };
-    let shared = Rc::new(store);
-    struct Share(Rc<FakeStore>);
+    let shared = Arc::new(store);
+    struct Share(Arc<FakeStore>);
     impl StoreBackend for Share {
         fn node_exists(&self, _id: &str) -> bool {
             false
@@ -219,8 +217,8 @@ fn session_memories_limit_validation_and_passthrough() {
     let ctx = ctx_with(Box::new(Share(shared.clone())), None);
     let resp = get(&ctx, "/sessions/s-1/memories");
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(shared.last_limit.get(), Some(50));
-    assert_eq!(shared.last_session_id.borrow().as_str(), "s-1");
+    assert_eq!(*shared.last_limit.lock().unwrap(), Some(50));
+    assert_eq!(shared.last_session_id.lock().unwrap().as_str(), "s-1");
     assert_eq!(body(&resp)["total"], 3);
 
     // ?limit=1：原样传给 store（收到 1），store 多返时 handler 截断，total == 1
@@ -229,7 +227,7 @@ fn session_memories_limit_validation_and_passthrough() {
         HttpRequest::new("GET", "/sessions/s-1/memories").with_query("limit", "1"),
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(shared.last_limit.get(), Some(1));
+    assert_eq!(*shared.last_limit.lock().unwrap(), Some(1));
     let v = body(&resp);
     assert_eq!(v["total"], 1);
     assert_eq!(v["memories"].as_array().unwrap().len(), 1);
@@ -240,7 +238,7 @@ fn session_memories_limit_validation_and_passthrough() {
         HttpRequest::new("GET", "/sessions/s-1/memories").with_query("limit", "7"),
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(shared.last_limit.get(), Some(7));
+    assert_eq!(*shared.last_limit.lock().unwrap(), Some(7));
 }
 
 // ------------------------------------------------------------------ #4–#6 evidence stats
@@ -375,8 +373,8 @@ fn procedural_patterns_validation_and_min_confidence_passthrough() {
         ]),
         ..Default::default()
     };
-    let shared = Rc::new(store);
-    struct Share(Rc<FakeStore>);
+    let shared = Arc::new(store);
+    struct Share(Arc<FakeStore>);
     impl StoreBackend for Share {
         fn node_exists(&self, _id: &str) -> bool {
             false
@@ -389,7 +387,7 @@ fn procedural_patterns_validation_and_min_confidence_passthrough() {
 
     let resp = get(&ctx, "/procedural/patterns");
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(shared.last_min_confidence.get(), Some(0.3));
+    assert_eq!(*shared.last_min_confidence.lock().unwrap(), Some(0.3));
     let v = body(&resp);
     assert_eq!(v["total"], 2);
     assert_eq!(v["patterns"].as_array().unwrap().len(), 2);
@@ -402,7 +400,7 @@ fn procedural_patterns_validation_and_min_confidence_passthrough() {
         HttpRequest::new("GET", "/procedural/patterns").with_query("min_confidence", "0.5"),
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(shared.last_min_confidence.get(), Some(0.5));
+    assert_eq!(*shared.last_min_confidence.lock().unwrap(), Some(0.5));
     assert_eq!(body(&resp)["total"], 2);
 
     let resp = call(
@@ -411,7 +409,7 @@ fn procedural_patterns_validation_and_min_confidence_passthrough() {
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
-        shared.last_min_confidence.get(),
+        *shared.last_min_confidence.lock().unwrap(),
         Some(0.3),
         "0.0 must fall back to default 0.3 (P7)"
     );
@@ -437,8 +435,8 @@ fn conceptual_concepts_passes_level_and_serializes() {
         }]),
         ..Default::default()
     };
-    let shared = Rc::new(store);
-    struct Share(Rc<FakeStore>);
+    let shared = Arc::new(store);
+    struct Share(Arc<FakeStore>);
     impl StoreBackend for Share {
         fn node_exists(&self, _id: &str) -> bool {
             false
@@ -455,7 +453,7 @@ fn conceptual_concepts_passes_level_and_serializes() {
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
-        shared.last_level.borrow().clone(),
+        shared.last_level.lock().unwrap().clone(),
         Some(Some("theory".to_string()))
     );
     let v = body(&resp);
@@ -466,7 +464,7 @@ fn conceptual_concepts_passes_level_and_serializes() {
 
     let resp = get(&ctx, "/conceptual/concepts");
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(shared.last_level.borrow().clone(), Some(None));
+    assert_eq!(shared.last_level.lock().unwrap().clone(), Some(None));
 }
 
 #[test]

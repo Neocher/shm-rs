@@ -3,7 +3,7 @@
 //! 纯函数 + 固定候选 + ManualClock（无真实 sleep）。每条断言都对「错权重/错归一/错排序/
 //! 错截断/错降级」可证伪（不恒真、不自比）。
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use shm_retrieval::{
     BOOST_ENTITY, Candidate, CandidateSource, ExpansionCandidate, ExpansionChannel,
@@ -39,7 +39,7 @@ impl CandidateSource for FixedSource {
 
 /// 取候选时推进时钟的来源（模拟慢通道耗尽预算）。
 struct AdvancingSource {
-    clock: Rc<ManualClock>,
+    clock: Arc<ManualClock>,
     advance_to: f64,
     vector: Vec<Candidate>,
 }
@@ -222,9 +222,9 @@ fn expansion_truncates_to_max_append_and_bounded_by_seed() {
 // ── #5 预算耗尽 → degraded=true + 跳过后续阶段 ──────────────────────────────
 #[test]
 fn budget_exhausted_skips_rerank_and_expansion() {
-    let clock = Rc::new(ManualClock::new(0.0));
+    let clock = Arc::new(ManualClock::new(0.0));
     let src = AdvancingSource {
-        clock: Rc::clone(&clock),
+        clock: Arc::clone(&clock),
         advance_to: 3.0,
         vector: vec![cand("n1", 1.0)],
     };
@@ -257,9 +257,9 @@ fn budget_exhausted_skips_rerank_and_expansion() {
 // ── #6 budget_s<=0 → 守卫关闭，全阶段执行、degraded=false ────────────────────
 #[test]
 fn budget_guard_off_runs_all_stages() {
-    let clock = Rc::new(ManualClock::new(0.0));
+    let clock = Arc::new(ManualClock::new(0.0));
     let src = AdvancingSource {
-        clock: Rc::clone(&clock),
+        clock: Arc::clone(&clock),
         advance_to: 100.0,
         vector: vec![cand("n1", 1.0)],
     };

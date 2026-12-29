@@ -15,9 +15,7 @@
 //!
 //! hermetic：纯内存 fake backend / fake Store；不起 socket、不碰 DB 文件。
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -50,8 +48,8 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn clock() -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(0))
+fn clock() -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(0))
 }
 
 fn make_ctx(store: Box<dyn StoreBackend>) -> AppContext {
@@ -79,7 +77,7 @@ fn json_body(resp: &HttpResponse) -> Value {
 /// fake `StoreBackend`：返回注入的 relations / neighbors；记录最近一次收到的 `predicates`
 /// （验证 handler 的 predicates 解析）；`get_rel_neighbors` 按 predicates 过滤（镜像真实后端语义）。
 /// 最近一次 `get_rel_neighbors` 收到的 `predicates`（`None` = 尚未调用；`Some(None)` = 不过滤）。
-type SeenPredicates = Rc<RefCell<Option<Option<Vec<String>>>>>;
+type SeenPredicates = Arc<Mutex<Option<Option<Vec<String>>>>>;
 
 struct FakeBackend {
     relations: Option<EntityRelations>,
@@ -92,7 +90,7 @@ impl FakeBackend {
         relations: Option<EntityRelations>,
         neighbors: Option<Vec<RelNeighbor>>,
     ) -> (Self, SeenPredicates) {
-        let seen = Rc::new(RefCell::new(None));
+        let seen = Arc::new(Mutex::new(None));
         (
             Self {
                 relations,
@@ -118,7 +116,7 @@ impl StoreBackend for FakeBackend {
         _id: &str,
         predicates: Option<Vec<String>>,
     ) -> Option<Vec<RelNeighbor>> {
-        *self.seen_predicates.borrow_mut() = Some(predicates.clone());
+        *self.seen_predicates.lock().unwrap() = Some(predicates.clone());
         let all = self.neighbors.as_ref()?;
         let out: Vec<RelNeighbor> = all
             .iter()
@@ -271,7 +269,7 @@ fn predicates_are_trimmed_and_filter() {
     assert_eq!(resp.status, 200, "{}", resp.body);
     // 解析结果：trim 后 ["a","b"]（"a, b" 的空格不得残留）。
     assert_eq!(
-        *seen.borrow(),
+        *seen.lock().unwrap(),
         Some(Some(vec!["a".to_string(), "b".to_string()])),
         "predicates 解析必须是 trim 后的 [\"a\",\"b\"]"
     );
@@ -298,7 +296,7 @@ fn empty_or_missing_predicates_means_no_filter() {
         &ctx,
     );
     assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(*seen.borrow(), Some(None), "缺 predicates → None");
+    assert_eq!(*seen.lock().unwrap(), Some(None), "缺 predicates → None");
     assert_eq!(
         json_body(&resp)["neighbors"].as_array().unwrap().len(),
         4,
@@ -313,7 +311,7 @@ fn empty_or_missing_predicates_means_no_filter() {
     let resp = handle(req, &cfg, &ctx);
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
-        *seen.borrow(),
+        *seen.lock().unwrap(),
         Some(None),
         "predicates=\"\" → None（不过滤）"
     );
@@ -336,7 +334,7 @@ fn trailing_comma_yields_empty_literal_and_matches_only_a() {
     assert_eq!(resp.status, 200, "{}", resp.body);
     // `"a,"` → ["a",""]（空串惰性：因 pred 永非空，不会匹配到任何邻居）。
     assert_eq!(
-        *seen.borrow(),
+        *seen.lock().unwrap(),
         Some(Some(vec!["a".to_string(), String::new()])),
         "predicates=\"a,\" 解析必须是 [\"a\",\"\"]"
     );

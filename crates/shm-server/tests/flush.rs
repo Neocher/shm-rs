@@ -4,7 +4,7 @@
 //! tmp 目录（硬拒生产路径）、DB open/close 经全局 Mutex 串行化。
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -134,7 +134,7 @@ fn all_keep_cfg() -> FlushSchedulerConfig {
 }
 
 fn make_ctx(writer: Box<dyn shm_http::WriterBackend>) -> AppContext {
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(1000));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1000));
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -392,7 +392,7 @@ fn t_f5_on_write_called_once_per_successful_upsert() {
     );
 
     // 失败（store 关闭 → 503）→ 不回调。
-    store_handle.borrow_mut().close().expect("close");
+    store_handle.as_ref().clone().close().expect("close");
     let resp = handle(
         post("/memories/episodes", r#"{"content":"fail"}"#),
         &cfg,

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -182,7 +182,7 @@ fn e4_missing_or_bad_file_is_disabled_not_panic() {
     );
 
     // handler：evidence None → 200 disabled（既有语义）
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     let ctx = test_context(clock);
     let resp = handle(get("/evidence/stats"), &admin_cfg(), &ctx);
     assert_eq!(resp.status, 200, "{}", resp.body);
@@ -200,7 +200,7 @@ fn evidence_stats_handler_with_loaded_file() {
     let dir = fresh_dir("handler");
     let path = write_evidence(&dir, &sample_evidence());
     let stats = EvidenceFile::new(&path).load_stats().expect("load");
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     let mut ctx: AppContext = test_context(clock);
     ctx.evidence = Some(stats);
 
@@ -231,7 +231,7 @@ fn evidence_empty_file_yields_empty_stats_shape() {
     assert_eq!(stats.total_records, 0);
     assert!(stats.top_evidence.is_empty());
 
-    let clock: Rc<dyn Clock> = Rc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
     let mut ctx = test_context(clock);
     ctx.evidence = Some(stats);
     let resp = handle(get("/evidence/stats"), &admin_cfg(), &ctx);

@@ -3,7 +3,6 @@
 //! hermetic：`FixedClock` 驱动、无真 sleep、不读 `$HOME`、不写 `data/`、不联网。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -24,7 +23,7 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared) -> AppContext {
+fn make_ctx(clock: Arc<dyn Clock>, dream: DreamShared) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -46,8 +45,8 @@ fn make_ctx(clock: Rc<dyn Clock>, dream: DreamShared) -> AppContext {
     }
 }
 
-fn clock_at(t: u64) -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(t))
+fn clock_at(t: u64) -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(t))
 }
 
 fn authed(method: &str, path: &str) -> HttpRequest {

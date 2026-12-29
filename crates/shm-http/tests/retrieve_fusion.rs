@@ -3,7 +3,6 @@
 //! hermetic：不起 server、不 bind 端口；注入 `FixedCandidateSource` + `ManualClock` 直调
 //! `handle()`。断言全部可证伪（错权重/错归一/错排序/错校验/未降级 → 必挂）。
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -25,8 +24,8 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn default_clock() -> Rc<dyn Clock> {
-    Rc::new(FixedClock::new(0))
+fn default_clock() -> Arc<dyn Clock> {
+    Arc::new(FixedClock::new(0))
 }
 
 fn default_rl() -> RateLimitConfig {
@@ -93,7 +92,7 @@ fn three_channel_source() -> FixedCandidateSource {
 }
 
 fn fusion_backend(src: Box<dyn CandidateSource>) -> FusionRetrievalBackend {
-    let clock: Rc<dyn BudgetClock> = Rc::new(ManualClock::new(0.0));
+    let clock: Arc<dyn BudgetClock> = Arc::new(ManualClock::new(0.0));
     FusionRetrievalBackend::new(src, clock)
 }
 
@@ -113,7 +112,7 @@ impl Reranker for ExtremeReranker {
 
 /// 慢候选源：取 vector 候选时把 ManualClock 推进到 5.0（≥ 3.0 预算）。
 struct SlowSource {
-    clock: Rc<ManualClock>,
+    clock: Arc<ManualClock>,
     vector: Vec<Candidate>,
 }
 
@@ -289,10 +288,10 @@ fn invalid_field_types_422() {
 #[test]
 fn budget_exhausted_returns_200_degraded_partial() {
     let cfg = admin_cfg();
-    let clock = Rc::new(ManualClock::new(0.0));
-    let bclock: Rc<dyn BudgetClock> = clock.clone();
+    let clock = Arc::new(ManualClock::new(0.0));
+    let bclock: Arc<dyn BudgetClock> = clock.clone();
     let src = SlowSource {
-        clock: Rc::clone(&clock),
+        clock: Arc::clone(&clock),
         vector: vec![cand("a", 0.8), cand("b", 0.4)],
     };
     let backend =

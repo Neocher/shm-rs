@@ -11,8 +11,8 @@
 //! （`catch_unwind` + 停旗 tick，镜像 `scheduler.rs`）。`stop_and_join` 后不再触碰 store，
 //! 保证退出钩子 `flush_close` 的 flush+close 恰一次且不与后台线程并发。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -182,11 +182,26 @@ fn sleep_interruptible(stop: &AtomicBool, tick: Duration) {
 /// 任意 panic 由 `catch_unwind(AssertUnwindSafe(..))` 接住 → `eprintln` 留痕 → 继续下一 tick
 /// （线程不退出）。`last_flush` 初始 = 线程启动时刻的 `now_fn()`。
 pub fn spawn_flush_scheduler(
+    store: OverGraphStore,
+    counters: FlushCounters,
+    cfg: FlushSchedulerConfig,
+    tick: Duration,
+    now_fn: NowFn,
+) -> FlushHandle {
+    spawn_flush_scheduler_with_gate(store, counters, cfg, tick, now_fn, None)
+}
+
+/// 启动后台 flush 线程（R9-6 P4：注入写单通道门）。
+///
+/// `write_gate: Some(gate)` 时每次 `store.flush()` 前后取写门（与 worker 写、dream persist
+/// 互斥；修正 7：R9-1 quiet flush 与 flush 线程持写门）；`None` = 不加锁（既有行为零回归）。
+pub fn spawn_flush_scheduler_with_gate(
     mut store: OverGraphStore,
     counters: FlushCounters,
     cfg: FlushSchedulerConfig,
     tick: Duration,
     now_fn: NowFn,
+    write_gate: Option<Arc<Mutex<()>>>,
 ) -> FlushHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
@@ -196,6 +211,9 @@ pub fn spawn_flush_scheduler(
             let now = now_fn();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 flush_tick(&cfg, &counters, &mut last_flush, now, &mut || {
+                    let _guard = write_gate
+                        .as_ref()
+                        .map(|gate| gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
                     store.flush().map(|_| ()).map_err(|e| e.to_string())
                 });
             }));

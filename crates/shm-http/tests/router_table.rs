@@ -3,7 +3,6 @@
 //! hermetic：直接打 `shm_http::handle` / `router::match_route`，不 bind 端口、不读 `$HOME`。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use shm_http::router::{ROUTES, RouteTarget, match_route};
@@ -23,7 +22,7 @@ fn default_rl() -> RateLimitConfig {
     }
 }
 
-fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
+fn make_ctx(clock: Arc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -37,7 +36,7 @@ fn make_ctx(clock: Rc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
     }
 }
 
-fn ctx_with_known(clock: Rc<dyn Clock>, known: &[&str]) -> AppContext {
+fn ctx_with_known(clock: Arc<dyn Clock>, known: &[&str]) -> AppContext {
     let mut store = InMemoryStoreBackend::default();
     for id in known {
         store.known.insert((*id).to_string());
@@ -73,7 +72,7 @@ impl StoreBackend for AuditFakeStore {
     }
 }
 
-fn ctx_with_audit(clock: Rc<dyn Clock>) -> AppContext {
+fn ctx_with_audit(clock: Arc<dyn Clock>) -> AppContext {
     AppContext {
         store: Box::new(AuditFakeStore),
         retrieval: Box::new(InMemoryRetrievalBackend),
@@ -119,8 +118,8 @@ fn post(path: &str, body: &str) -> HttpRequest {
 #[test]
 fn oversized_content_length_413_before_auth() {
     let (_c, clock) = {
-        let c = Rc::new(FixedClock::new(0));
-        let d: Rc<dyn Clock> = c.clone();
+        let c = Arc::new(FixedClock::new(0));
+        let d: Arc<dyn Clock> = c.clone();
         (c, d)
     };
     let cfg = admin_cfg();
@@ -151,8 +150,8 @@ fn oversized_content_length_413_before_auth() {
 
 #[test]
 fn missing_token_401_before_router() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
 
@@ -176,8 +175,8 @@ fn missing_token_401_before_router() {
 
 #[test]
 fn skip_paths_reach_handler_without_token() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = HttpConfig::default();
     let ctx = make_ctx(clock, default_rl());
 
@@ -214,8 +213,8 @@ fn skip_paths_reach_handler_without_token() {
 
 #[test]
 fn dev_mode_skips_auth_and_rate_limit() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let mut cfg = HttpConfig::default();
     cfg.auth.dev_mode = true;
     cfg.rate_limit = RateLimitConfig {
@@ -252,8 +251,8 @@ fn dev_mode_skips_auth_and_rate_limit() {
 
 #[test]
 fn dev_mode_false_returns_401_without_token() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = HttpConfig::default();
     assert!(!cfg.auth.dev_mode, "default dev_mode must be false");
     let ctx = make_ctx(clock, default_rl());
@@ -267,8 +266,8 @@ fn dev_mode_false_returns_401_without_token() {
 
 #[test]
 fn readonly_token_write_403_insufficient_scope() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = readonly_cfg();
     let ctx = make_ctx(clock, default_rl());
 
@@ -293,8 +292,8 @@ fn readonly_token_write_403_insufficient_scope() {
 
 #[test]
 fn readonly_token_get_is_allowed() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = readonly_cfg();
     let ctx = make_ctx(clock, default_rl());
 
@@ -333,8 +332,8 @@ fn readonly_token_get_is_allowed() {
 
 #[test]
 fn rate_limit_429_retry_after_and_window_recovery() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let rl = RateLimitConfig {
         window: 60,
@@ -555,8 +554,8 @@ fn all_routes_are_implemented_no_placeholder_variant() {
     );
 
     // 原 4 条占位样本现在都可直达 handler（默认 store → 503，非 501/404）
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
     for path in [
@@ -579,8 +578,8 @@ fn all_routes_are_implemented_no_placeholder_variant() {
 
 #[test]
 fn r7_routes_are_dispatched_not_placeholder() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
 
@@ -722,8 +721,8 @@ fn r7_routes_are_dispatched_not_placeholder() {
 
 #[test]
 fn unknown_routes_return_404() {
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
 
@@ -777,8 +776,8 @@ fn param_routes_match_and_capture() {
     );
 
     // 端到端：参数确实传进 handler（store 里预置已知 id → 200 + 回显捕获值）
-    let c = Rc::new(FixedClock::new(0));
-    let clock: Rc<dyn Clock> = c.clone();
+    let c = Arc::new(FixedClock::new(0));
+    let clock: Arc<dyn Clock> = c.clone();
     let cfg = admin_cfg();
     let ctx = ctx_with_known(clock, &["ep-42", "node-9"]);
 
@@ -822,7 +821,7 @@ fn param_routes_match_and_capture() {
     );
 
     // fake store 支持 audit → 200 含 node_id（回显捕获参数）
-    let clock2: Rc<dyn Clock> = c.clone();
+    let clock2: Arc<dyn Clock> = c.clone();
     let ctx = ctx_with_audit(clock2);
     let resp = handle(
         HttpRequest::new("GET", "/memories/audit/node-9").header("Authorization", "Bearer secret"),

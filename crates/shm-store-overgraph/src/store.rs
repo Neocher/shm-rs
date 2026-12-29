@@ -11,7 +11,7 @@ use overgraph::{
     NeighborOptions, NodeKeyQuery, PageRequest, VectorHit,
 };
 use shm_store::query::{EdgeRef, NodeRef, PropValue, Props, Query, QueryResult, ReturnExpr};
-use shm_store::{NodeLabel, Store, StoreError, StoreStats};
+use shm_store::{EdgeLabel, NodeLabel, Store, StoreError, StoreStats};
 
 use crate::dense::{
     DENSE_DIM, DENSE_EF_SEARCH, build_vector_search_request, map_hits_batched,
@@ -141,7 +141,7 @@ impl OverGraphStore {
 
     /// 强制 memtable → 新 segment（段数 +1，返回新段）。透传 `DatabaseEngine::flush`。
     pub fn flush(&mut self) -> Result<Option<overgraph::SegmentInfo>, StoreError> {
-        self.db()?.flush().map_err(to_store_error)
+        self.flush_shared()
     }
 
     /// fsync（WAL/segment 落盘，不新建段）。透传 `DatabaseEngine::sync`。
@@ -171,10 +171,7 @@ impl OverGraphStore {
             Some(l) if !l.is_empty() => l.to_vec(),
             _ => vec![NodeLabel::EpisodeNode],
         };
-        let req = build_vector_search_request(query, k, Some(&labels), DENSE_EF_SEARCH)
-            .map_err(|e| StoreError::Other(e.to_string()))?;
-        let hits = self.db()?.vector_search(&req).map_err(to_store_error)?;
-        self.map_hits(hits)
+        self.vector_search(query, k, Some(&labels))
     }
 
     /// 批量读调用计数（R9-2，P1）：`map_hits` / `get_nodes_batch` 实际发出批量读时 +1。
@@ -294,6 +291,215 @@ impl OverGraphStore {
         ))
     }
 
+    /// 读单节点（`Query::GetNode` 的无锁 `&self` helper；R9-6 修正 1）。
+    ///
+    /// 返回 `(key, props)`（`key` 取引擎记录）；不存在 → `Ok(None)`；已关闭/读错 → `Err`。
+    pub fn get_node(
+        &self,
+        label: NodeLabel,
+        key: &str,
+    ) -> Result<Option<(String, Props)>, StoreError> {
+        let db = self.db()?;
+        match db
+            .get_node_by_key(label.as_str(), key)
+            .map_err(to_store_error)?
+        {
+            Some(node) => Ok(Some((node.key.clone(), props_from_overgraph(&node.props)))),
+            None => Ok(None),
+        }
+    }
+
+    /// 写单节点（`Query::UpsertNode` 的无锁 `&self` helper；R9-6 修正 1）。
+    ///
+    /// P2 硬要求：写入前校验维度 == 512 且全部分量有限，不满足显式 Err（不静默丢弃/截断）。
+    pub fn upsert_node(
+        &self,
+        label: NodeLabel,
+        key: &str,
+        props: &Props,
+        dense_vector: Option<&[f32]>,
+    ) -> Result<(), StoreError> {
+        if let Some(vec) = dense_vector {
+            validate_dense_vector(vec).map_err(|e| StoreError::Other(e.to_string()))?;
+        }
+        let opts = overgraph::UpsertNodeOptions {
+            props: props_to_overgraph(props),
+            dense_vector: dense_vector.map(|v| v.to_vec()),
+            ..Default::default()
+        };
+        self.db()?
+            .upsert_node(label.as_str(), key, opts)
+            .map_err(to_store_error)?;
+        Ok(())
+    }
+
+    /// 删节点（`Query::DeleteNode` 的无锁 `&self` helper；DETACH：先删关联边再删节点）。
+    ///
+    /// 不存在 → no-op（对齐 Python DETACH DELETE 不报错，不返回 404）。
+    pub fn delete_node(&self, label: NodeLabel, key: &str) -> Result<(), StoreError> {
+        let db = self.db()?;
+        match db
+            .get_node_by_key(label.as_str(), key)
+            .map_err(to_store_error)?
+        {
+            Some(node) => {
+                db.delete_node(node.id).map_err(to_store_error)?;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// 写边（`Query::UpsertEdge` 的无锁 `&self` helper；存在则 no-op，对齐 Python `_ensure_edge`）。
+    pub fn upsert_edge(
+        &self,
+        from: &NodeRef,
+        to: &NodeRef,
+        label: &EdgeLabel,
+        props: &Props,
+    ) -> Result<(), StoreError> {
+        let db = self.db()?;
+        let from_id = resolve_node_id(db, from)?;
+        let to_id = resolve_node_id(db, to)?;
+        let label_str = label.as_str();
+        // P5：对齐 Python `_ensure_edge`——存在则 no-op（不更新 props、不重复创建）。
+        if db
+            .get_edge_by_triple(from_id, to_id, &label_str)
+            .map_err(to_store_error)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let opts = overgraph::UpsertEdgeOptions {
+            props: props_to_overgraph(props),
+            ..Default::default()
+        };
+        db.upsert_edge(from_id, to_id, &label_str, opts)
+            .map_err(to_store_error)?;
+        Ok(())
+    }
+
+    /// 读出边（`Query::GetEdges` 的无锁 `&self` helper；R9-6 修正 1）。
+    pub fn edges(
+        &self,
+        node: &NodeRef,
+        label: Option<EdgeLabel>,
+    ) -> Result<Vec<EdgeRef>, StoreError> {
+        let db = self.db()?;
+        let node_id = resolve_node_id(db, node)?;
+        let filter = label.as_ref().map(|l| vec![l.as_str()]);
+        let opts = NeighborOptions {
+            direction: Direction::Outgoing,
+            edge_label_filter: filter,
+            ..Default::default()
+        };
+        let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
+        let mut edges = Vec::with_capacity(entries.len());
+        for entry in entries {
+            // 读侧 label 无法解析 → UnknownLabel（不静默丢）。
+            let edge_label = edge_label(&entry.label)?;
+            let to_view = db
+                .get_node(entry.node_id)
+                .map_err(to_store_error)?
+                .ok_or_else(|| StoreError::NotFound(format!("neighbor node {}", entry.node_id)))?;
+            let to_label = node_label(to_view.labels.first().map(String::as_str).unwrap_or(""))?;
+            let edge = db
+                .get_edge(entry.edge_id)
+                .map_err(to_store_error)?
+                .ok_or_else(|| StoreError::NotFound(format!("edge {}", entry.edge_id)))?;
+            edges.push(EdgeRef {
+                from: node.clone(),
+                to: NodeRef {
+                    label: to_label,
+                    key: to_view.key,
+                },
+                label: edge_label,
+                props: props_from_overgraph(&edge.props),
+            });
+        }
+        Ok(edges)
+    }
+
+    /// 读入边（`Query::IncomingEdges` 的无锁 `&self` helper；`Direction::Incoming` + `LIMIT 200`）。
+    pub fn incoming_edges(
+        &self,
+        node: &NodeRef,
+        label: Option<EdgeLabel>,
+    ) -> Result<Vec<EdgeRef>, StoreError> {
+        let db = self.db()?;
+        let node_id = resolve_node_id(db, node)?;
+        let filter = label.as_ref().map(|l| vec![l.as_str()]);
+        let opts = NeighborOptions {
+            direction: Direction::Incoming,
+            edge_label_filter: filter,
+            // 对齐 Python 入边 GQL `LIMIT 200`（design §1.1 / 硬要求 #2）。
+            limit: Some(200),
+            ..Default::default()
+        };
+        let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
+        let mut edges = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let edge_label = edge_label(&entry.label)?;
+            let from_view = db
+                .get_node(entry.node_id)
+                .map_err(to_store_error)?
+                .ok_or_else(|| StoreError::NotFound(format!("neighbor node {}", entry.node_id)))?;
+            let from_label =
+                node_label(from_view.labels.first().map(String::as_str).unwrap_or(""))?;
+            let edge = db
+                .get_edge(entry.edge_id)
+                .map_err(to_store_error)?
+                .ok_or_else(|| StoreError::NotFound(format!("edge {}", entry.edge_id)))?;
+            edges.push(EdgeRef {
+                from: NodeRef {
+                    label: from_label,
+                    key: from_view.key,
+                },
+                to: node.clone(),
+                label: edge_label,
+                props: props_from_overgraph(&edge.props),
+            });
+        }
+        Ok(edges)
+    }
+
+    /// 节点计数（`Query::CountNodes` 的无锁 `&self` helper）。
+    ///
+    /// `Some(label)` → 精确 per-label 计数；`None` → 近似 live 计数
+    /// （D1：memtable+segments−tombstones，≠ per-label 求和）。
+    pub fn count_nodes(&self, label: Option<NodeLabel>) -> Result<usize, StoreError> {
+        let db = self.db()?;
+        match label {
+            Some(l) => Ok(db
+                .count_nodes_by_labels(l.as_str())
+                .map_err(to_store_error)? as usize),
+            None => Ok(db.node_count().map_err(to_store_error)?),
+        }
+    }
+
+    /// 一次向量查询（`Query::VectorSearch` 的无锁 `&self` helper；`label_filter` 透传）。
+    ///
+    /// P6/D6：`index` 忽略（OverGraph 单 DB 级 dense 索引，无命名索引）；dense_query 直传。
+    /// D1：`ef_search` 对齐 Python 64（`DENSE_EF_SEARCH`），请求构造走共享 helper。
+    pub fn vector_search(
+        &self,
+        query: &[f32],
+        k: usize,
+        label_filter: Option<&[NodeLabel]>,
+    ) -> Result<Vec<(String, f32)>, StoreError> {
+        let req = build_vector_search_request(query, k, label_filter, DENSE_EF_SEARCH)
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        let hits = self.db()?.vector_search(&req).map_err(to_store_error)?;
+        self.map_hits(hits)
+    }
+
+    /// `flush` 的无锁 `&self` helper（R9-6 修正 1；`DatabaseEngine::flush(&self)`）。
+    ///
+    /// 保留 `&mut self` 的 [`Self::flush`] 并委托到这里（跨线程写门持有的共享句柄可调）。
+    pub fn flush_shared(&self) -> Result<Option<overgraph::SegmentInfo>, StoreError> {
+        self.db()?.flush().map_err(to_store_error)
+    }
+
     fn db(&self) -> Result<&DatabaseEngine, StoreError> {
         self.db
             .as_ref()
@@ -335,7 +541,6 @@ impl Store for OverGraphStore {
     }
 
     fn execute(&mut self, query: &Query) -> Result<QueryResult, StoreError> {
-        let db = self.db()?;
         match query {
             Query::UpsertNode {
                 label,
@@ -343,167 +548,44 @@ impl Store for OverGraphStore {
                 props,
                 dense_vector,
             } => {
-                // P2 硬要求：写入前校验维度 == 512 且全部分量有限，不满足显式 Err（不静默丢弃/截断）。
-                // 校验走共享 helper（`dense::validate_dense_vector`），与 `OverGraphVectorIndex::insert` 同一份。
-                if let Some(vec) = dense_vector {
-                    validate_dense_vector(vec).map_err(|e| StoreError::Other(e.to_string()))?;
-                }
-                let opts = overgraph::UpsertNodeOptions {
-                    props: props_to_overgraph(props),
-                    dense_vector: dense_vector.clone(),
-                    ..Default::default()
-                };
-                db.upsert_node(label.as_str(), key, opts)
-                    .map_err(to_store_error)?;
+                self.upsert_node(*label, key, props, dense_vector.as_deref())?;
                 Ok(QueryResult::Empty)
             }
-            Query::GetNode { label, key } => match db
-                .get_node_by_key(label.as_str(), key)
-                .map_err(to_store_error)?
-            {
-                Some(node) => Ok(QueryResult::Nodes(vec![(
+            Query::GetNode { label, key } => match self.get_node(*label, key)? {
+                Some((resolved_key, props)) => Ok(QueryResult::Nodes(vec![(
                     NodeRef {
                         label: *label,
-                        key: node.key.clone(),
+                        key: resolved_key,
                     },
-                    props_from_overgraph(&node.props),
+                    props,
                 )])),
                 None => Ok(QueryResult::Empty),
             },
             Query::DeleteNode { label, key } => {
-                // DETACH：overgraph `delete_node` 先删全部关联边再删节点（tombstone）。
-                // 不存在 → no-op（对齐 Python DETACH DELETE 不报错，不返回 404）。
-                match db
-                    .get_node_by_key(label.as_str(), key)
-                    .map_err(to_store_error)?
-                {
-                    Some(node) => {
-                        db.delete_node(node.id).map_err(to_store_error)?;
-                        Ok(QueryResult::Empty)
-                    }
-                    None => Ok(QueryResult::Empty),
-                }
+                self.delete_node(*label, key)?;
+                Ok(QueryResult::Empty)
             }
-            Query::CountNodes { label } => match label {
-                Some(l) => Ok(QueryResult::Count(
-                    db.count_nodes_by_labels(l.as_str())
-                        .map_err(to_store_error)? as usize,
-                )),
-                // D1：近似 live 计数（memtable+segments−tombstones），≠ per-label 求和。
-                None => Ok(QueryResult::Count(db.node_count().map_err(to_store_error)?)),
-            },
+            Query::CountNodes { label } => Ok(QueryResult::Count(self.count_nodes(*label)?)),
             Query::UpsertEdge {
                 from,
                 to,
                 label,
                 props,
             } => {
-                let from_id = resolve_node_id(db, from)?;
-                let to_id = resolve_node_id(db, to)?;
-                let label_str = label.as_str();
-                // P5：对齐 Python `_ensure_edge`——存在则 no-op（不更新 props、不重复创建）。
-                if db
-                    .get_edge_by_triple(from_id, to_id, &label_str)
-                    .map_err(to_store_error)?
-                    .is_some()
-                {
-                    return Ok(QueryResult::Empty);
-                }
-                let opts = overgraph::UpsertEdgeOptions {
-                    props: props_to_overgraph(props),
-                    ..Default::default()
-                };
-                db.upsert_edge(from_id, to_id, &label_str, opts)
-                    .map_err(to_store_error)?;
+                self.upsert_edge(from, to, label, props)?;
                 Ok(QueryResult::Empty)
             }
             Query::GetEdges { node, label } => {
-                let node_id = resolve_node_id(db, node)?;
-                let filter = label.as_ref().map(|l| vec![l.as_str()]);
-                let opts = NeighborOptions {
-                    direction: Direction::Outgoing,
-                    edge_label_filter: filter,
-                    ..Default::default()
-                };
-                let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
-                let mut edges = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    // 读侧 label 无法解析 → UnknownLabel（不静默丢）。
-                    let edge_label = edge_label(&entry.label)?;
-                    let to_view = db
-                        .get_node(entry.node_id)
-                        .map_err(to_store_error)?
-                        .ok_or_else(|| {
-                            StoreError::NotFound(format!("neighbor node {}", entry.node_id))
-                        })?;
-                    let to_label =
-                        node_label(to_view.labels.first().map(String::as_str).unwrap_or(""))?;
-                    let edge = db
-                        .get_edge(entry.edge_id)
-                        .map_err(to_store_error)?
-                        .ok_or_else(|| StoreError::NotFound(format!("edge {}", entry.edge_id)))?;
-                    edges.push(EdgeRef {
-                        from: node.clone(),
-                        to: NodeRef {
-                            label: to_label,
-                            key: to_view.key,
-                        },
-                        label: edge_label,
-                        props: props_from_overgraph(&edge.props),
-                    });
-                }
-                Ok(QueryResult::Edges(edges))
+                Ok(QueryResult::Edges(self.edges(node, label.clone())?))
             }
-            Query::IncomingEdges { node, label } => {
-                // R5-03（P2）：入边 = `Direction::Incoming`；`entry.node_id` 是入边**源**端点
-                // （指向被查节点的另一端）→ 映射 `EdgeRef.from`，`EdgeRef.to = node`（对齐 Python
-                // 入边 GQL `MATCH (n)-[r]->(e) WHERE e.id = $eid` 的 `dst_id = n.id`）。
-                let node_id = resolve_node_id(db, node)?;
-                let filter = label.as_ref().map(|l| vec![l.as_str()]);
-                let opts = NeighborOptions {
-                    direction: Direction::Incoming,
-                    edge_label_filter: filter,
-                    // 对齐 Python 入边 GQL `LIMIT 200`（design §1.1 / 硬要求 #2）。
-                    limit: Some(200),
-                    ..Default::default()
-                };
-                let entries = db.neighbors(node_id, &opts).map_err(to_store_error)?;
-                let mut edges = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let edge_label = edge_label(&entry.label)?;
-                    let from_view = db
-                        .get_node(entry.node_id)
-                        .map_err(to_store_error)?
-                        .ok_or_else(|| {
-                            StoreError::NotFound(format!("neighbor node {}", entry.node_id))
-                        })?;
-                    let from_label =
-                        node_label(from_view.labels.first().map(String::as_str).unwrap_or(""))?;
-                    let edge = db
-                        .get_edge(entry.edge_id)
-                        .map_err(to_store_error)?
-                        .ok_or_else(|| StoreError::NotFound(format!("edge {}", entry.edge_id)))?;
-                    edges.push(EdgeRef {
-                        from: NodeRef {
-                            label: from_label,
-                            key: from_view.key,
-                        },
-                        to: node.clone(),
-                        label: edge_label,
-                        props: props_from_overgraph(&edge.props),
-                    });
-                }
-                Ok(QueryResult::Edges(edges))
-            }
-            Query::VectorSearch { index: _, query, k } => {
-                // P6/D6：index 忽略（OverGraph 单 DB 级 dense 索引，无命名索引）；dense_query 直传。
-                // D1：ef_search 对齐 Python 64（`DENSE_EF_SEARCH`），请求构造走共享 helper。
-                let req = build_vector_search_request(query, *k, None, DENSE_EF_SEARCH)
-                    .map_err(|e| StoreError::Other(e.to_string()))?;
-                let hits = db.vector_search(&req).map_err(to_store_error)?;
-                Ok(QueryResult::VectorHits(self.map_hits(hits)?))
-            }
+            Query::IncomingEdges { node, label } => Ok(QueryResult::Edges(
+                self.incoming_edges(node, label.clone())?,
+            )),
+            Query::VectorSearch { index: _, query, k } => Ok(QueryResult::VectorHits(
+                self.vector_search(query, *k, None)?,
+            )),
             Query::BareReturn { exprs } => {
+                let db = self.db()?;
                 let mut rows: Vec<BTreeMap<String, PropValue>> = Vec::new();
                 for expr in exprs {
                     match expr {

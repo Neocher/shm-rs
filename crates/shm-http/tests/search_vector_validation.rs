@@ -4,7 +4,6 @@
 //! （`load_flat_index` + `load_fixed_embedder`），空索引 backend 用于契约回归。
 
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -30,9 +29,9 @@ fn admin_cfg() -> HttpConfig {
     cfg
 }
 
-fn default_clock() -> (Rc<FixedClock>, Rc<dyn Clock>) {
-    let c = Rc::new(FixedClock::new(0));
-    let d: Rc<dyn Clock> = c.clone();
+fn default_clock() -> (Arc<FixedClock>, Arc<dyn Clock>) {
+    let c = Arc::new(FixedClock::new(0));
+    let d: Arc<dyn Clock> = c.clone();
     (c, d)
 }
 
@@ -44,7 +43,7 @@ fn default_rl() -> RateLimitConfig {
     }
 }
 
-fn make_ctx(clock: Rc<dyn Clock>, backend: FlatVectorRetrievalBackend) -> AppContext {
+fn make_ctx(clock: Arc<dyn Clock>, backend: FlatVectorRetrievalBackend) -> AppContext {
     AppContext {
         store: Box::new(InMemoryStoreBackend::default()),
         retrieval: Box::new(backend),

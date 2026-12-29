@@ -3,13 +3,13 @@
 //! 断言 #1–#13（design §4 表）+ 补充：保留名/父类型/继承删除/回显形状（D5）/基线 11+7。
 //! hermetic：dev_mode 跳过鉴权与限流，直接经 `shm_http::handle` 打纯函数 handler。
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use shm_http::{AppContext, FixedClock, HttpConfig, HttpRequest, HttpResponse, handle};
 
 fn ctx() -> AppContext {
-    shm_http::test_context(Rc::new(FixedClock::new(0)))
+    shm_http::test_context(Arc::new(FixedClock::new(0)))
 }
 
 fn cfg() -> HttpConfig {

@@ -7,8 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shm_http::{
@@ -20,7 +19,7 @@ use shm_server::config::{
     Config, flush_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
     resolve_data_dir,
 };
-use shm_server::flush::{FlushCounters, spawn_flush_scheduler};
+use shm_server::flush::{FlushCounters, spawn_flush_scheduler_with_gate};
 use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
 use shm_server::{Server, signal};
 use shm_store_overgraph::OverGraphStore;
@@ -89,18 +88,21 @@ fn run() -> Result<(), String> {
         Arc::new(move || counters.record_write(now()))
     };
     let flush_store = store.clone();
+    // R9-6 P4：写单通道门（worker 写段 / flush 线程 / dream persist 三方互斥；单锁无嵌套）。
+    let write_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let writer = OverGraphWriterBackend::with_options(
         store,
         WriterOptions {
-            embed: Some(Rc::new(embed.clone())),
+            embed: Some(Arc::new(embed.clone())),
             on_write: Some(on_write),
             flush_after_batch: flush_cfg.flush_after_batch,
+            write_gate: Some(Arc::clone(&write_gate)),
             ..WriterOptions::default()
         },
     );
-    let shared_store = writer.store();
-    let store_backend = OverGraphStoreBackend::with_audit(Rc::clone(&shared_store), audit);
-    let retrieval = OverGraphRetrievalBackend::new(Rc::clone(&shared_store), Box::new(embed));
+    let mut shared_store = writer.store();
+    let store_backend = OverGraphStoreBackend::with_audit(Arc::clone(&shared_store), audit);
+    let retrieval = OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed));
 
     let server = Server::bind(&api.host, api.port)
         .map_err(|e| format!("bind {}:{} failed: {e}", api.host, api.port))?;
@@ -109,10 +111,31 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("local_addr failed: {e}"))?;
 
     signal::install();
+    // R9-6 P2：worker/队列配置校验日志（env 原值 → 合法域 1..=64 / 越界回退 4；queue 0=auto）。
+    if let Some(raw_workers) = env.get("SHM_API__WORKERS") {
+        let parsed = shm_server::config::parse_workers(Some(raw_workers.as_str()));
+        eprintln!(
+            "shm-server config: SHM_API__WORKERS={raw_workers:?} -> workers={parsed} \
+             (valid 1..=64; out-of-range/invalid falls back to 4)"
+        );
+    }
+    if let Some(raw_queue) = env.get("SHM_API__REQUEST_QUEUE") {
+        let parsed = shm_server::config::parse_request_queue(Some(raw_queue.as_str()));
+        eprintln!(
+            "shm-server config: SHM_API__REQUEST_QUEUE={raw_queue:?} -> request_queue={parsed} \
+             (0 = auto workers*256; positive = fixed capacity)"
+        );
+    }
     println!(
-        "shm-server listening on {addr} (log_level={}, cors_origins={})",
+        "shm-server listening on {addr} (log_level={}, cors_origins={}, workers={}, request_queue={})",
         api.log_level,
-        api.cors_origins.len()
+        api.cors_origins.len(),
+        api.workers,
+        if api.request_queue == 0 {
+            format!("auto({})", api.workers * 256)
+        } else {
+            api.request_queue.to_string()
+        }
     );
     // P5：三项覆盖参数只读记录、不实现（D2）。
     eprintln!(
@@ -133,12 +156,13 @@ fn run() -> Result<(), String> {
         .with_source(Arc::clone(&dream_source))
         .with_spawner(background.spawner());
     // R9-1：后台 flush 线程（共享 `store.clone()`；独立于 dream scheduler，互不共享状态）。
-    let flush_handle = spawn_flush_scheduler(
+    let flush_handle = spawn_flush_scheduler_with_gate(
         flush_store,
         flush_counters,
         flush_cfg,
         FLUSH_TICK,
         Arc::clone(&now_fn),
+        Some(write_gate),
     );
     let scheduler_handle = spawn_scheduler(
         shared.clone(),
@@ -151,7 +175,11 @@ fn run() -> Result<(), String> {
     );
 
     let env = process_env_with_dev_mode();
-    let http_cfg = shm_server::http::build_http_config(&env);
+    let mut http_cfg = shm_server::http::build_http_config(&env);
+    // R9-6 P2：worker/队列数取 `api.workers` / `api.request_queue`（YAML + `SHM_API__WORKERS`
+    // 等 env 覆盖后统一经 `api()` 校验：1..=64 越界回退 4；request_queue 0=auto）。
+    http_cfg.workers = api.workers;
+    http_cfg.request_queue = api.request_queue;
     let ctx = shm_server::http::build_context_with_sidecars(
         &http_cfg,
         Box::new(store_backend),
@@ -170,9 +198,21 @@ fn run() -> Result<(), String> {
     // 所有后台线程 join 后才 close，close 后无线程再触碰 store。
     let result = server.serve_with_context(http_cfg, ctx, None);
     shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
-        let mut s = shared_store.borrow_mut();
-        let _ = s.flush();
-        let _ = s.close();
+        // R9-6：store 为 `Arc<OverGraphStore>`；全部后台线程与 `AppContext` 已 drop，
+        // Arc 唯一引用 → `get_mut` 取原实例承担 `flush()/close()`（不靠克隆句柄 close，
+        // 与 `store.rs` 文档「克隆句柄不得调用 close()」一致）。兜底：若仍有他引用，
+        // 用克隆句柄 flush/close（共享同一 DatabaseEngine）。
+        match Arc::get_mut(&mut shared_store) {
+            Some(s) => {
+                let _ = s.flush();
+                let _ = s.close();
+            }
+            None => {
+                let mut s = (*shared_store).clone();
+                let _ = s.flush();
+                let _ = s.close();
+            }
+        }
     });
     result.map_err(|e| format!("serve failed: {e}"))
 }

@@ -6,7 +6,7 @@ use crate::fusion::FusedItem;
 pub const RERANK_INPUT_K: usize = 15;
 
 /// 可替换重排器（模型推理留 Python sidecar，Rust 只做结构）。
-pub trait Reranker {
+pub trait Reranker: Send + Sync {
     /// 输入 query + 候选，返回重打分后的候选（长度不变）。
     fn rerank(&self, query: &str, items: Vec<FusedItem>) -> Vec<FusedItem>;
 }
