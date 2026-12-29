@@ -113,3 +113,5 @@
 | W5 | `VectorSearch` 的 `label_filter`：Python 默认 `[EpisodeNode]`，`Query::VectorSearch` 无 label 字段 | 孔明拍板 A：Rust 侧经 `OverGraphStore::vector_search_dense` helper 显式传 `label_filter=[EpisodeNode]` |
 | W6 | 边 props 含 `None`：Python `_ensure_edge` 不剔 None（engine 存 None）、Rust `props_to_overgraph` 剔 Null | 写集边 props 不含 None 规避；Rust 侧行为以注释记录 |
 | W7 | 冻结 `Query` 无「按 label 边计数」变体（仅 `CountNodes`） | 边计数只比总数 `stats().edge_count`（Python 侧 sum(count_edges_by_label)） |
+| W8 | R9-1 去逐写 flush 后的读己写可见性（D1） | 实测 overgraph 0.18.2 `UpsertNode`（不 flush）后 `GetNode` / `get_nodes_by_label_paged` / `vector_search_dense` 立即可见：读己写窗口 = 0（design §5 原静态分析作废）；周期/quiet flush 仅用于持久化与 memtable 控制 |
+| W9 | R9-1 崩溃持久性（D2） | 真 `abort()` 写后立即崩溃 → 未 fsync 写丢失；等 >150ms（引擎 WAL GroupCommit 默认 50ms）再崩溃 → WAL 追回可见；plain drop 走引擎 shutdown（不算崩溃）。故强杀/断电最多丢 ~50ms 未 fsync 写，非丢到上次 flush |

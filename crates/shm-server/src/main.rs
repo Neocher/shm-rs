@@ -17,14 +17,19 @@ use shm_http::{
     OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions,
 };
 use shm_server::config::{
-    Config, parse_embed_endpoint, process_env, process_env_with_dev_mode, resolve_data_dir,
+    Config, flush_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
+    resolve_data_dir,
 };
+use shm_server::flush::{FlushCounters, spawn_flush_scheduler};
 use shm_server::scheduler::{self, PipelineDreamRunner, spawn_scheduler};
 use shm_server::{Server, signal};
 use shm_store_overgraph::OverGraphStore;
 
 /// 调度线程 tick 间隔（生产默认 1000ms；测试用短 tick 经 [`spawn_scheduler`] 直调）。
 const SCHEDULER_TICK: Duration = Duration::from_millis(1000);
+
+/// 后台 flush 线程 tick 间隔（R9-1；生产默认 1000ms）。
+const FLUSH_TICK: Duration = Duration::from_millis(1000);
 
 /// 默认配置路径：仓根 `config/defaults.yaml`（相对 crate 目录解析，编译期确定 repo 根）。
 fn default_config_path() -> PathBuf {
@@ -46,6 +51,7 @@ fn run() -> Result<(), String> {
     let api = config.api().map_err(|e| e.to_string())?;
 
     let dream_cfg = scheduler::dream_config_from(&config);
+    let flush_cfg = flush_config_from(&config);
     let (max_duration, cpu_affinity, memory_limit) = scheduler::recorded_only(&config);
 
     // R8W-1（design §2）：SHM_DATA_DIR 优先（缺省 `./data`），DB = `{data_dir}/shm_overgraph_db`；
@@ -73,10 +79,21 @@ fn run() -> Result<(), String> {
     let embed = HttpEmbed::new(parse_embed_endpoint(
         env.get("SHM_EMBED_URL").map(String::as_str),
     ));
+    // R9-1：注入时钟（dream scheduler 与 flush scheduler 共用）+ 写计数/last_write 回调。
+    let now_fn: scheduler::NowFn = Arc::new(scheduler::system_now);
+    let flush_counters = FlushCounters::new();
+    let on_write: Arc<dyn Fn() + Send + Sync> = {
+        let counters = flush_counters.clone();
+        let now = Arc::clone(&now_fn);
+        Arc::new(move || counters.record_write(now()))
+    };
+    let flush_store = store.clone();
     let writer = OverGraphWriterBackend::with_options(
         store,
         WriterOptions {
             embed: Some(Rc::new(embed.clone())),
+            on_write: Some(on_write),
+            flush_after_batch: flush_cfg.flush_after_batch,
             ..WriterOptions::default()
         },
     );
@@ -108,7 +125,14 @@ fn run() -> Result<(), String> {
     // R6：共享 dream 快照（调度线程写 ↔ AppContext `/health` 读）。
     // R8W-3：共享 dream 数据源（`OverGraphDreamDataSource` 替换 `EmptyDreamDataSource`）。
     let shared = DreamShared::new(scheduler::system_now()).with_source(Arc::clone(&dream_source));
-    let now_fn: scheduler::NowFn = Arc::new(scheduler::system_now);
+    // R9-1：后台 flush 线程（共享 `store.clone()`；独立于 dream scheduler，互不共享状态）。
+    let flush_handle = spawn_flush_scheduler(
+        flush_store,
+        flush_counters,
+        flush_cfg,
+        FLUSH_TICK,
+        Arc::clone(&now_fn),
+    );
     let scheduler_handle = spawn_scheduler(
         shared.clone(),
         dream_cfg,
@@ -130,18 +154,18 @@ fn run() -> Result<(), String> {
         candidates,
         evidence,
     );
-    // 退出钩子：accept 循环结束后恰好调用一次（`server.rs` 保证）→ flush（memtable → 新 segment）
-    // + close（落盘 + db=None）；SIGTERM/SIGINT 下 flush+close 恰一次。
-    let flush_close: Box<dyn FnOnce()> = {
-        let shared_store = Rc::clone(&shared_store);
-        Box::new(move || {
-            let mut s = shared_store.borrow_mut();
-            let _ = s.flush();
-            let _ = s.close();
-        })
-    };
-    let result = server.serve_with_context(http_cfg, ctx, Some(flush_close));
+    // accept 循环结束（serve 返回）后按固定顺序收尾（硬要求 3）：
+    // 1) flush 线程 stop_and_join → 2) dream 调度线程 stop_and_join → 3) 退出钩子 flush_close
+    // 恰一次（flush memtable → 新 segment + close 落盘）；两步都先停后台线程，close 后无线程
+    // 再触碰 store。
+    let result = server.serve_with_context(http_cfg, ctx, None);
+    flush_handle.stop_and_join();
     scheduler_handle.stop_and_join();
+    {
+        let mut s = shared_store.borrow_mut();
+        let _ = s.flush();
+        let _ = s.close();
+    }
     result.map_err(|e| format!("serve failed: {e}"))
 }
 

@@ -25,13 +25,14 @@ fn no_env() -> BTreeMap<String, String> {
 // ------------------------------------------------------------------ 断言 #1
 
 #[test]
-fn parses_full_defaults_yaml_227_lines() {
+fn parses_full_defaults_yaml_233_lines() {
     let path = repo_defaults_path();
     let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
+    // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233。
     assert_eq!(
         text.lines().count(),
-        227,
-        "true defaults.yaml must be 227 lines"
+        233,
+        "true defaults.yaml must be 233 lines"
     );
 
     let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");

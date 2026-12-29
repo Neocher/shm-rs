@@ -698,6 +698,10 @@ pub trait WriterBackend {
             message: "relations not supported".to_string(),
         }
     }
+
+    /// batch 末尾 flush（R9-1 P3；默认后端 no-op）。`flush_after_batch=true` 时 batch handler
+    /// 在返回前调用一次；`false` 时后端实现内部不 flush。
+    fn flush_after_batch(&self) {}
 }
 
 /// retrieve 结果（`results` 复用 shm-retrieval `FusedItem` 类型）。

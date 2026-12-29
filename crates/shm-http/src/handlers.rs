@@ -345,6 +345,8 @@ pub fn write_batch(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
             }
         }
     }
+    // R9-1 P3：batch 末尾 flush 一次（`flush_after_batch=false` 时后端零 flush）。
+    ctx.writer.flush_after_batch();
     HttpResponse::json(
         200,
         format!(
