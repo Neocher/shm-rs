@@ -687,3 +687,51 @@ fn parse_inline_list(s: &str, no: usize) -> Result<Value, ConfigError> {
     }
     Ok(Value::List(out))
 }
+
+// ------------------------------------------------------------------ R9-1 write.flush
+
+/// R9-1：从 `config` 的 `write` 段读周期 flush 四键（默认 30 / 1000 / 2.0 / true）。
+///
+/// 非法类型 / 负数 / 非有限值 → 回落默认；`0` 是合法值（禁用对应触发，P1/P4）。
+/// `flush_after_batch` 非 bool → 回落默认 `true`。
+pub fn flush_config_from(config: &Config) -> crate::flush::FlushSchedulerConfig {
+    let default = crate::flush::FlushSchedulerConfig::default();
+    let non_negative_f64 =
+        |key: &str, fallback: f64| match config.get("write", key).and_then(|v| v.as_f64()) {
+            Some(f) if f.is_finite() && f >= 0.0 => f,
+            _ => fallback,
+        };
+    let flush_interval_seconds =
+        non_negative_f64("flush_interval_seconds", default.flush_interval_seconds);
+    let flush_quiet_seconds = non_negative_f64("flush_quiet_seconds", default.flush_quiet_seconds);
+    let flush_max_writes = match config.get("write", "flush_max_writes") {
+        Some(v) => {
+            if let Some(n) = v.as_i64() {
+                if n >= 0 {
+                    n as usize
+                } else {
+                    default.flush_max_writes
+                }
+            } else if let Some(f) = v.as_f64() {
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+                    f as usize
+                } else {
+                    default.flush_max_writes
+                }
+            } else {
+                default.flush_max_writes
+            }
+        }
+        None => default.flush_max_writes,
+    };
+    let flush_after_batch = config
+        .get("write", "flush_after_batch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default.flush_after_batch);
+    crate::flush::FlushSchedulerConfig {
+        flush_interval_seconds,
+        flush_max_writes,
+        flush_quiet_seconds,
+        flush_after_batch,
+    }
+}

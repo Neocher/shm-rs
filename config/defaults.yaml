@@ -225,3 +225,9 @@ shm_client:
 health:
   memory_warning_mb: 6144           # RSS 超过此值 → memory_status=warning（bge-m3 ONNX 基线 ~4GB，旧 2048 恒 warning）
   memory_critical_mb: 8192          # RSS 超过此值 → memory_status=critical（旧 3072 恒 critical，2026-08-29 调整）
+
+write:
+  flush_interval_seconds: 30    # 周期 flush 间隔（秒）；0 = 禁用 interval 触发
+  flush_max_writes: 1000        # 每 N 次写强制 flush；0 = 禁用 writes 触发
+  flush_quiet_seconds: 2.0      # 稀疏写静默触发（秒）；0 = 禁用 quiet 触发
+  flush_after_batch: true       # batch 结束后额外 flush 一次（读己写一致；P3）

@@ -2,15 +2,15 @@
 //!
 //! `OverGraphWriterBackend` 持有 `OverGraphStore`（调用方给 tmp 路径）+ 12 步门控管线：
 //! `TauRegister` / `SsmGate` / `RpeGate` / `DefensePrecheck` 真实，其余 7 步 `NoopStep`
-//! 占位（真实化留 -15/-16）。`Created` 时 `UpsertNode{EpisodeNode}` + `flush`，同步落库
-//! 保证「写完即可读」；`BlockedByDefense` / `Error` 不落库。
+//! 占位（真实化留 -15/-16）。`Created` 时 `UpsertNode{EpisodeNode}`（flush 由 shm-server
+//! 周期/退出/quiet 后台线程负责，R9-1）；`BlockedByDefense` / `Error` 不落库。
 //!
 //! 测试可经 [`OverGraphWriterBackend::store`] 取共享句柄读回（`Store::execute(GetNode)`）。
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,6 +112,10 @@ pub struct WriterOptions {
     pub embed: Option<Rc<dyn Embed>>,
     /// id 基（R8W-5；`None` → 进程级 `process_id_base()`，`Some(s)` → 测试/重启模拟注入）。
     pub id_base: Option<String>,
+    /// 每次成功 upsert 后回调一次（R9-1 P6；`None` → 不回调，既有测试零回归）。
+    pub on_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// batch 末尾 flush 一次（R9-1 P3；默认 `true`）。
+    pub flush_after_batch: bool,
 }
 
 impl Default for WriterOptions {
@@ -123,6 +127,8 @@ impl Default for WriterOptions {
             media_dir: None,
             embed: None,
             id_base: None,
+            on_write: None,
+            flush_after_batch: true,
         }
     }
 }
@@ -137,6 +143,9 @@ pub struct OverGraphWriterBackend {
     media_seq: AtomicU64,
     embed: Option<Rc<dyn Embed>>,
     id_base: String,
+    on_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    flush_after_batch: bool,
+    flush_count: Arc<AtomicUsize>,
 }
 
 impl OverGraphWriterBackend {
@@ -176,6 +185,33 @@ impl OverGraphWriterBackend {
             media_seq: AtomicU64::new(0),
             embed: opts.embed,
             id_base,
+            on_write: opts.on_write,
+            flush_after_batch: opts.flush_after_batch,
+            flush_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// 后端自身 `flush()` 调用次数（T-F6/T-F8：batch 末尾 1 次 / 单条写 0 次）。
+    pub fn flush_count(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.flush_count)
+    }
+
+    /// 成功 upsert 后通知写计数（P6；失败不调）。
+    fn notify_write(&self) {
+        if let Some(cb) = &self.on_write {
+            cb();
+        }
+    }
+
+    /// batch 末尾 flush（`flush_after_batch=true` 时才真正调用；失败只留痕不 panic）。
+    fn flush_once(&self) {
+        let result = {
+            let mut store = self.store.borrow_mut();
+            store.flush().map(|_| ())
+        };
+        self.flush_count.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = result {
+            eprintln!("writer: flush after batch failed: {e}");
         }
     }
 
@@ -218,8 +254,8 @@ impl OverGraphWriterBackend {
         }
     }
 
-    /// `Created` 落库：`UpsertNode{EpisodeNode}` + `flush`（props 含 namespace/visibility/
-    /// metadata/source_type 等；响应不回显这些字段）。
+    /// `Created` 落库：`UpsertNode{EpisodeNode}`（props 含 namespace/visibility/
+    /// metadata/source_type 等；响应不回显这些字段；flush 由 shm-server 周期/退出负责）。
     fn persist_episode(
         &self,
         episode_id: &str,
@@ -259,9 +295,11 @@ impl OverGraphWriterBackend {
         );
         props.insert("created_at".to_string(), PropValue::Float(input.created_at));
         let dense = self.embed_content(&input.content);
-        let mut store = self.store.borrow_mut();
-        Self::upsert_episode_node(&mut store, episode_id.to_string(), props, dense)?;
-        let _ = store.flush()?;
+        {
+            let mut store = self.store.borrow_mut();
+            Self::upsert_episode_node(&mut store, episode_id.to_string(), props, dense)?;
+        }
+        self.notify_write();
         Ok(())
     }
 
@@ -307,7 +345,7 @@ impl WriterBackend for OverGraphWriterBackend {
 
     /// Layer1 → Layer2 提升（真实写）：`GetNode{EpisodeNode}` 取记录 →
     /// 新建 Layer2 `EpisodeNode`（`source="promoted"`、`source_type="inferred"`、
-    /// `tau_initial=1.0`、新 id `promote:{base}:{seq}`）→ `flush`。
+    /// `tau_initial=1.0`、新 id `promote:{base}:{seq}`；flush 由 shm-server 周期/退出负责）。
     ///
     /// 记录缺失 → `NotFound`（404，P2 以 golden 为准）；store 错误/已关闭 → `Unavailable`。
     fn promote(&self, episode_id: &str, created_at: f64) -> PromoteOutcome {
@@ -359,17 +397,15 @@ impl WriterBackend for OverGraphWriterBackend {
         );
         props.insert("created_at".to_string(), PropValue::Float(created_at));
 
-        let mut store = self.store.borrow_mut();
-        if let Err(e) = Self::upsert_episode_node(&mut store, new_id.clone(), props, dense) {
-            return PromoteOutcome::Unavailable {
-                message: e.to_string(),
-            };
+        {
+            let mut store = self.store.borrow_mut();
+            if let Err(e) = Self::upsert_episode_node(&mut store, new_id.clone(), props, dense) {
+                return PromoteOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
         }
-        if let Err(e) = store.flush() {
-            return PromoteOutcome::Unavailable {
-                message: e.to_string(),
-            };
-        }
+        self.notify_write();
         PromoteOutcome::Created { episode_id: new_id }
     }
 
@@ -437,7 +473,8 @@ impl WriterBackend for OverGraphWriterBackend {
     }
 
     /// Episode 恢复（真实 unarchive）：读回 props 全文 → 置 `archived="false"` →
-    /// `UpsertNode{EpisodeNode}` 回写 → `flush`。缺记录 → `NotFound`；store 错 → `Unavailable`。
+    /// `UpsertNode{EpisodeNode}` 回写（flush 由 shm-server 周期/退出负责）。
+    /// 缺记录 → `NotFound`；store 错 → `Unavailable`。
     ///
     /// R8W-2 P3（fail-closed）：`UpsertNode` 是整条 NodeRecord 替换，写 `dense_vector:None`
     /// 会清空既有向量（且原向量无法读回）→ **未注入 embed 或 embed 失败必须返回
@@ -462,20 +499,25 @@ impl WriterBackend for OverGraphWriterBackend {
             };
         };
         props.insert("archived".to_string(), PropValue::Str("false".to_string()));
-        let mut store = self.store.borrow_mut();
-        if let Err(e) =
-            Self::upsert_episode_node(&mut store, episode_id.to_string(), props, Some(dense))
         {
-            return RestoreOutcome::Unavailable {
-                message: e.to_string(),
-            };
+            let mut store = self.store.borrow_mut();
+            if let Err(e) =
+                Self::upsert_episode_node(&mut store, episode_id.to_string(), props, Some(dense))
+            {
+                return RestoreOutcome::Unavailable {
+                    message: e.to_string(),
+                };
+            }
         }
-        if let Err(e) = store.flush() {
-            return RestoreOutcome::Unavailable {
-                message: e.to_string(),
-            };
-        }
+        self.notify_write();
         RestoreOutcome::Restored
+    }
+
+    /// batch 末尾 flush（R9-1 P3）：`flush_after_batch=true` 时恰好一次；`false` 时零次。
+    fn flush_after_batch(&self) {
+        if self.flush_after_batch {
+            self.flush_once();
+        }
     }
 
     /// 按命名空间 DETACH DELETE：`SessionNode{key=ns}` 的 `SESSION_MEMBER` 关联 Episode
@@ -607,7 +649,10 @@ impl WriterBackend for OverGraphWriterBackend {
                     })
                 });
             match result {
-                Ok(_) => created += 1,
+                Ok(_) => {
+                    created += 1;
+                    self.notify_write();
+                }
                 Err(e) => {
                     errors += 1;
                     push_error_detail(&mut error_details, &e.to_string());

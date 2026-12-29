@@ -5,6 +5,7 @@
 //! （组合 `shm_http::handle`：BodySize → Auth → RateLimit → Router）。`/health` 真实内容与 flush DB 归 13。
 
 pub mod config;
+pub mod flush;
 pub mod http;
 pub mod scheduler;
 pub mod server;
