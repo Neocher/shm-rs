@@ -7,7 +7,7 @@
 //!
 //! 测试可经 [`OverGraphWriterBackend::store`] 取共享句柄读回（`Store::execute(GetNode)`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
@@ -25,9 +25,9 @@ use shm_store_overgraph::OverGraphStore;
 
 use crate::bm25::Bm25Index;
 use crate::{
-    DeleteNamespaceOutcome, Embed, MediaError, MediaKind, MultimodalInput, MultimodalResult,
-    PromoteOutcome, RelationItem, RelationsOutcome, RestoreOutcome, WriteInput, WriteResult,
-    WriterBackend,
+    DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
+    MultimodalInput, MultimodalResult, PromoteOutcome, RelationItem, RelationsOutcome,
+    RestoreOutcome, WriteInput, WriteResult, WriterBackend,
 };
 
 /// `error_details` 上限（对齐 Python：最多 3 条）。
@@ -41,6 +41,15 @@ const HYPEREDGE_WINDOW_SECS: f64 = 3600.0;
 const HYPEREDGE_TEMPORAL_SECS: f64 = 300.0;
 /// R9-9 每 source 窗口缓冲上限（对齐 Python `LIMIT 20`）。
 const HYPEREDGE_RECENT_CAP: usize = 20;
+
+/// R9-10：merge 后 content 字符数上限（对齐 Python `_MERGE_CONTENT_MAX`，按 char 截断）。
+const MERGE_CONTENT_MAX: usize = 2000;
+/// R9-10：apply 审计 op 的 reason（prune 删除）。
+const APPLY_REASON_PRUNE: &str = "dream_apply: prune";
+/// R9-10：apply 审计 op 的 reason（merge 合并）。
+const APPLY_REASON_MERGE: &str = "dream_apply: merge";
+/// R9-10：apply 审计 op 的 reason（merge target 缺失 → 只删 source；R2 起 target 存在即合并）。
+const APPLY_REASON_MERGE_DELETE_ONLY: &str = "dream_apply: merge delete-only";
 
 /// 追加一条 error detail：最多 3 条、每条截断 80 字符（对齐 Python `error_details`）。
 fn push_error_detail(details: &mut Vec<String>, message: &str) {
@@ -551,6 +560,324 @@ impl OverGraphWriterBackend {
             None => Ok(None),
         }
     }
+
+    /// R9-10：`EpisodeNode` 的 `content` 字段（非 `Str` → 空串）。
+    fn episode_content(props: &Props) -> String {
+        match props.get("content") {
+            Some(PropValue::Str(s)) => s.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// R9-10（P5/D8）：`protected` / `quarantine` 守卫——用 `prop_truthy`（`"1"` 字符串
+    /// 亦 truthy，与 dream 时过滤一致）；任一 truthy 即受保护（不删不改）。
+    fn is_protected_or_quarantined(props: &Props) -> bool {
+        crate::sidecar::dream_source::prop_truthy(props, "protected")
+            || crate::sidecar::dream_source::prop_truthy(props, "quarantine")
+    }
+
+    /// R9-10：干跑计划（只读，不写、不 embed）：`would_*` = 实际会执行的条数；
+    /// `blocked` = 会被 protected/quarantine 跳过的 node_id（去重排序）。
+    fn plan_dream_apply(&self, ops: &DreamApplyOps) -> DreamApplyOutcome {
+        let mut blocked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut would_prune = 0usize;
+        for id in &ops.prune {
+            let props = match self.store.get_node(NodeLabel::EpisodeNode, id) {
+                Ok(Some((_, p))) => p,
+                Ok(None) => continue,
+                Err(_) => return DreamApplyOutcome::Unavailable,
+            };
+            if Self::is_protected_or_quarantined(&props) {
+                blocked.insert(id.clone());
+                continue;
+            }
+            would_prune += 1;
+        }
+        let mut would_merge = 0usize;
+        for (source, target) in &ops.merge {
+            if source == target {
+                continue;
+            }
+            let source_props = match self.store.get_node(NodeLabel::EpisodeNode, source) {
+                Ok(Some((_, p))) => p,
+                Ok(None) => continue,
+                Err(_) => return DreamApplyOutcome::Unavailable,
+            };
+            if Self::is_protected_or_quarantined(&source_props) {
+                blocked.insert(source.clone());
+                continue;
+            }
+            let target_props = match self.store.get_node(NodeLabel::EpisodeNode, target) {
+                Ok(Some((_, p))) => Some(p),
+                Ok(None) => None,
+                Err(_) => return DreamApplyOutcome::Unavailable,
+            };
+            if let Some(tp) = &target_props
+                && Self::is_protected_or_quarantined(tp)
+            {
+                blocked.insert(target.clone());
+                continue;
+            }
+            // R2：target 节点存在 → 走「写 merged + 删 source」合并路径（target content 空也合并）；
+            // target 缺失 → 只删 source（delete-only），不计入 would_merge。
+            if target_props.is_some() {
+                would_merge += 1;
+            }
+        }
+        DreamApplyOutcome::Planned {
+            would_prune,
+            would_merge,
+            would_create_communities: ops.communities.len(),
+            blocked: blocked.into_iter().collect(),
+        }
+    }
+
+    /// R9-10：`apply_dream` 实执行（调用方已持写门）：prune → merge → community。
+    ///
+    /// pre-flight（`count_nodes` fail-closed + `prune > 50%` 中止）在此前已完成；
+    /// 执行期逐 op 收错（首个 store 错误 → `Unavailable`，不引跨 op 事务，P2）。
+    ///
+    /// R4：`precomputed` 是写门外预计算的 merge 重嵌向量（键 = `merged` 内容）。
+    fn apply_dream_locked(
+        &self,
+        ops: &DreamApplyOps,
+        total: usize,
+        precomputed: &HashMap<String, Option<Vec<f32>>>,
+    ) -> DreamApplyOutcome {
+        use shm_governance::audit::{AuditOperation, OpType};
+
+        let mut audit_ops: Vec<AuditOperation> = Vec::new();
+        let mut deleted = 0u64;
+
+        // ── prune：DETACH DELETE + bm25_remove；protected/quarantine 跳过；缺失 no-op ──
+        for id in &ops.prune {
+            let props = match self.store.get_node(NodeLabel::EpisodeNode, id) {
+                Ok(Some((_, p))) => p,
+                Ok(None) => continue,
+                Err(_) => return DreamApplyOutcome::Unavailable,
+            };
+            if Self::is_protected_or_quarantined(&props) {
+                continue;
+            }
+            if self.store.delete_node(NodeLabel::EpisodeNode, id).is_err() {
+                return DreamApplyOutcome::Unavailable;
+            }
+            self.bm25_remove(id);
+            deleted += 1;
+            audit_ops.push(AuditOperation {
+                op_type: OpType::Delete,
+                node_id: id.clone(),
+                old_value: None,
+                new_value: None,
+                reason: APPLY_REASON_PRUNE.to_string(),
+            });
+        }
+
+        // ── merge：读-合并-写 + B0 重嵌向量；失败/保护 → 整条 skip（不写 None 抹向量）──
+        let mut updated = 0u64;
+        for (source, target) in &ops.merge {
+            if source == target {
+                continue; // 防自杀
+            }
+            let source_props = match self.store.get_node(NodeLabel::EpisodeNode, source) {
+                Ok(Some((_, p))) => p,
+                Ok(None) => continue, // source 缺失 → skip no-op（不写 target）
+                Err(_) => return DreamApplyOutcome::Unavailable,
+            };
+            if Self::is_protected_or_quarantined(&source_props) {
+                continue;
+            }
+            let target_props = match self.store.get_node(NodeLabel::EpisodeNode, target) {
+                Ok(Some((_, p))) => Some(p),
+                Ok(None) => None,
+                Err(_) => return DreamApplyOutcome::Unavailable,
+            };
+            if let Some(tp) = &target_props
+                && Self::is_protected_or_quarantined(tp)
+            {
+                continue; // target 受保护 → 整条 skip（不改 content、不删 source）
+            }
+            // R2：只要 target 节点存在就合并（即便 target content 为空，
+            // 对齐 Python `_apply_merge_ops`：target 行存在即 `(target + " | merged: " + source)[:2000]`）；
+            // 只有 target 缺失才只删 source（delete-only）。
+            let Some(tp) = target_props else {
+                if self
+                    .store
+                    .delete_node(NodeLabel::EpisodeNode, source)
+                    .is_err()
+                {
+                    return DreamApplyOutcome::Unavailable;
+                }
+                self.bm25_remove(source);
+                audit_ops.push(AuditOperation {
+                    op_type: OpType::Delete,
+                    node_id: source.clone(),
+                    old_value: None,
+                    new_value: None,
+                    reason: APPLY_REASON_MERGE_DELETE_ONLY.to_string(),
+                });
+                continue;
+            };
+            let target_content = Self::episode_content(&tp);
+            let source_content = Self::episode_content(&source_props);
+            // 按 char（非 byte）截断到 2000 字符。
+            let merged: String = format!("{target_content} | merged: {source_content}")
+                .chars()
+                .take(MERGE_CONTENT_MAX)
+                .collect();
+            // B0：必须重嵌向量；None（未注入 embed / embed 失败 / 维度错）→ 整条 skip，
+            // 绝不写 None 抹 target 既有 dense 向量。
+            // R4：embed 在写门外预计算（`precomputed` 以 merged 内容为键）；仅当门内状态与
+            // 门外读到的不一致（罕见并发竞态）才回落门内调用。
+            let dense = match precomputed.get(&merged) {
+                Some(d) => d.clone(),
+                None => self.embed_content(&merged),
+            };
+            let Some(dense) = dense else {
+                continue;
+            };
+            let mut new_props = tp;
+            new_props.insert("content".to_string(), PropValue::Str(merged.clone()));
+            if self
+                .store
+                .upsert_node(NodeLabel::EpisodeNode, target, &new_props, Some(&dense))
+                .is_err()
+            {
+                return DreamApplyOutcome::Unavailable;
+            }
+            if self
+                .store
+                .delete_node(NodeLabel::EpisodeNode, source)
+                .is_err()
+            {
+                return DreamApplyOutcome::Unavailable;
+            }
+            self.bm25_remove(source);
+            self.bm25_add(target, &merged);
+            updated += 1;
+            // R3：merge 记两条审计 op —— Update(target)（被改的）+ Delete(source)（被删的）。
+            audit_ops.push(AuditOperation {
+                op_type: OpType::Update,
+                node_id: target.clone(),
+                old_value: None,
+                new_value: None,
+                reason: APPLY_REASON_MERGE.to_string(),
+            });
+            audit_ops.push(AuditOperation {
+                op_type: OpType::Delete,
+                node_id: source.clone(),
+                old_value: None,
+                new_value: None,
+                reason: APPLY_REASON_MERGE.to_string(),
+            });
+        }
+
+        // ── community：1:1 对齐 `PersistStage::persist()`（空 members 只建节点不建边）──
+        let mut created = 0u64;
+        for (cid, members) in &ops.communities {
+            let mut props = Props::new();
+            props.insert("members".to_string(), PropValue::Str(members.join(",")));
+            if self
+                .store
+                .upsert_node(NodeLabel::CommunityNode, cid, &props, None)
+                .is_err()
+            {
+                return DreamApplyOutcome::Unavailable;
+            }
+            let he_key = format!("he_{cid}");
+            if self
+                .store
+                .upsert_node(NodeLabel::HyperedgeNode, &he_key, &Props::new(), None)
+                .is_err()
+            {
+                return DreamApplyOutcome::Unavailable;
+            }
+            let from = NodeRef {
+                label: NodeLabel::HyperedgeNode,
+                key: he_key,
+            };
+            for member in members {
+                // R1：成员不存在（已被同次 apply 的 prune/merge 删掉，或本就不在库）→ 跳过该边，
+                // 不 503（对齐 Python `_persist_one_community`：`mview is None → continue`）。
+                match self.store.get_node(NodeLabel::EpisodeNode, member) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(_) => return DreamApplyOutcome::Unavailable,
+                }
+                if self
+                    .store
+                    .upsert_edge(
+                        &from,
+                        &NodeRef {
+                            label: NodeLabel::EpisodeNode,
+                            key: member.clone(),
+                        },
+                        &EdgeLabel::HyperedgeMember,
+                        &Props::new(),
+                    )
+                    .is_err()
+                {
+                    return DreamApplyOutcome::Unavailable;
+                }
+            }
+            created += 1;
+        }
+
+        let after_size = match self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
+            Ok(n) => n as u64,
+            Err(_) => total as u64,
+        };
+        DreamApplyOutcome::Applied {
+            audit_ops,
+            audit_stats: shm_governance::audit::BlockStats {
+                created,
+                updated,
+                deleted,
+                before_size: total as u64,
+                after_size,
+            },
+        }
+    }
+
+    /// R4：写门外预计算 merge 重嵌向量（键 = `merged` 内容 → `Option<dense>`）。
+    ///
+    /// 只对「source/target 均存在且均未受保护」的 merge 调 `embed_content`（与写门内判定同口径）；
+    /// 读失败/缺失一律跳过，由写门内重新读取并决定 skip / delete-only / Unavailable。
+    fn precompute_merge_embeds(&self, ops: &DreamApplyOps) -> HashMap<String, Option<Vec<f32>>> {
+        let mut out: HashMap<String, Option<Vec<f32>>> = HashMap::new();
+        for (source, target) in &ops.merge {
+            if source == target {
+                continue;
+            }
+            let Ok(Some((_, source_props))) = self.store.get_node(NodeLabel::EpisodeNode, source)
+            else {
+                continue;
+            };
+            if Self::is_protected_or_quarantined(&source_props) {
+                continue;
+            }
+            let Ok(Some((_, target_props))) = self.store.get_node(NodeLabel::EpisodeNode, target)
+            else {
+                continue;
+            };
+            if Self::is_protected_or_quarantined(&target_props) {
+                continue;
+            }
+            let merged: String = format!(
+                "{} | merged: {}",
+                Self::episode_content(&target_props),
+                Self::episode_content(&source_props)
+            )
+            .chars()
+            .take(MERGE_CONTENT_MAX)
+            .collect();
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(merged) {
+                let dense = self.embed_content(e.key());
+                e.insert(dense);
+            }
+        }
+        out
+    }
 }
 
 impl WriterBackend for OverGraphWriterBackend {
@@ -750,6 +1077,36 @@ impl WriterBackend for OverGraphWriterBackend {
         }
         self.notify_write();
         RestoreOutcome::Restored
+    }
+
+    /// R9-10：梦境候选 apply 真落库（写门内执行；守卫 + prune/merge/community + bm25 同步）。
+    ///
+    /// 顺序（P4 硬要求）：① `count_nodes(EpisodeNode)` fail-closed（Err → `Unavailable`）
+    /// ② `prune.len() > 0.5 * total`（严格 >；`total==0 && prune>0` → 中止）→ `Aborted`
+    /// ③ `dry_run` → 只读计划 → `Planned` ④ 执行 → `Applied`（不 flush，裁定 d）。
+    fn apply_dream(&self, ops: &DreamApplyOps, dry_run: bool) -> DreamApplyOutcome {
+        // R4：merge 的 `embed_content` 在写门外预计算（写门内不包 embed；键 = merged 内容）。
+        let precomputed = if dry_run {
+            HashMap::new()
+        } else {
+            self.precompute_merge_embeds(ops)
+        };
+        let _guard = self.lock_write();
+        let total = match self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
+            Ok(n) => n,
+            Err(_) => return DreamApplyOutcome::Unavailable,
+        };
+        // X2 口径：>50% 熔断先于 dry_run（干跑同样被中止，不返回 Planned）。
+        if (ops.prune.len() as f64) > 0.5 * (total as f64) {
+            return DreamApplyOutcome::Aborted {
+                prune: ops.prune.len(),
+                total,
+            };
+        }
+        if dry_run {
+            return self.plan_dream_apply(ops);
+        }
+        self.apply_dream_locked(ops, total, &precomputed)
     }
 
     /// batch 末尾 flush（R9-1 P3）：`flush_after_batch=true` 时恰好一次；`false` 时零次。

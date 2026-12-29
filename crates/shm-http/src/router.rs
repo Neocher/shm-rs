@@ -556,7 +556,7 @@ fn dream_candidate_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /dream/candidates/{dream_id}/apply`（R6-22）。
 fn dream_candidate_apply(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "dream_id") {
-        Some(id) => handlers::dream_candidate_apply(id, ctx),
+        Some(id) => handlers::dream_candidate_apply(req, id, ctx),
         None => not_found(),
     }
 }

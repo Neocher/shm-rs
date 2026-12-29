@@ -1471,19 +1471,31 @@ pub fn dream_candidate_get(dream_id: &str, ctx: &crate::AppContext) -> HttpRespo
 
 /// POST /dream/candidates/{dream_id}/apply
 ///
-/// `apply` 成功 → 200 `{"success":true,...}` `"Dream applied to production"`；
-/// 其余（缺失 / 已 applied / 已 discarded）→ 200 `{"success":false,...}`
-/// `"Apply failed (see logs)"`（**恒不 404**，P6/D3）。只标 applied，不落库（D3）。
-pub fn dream_candidate_apply(dream_id: &str, ctx: &crate::AppContext) -> HttpResponse {
-    if ctx.candidates.apply(dream_id) {
-        HttpResponse::json(
-            200,
-            format!(
-                "{{\"success\":true,\"dream_id\":\"{}\",\"message\":\"Dream applied to production\"}}",
-                json_escape(dream_id)
-            ),
-        )
-    } else {
+/// R9-10：`candidates.get` → 状态判定（missing / applied / discarded → `success:false`，
+/// 恒不 404，P6/D3）→ `writer.apply_dream(ops, dry_run)`（守卫/落库全在 writer 写门内）→
+/// 仅 `Applied` 后 `candidates.apply` 原子 check+mark（并发被抢先 → `success:false`）→
+/// 写门外经 `store.audit_backend()` append 审计块（失败 fail-open）。
+///
+/// 响应形状（design §6）：
+/// - `Applied` → 200 `success:true`；
+/// - `Aborted` → 200 `success:false` + `Apply aborted: ...`（>50% 熔断先于 `dry_run`，
+///   干跑同样返回 `Aborted`）；
+/// - `Planned` → 200 `{"dry_run":true,...}`；
+/// - `Unavailable` → 503 `{"detail":"GraphLite store not available"}`。
+///
+/// 守卫口径（R5/X4/S5/S6）：`protected`/`quarantine` 命中的 op 在实执行时被整条 skip
+/// （不进 `audit_ops`、不改库）；干跑时其 node_id 进 `blocked[]`（去重排序）——
+/// `skipped_protected` 不另设字段，由 `blocked` 承载。
+pub fn dream_candidate_apply(
+    req: &HttpRequest,
+    dream_id: &str,
+    ctx: &crate::AppContext,
+) -> HttpResponse {
+    let dry_run = match query_bool(req, "dry_run", false) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let failed = || {
         HttpResponse::json(
             200,
             format!(
@@ -1491,6 +1503,86 @@ pub fn dream_candidate_apply(dream_id: &str, ctx: &crate::AppContext) -> HttpRes
                 json_escape(dream_id)
             ),
         )
+    };
+    let Some(rec) = ctx.candidates.get(dream_id) else {
+        return failed();
+    };
+    if rec.applied || rec.discarded {
+        return failed();
+    }
+    let ops = crate::DreamApplyOps {
+        prune: rec.prune_ops.iter().map(|p| p.node_id.clone()).collect(),
+        merge: rec
+            .merge_ops
+            .iter()
+            .map(|m| (m.node_id.clone(), m.target.clone()))
+            .collect(),
+        communities: rec
+            .community_summaries
+            .iter()
+            .map(|c| (c.id.clone(), c.member_ids.clone()))
+            .collect(),
+    };
+    match ctx.writer.apply_dream(&ops, dry_run) {
+        crate::DreamApplyOutcome::Applied {
+            audit_ops,
+            audit_stats,
+        } => {
+            if !ctx.candidates.apply(dream_id) {
+                // 并发重放：已被其他调用者抢先标记 applied → success:false（不重复审计）。
+                return failed();
+            }
+            // 审计 append 在写门之外（apply_dream 已释放写门）；失败 fail-open。
+            if let Some(audit) = ctx.store.audit_backend()
+                && let Err(e) = audit.append(&audit_ops, &audit_stats)
+            {
+                eprintln!("dream apply audit append failed (fail-open): {e}");
+            }
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"success\":true,\"dream_id\":\"{}\",\"message\":\"Dream applied to production\"}}",
+                    json_escape(dream_id)
+                ),
+            )
+        }
+        crate::DreamApplyOutcome::Aborted { prune, total } => HttpResponse::json(
+            200,
+            format!(
+                "{{\"success\":false,\"dream_id\":\"{}\",\"message\":\"Apply aborted: prune would delete >50% of episodes ({} of {})\"}}",
+                json_escape(dream_id),
+                prune,
+                total
+            ),
+        ),
+        crate::DreamApplyOutcome::Planned {
+            would_prune,
+            would_merge,
+            would_create_communities,
+            blocked,
+        } => {
+            let mut items = String::new();
+            for (i, id) in blocked.iter().enumerate() {
+                if i > 0 {
+                    items.push(',');
+                }
+                items.push('"');
+                items.push_str(&json_escape(id));
+                items.push('"');
+            }
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"dry_run\":true,\"dream_id\":\"{}\",\"would_prune\":{},\"would_merge\":{},\"would_create_communities\":{},\"blocked\":[{}]}}",
+                    json_escape(dream_id),
+                    would_prune,
+                    would_merge,
+                    would_create_communities,
+                    items
+                ),
+            )
+        }
+        crate::DreamApplyOutcome::Unavailable => unavailable("GraphLite store not available"),
     }
 }
 
