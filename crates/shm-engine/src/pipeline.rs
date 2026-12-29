@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::error::PipelineError;
-use crate::step::{PIPELINE_ORDER, PipelineStep, StepOutcome, WriteStepId};
+use crate::step::{EntityCandidate, PIPELINE_ORDER, PipelineStep, StepOutcome, WriteStepId};
 
 /// 写请求（骨架级最小字段）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub struct WriteContext {
     pub source: String,
     /// 强制提升（SSM 门控绕过）。
     pub force_promote: bool,
+    /// R9-9：`ExtractFacts` 步骤写入的实体候选（capture buffer；写层据此落 EntityNode+MENTIONS）。
+    pub entities: Vec<EntityCandidate>,
 }
 
 /// 管线最终结果。
@@ -82,6 +84,14 @@ impl WritePipeline {
 
     /// 依序执行；禁用步跳过，短路/失败按语义映射。
     pub fn run(&self, req: &WriteRequest) -> Result<PipelineOutcome, PipelineError> {
+        self.run_ctx(req).map(|(outcome, _)| outcome)
+    }
+
+    /// 依序执行并返回 `(outcome, ctx)`（R9-9：调用方可读 `ctx.entities` 等捕获结果）。
+    pub fn run_ctx(
+        &self,
+        req: &WriteRequest,
+    ) -> Result<(PipelineOutcome, WriteContext), PipelineError> {
         let mut ctx = WriteContext {
             episode_id: format!("ep:{}", req.source),
             tau_initial: 0.0,
@@ -89,6 +99,7 @@ impl WritePipeline {
             content: req.content.clone(),
             source: req.source.clone(),
             force_promote: req.force_promote,
+            entities: Vec::new(),
         };
         for (id, step) in &self.steps {
             if !step.enabled() {
@@ -98,18 +109,18 @@ impl WritePipeline {
             match step.run(&mut ctx) {
                 Ok(StepOutcome::Continue) => {}
                 Ok(StepOutcome::ShortCircuit { reason }) => {
-                    return Ok(short_circuit_outcome(reason));
+                    return Ok((short_circuit_outcome(reason), ctx));
                 }
                 Err(PipelineError::WriteQueueBusy) => {
-                    return Ok(PipelineOutcome::Error("write queue busy".to_string()));
+                    return Ok((PipelineOutcome::Error("write queue busy".to_string()), ctx));
                 }
                 Err(PipelineError::BlockedByDefense { reason }) => {
-                    return Ok(PipelineOutcome::BlockedByDefense { reason });
+                    return Ok((PipelineOutcome::BlockedByDefense { reason }, ctx));
                 }
                 Err(e) => return Err(e),
             }
         }
-        Ok(PipelineOutcome::Created)
+        Ok((PipelineOutcome::Created, ctx))
     }
 
     /// 观察实际执行序列（顺序契约测试用）。

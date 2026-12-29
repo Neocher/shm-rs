@@ -45,8 +45,9 @@ pub use response::{
     ErrorBody, WriteResponse, WriteStatus, WriteStatusError, error_to_body, outcome_to_response,
 };
 pub use step::{
-    GateStep, NoopStep, PIPELINE_ORDER, PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep,
-    StepOutcome, TauRegisterStep, WriteQueueStep, WriteStepId,
+    EntityCandidate, ExtractFactsStep, GateStep, NoopStep, PIPELINE_ORDER, PipelineStep,
+    RpeGateStep, SsmClassifier, SsmGateStep, StepOutcome, TauRegisterStep, WriteQueueStep,
+    WriteStepId, extract_entity_candidates,
 };
 pub use supersession::{
     SupersessionPlan, VersionChainStep, append_property_version, plan_fact_supersession,

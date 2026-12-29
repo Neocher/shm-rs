@@ -2509,39 +2509,81 @@ pub fn hyperedges_create(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpRes
     unavailable("Hyperedge manager not available")
 }
 
-/// GET /hyperedges/{hyperedge_id}（B11）
+/// 超边响应 JSON（R9-9；对齐 Python `HyperedgeResponse` 6 字段）。
+fn hyperedge_json(v: &crate::HyperedgeView) -> Value {
+    serde_json::json!({
+        "id": v.id,
+        "type": v.hyperedge_type,
+        "member_ids": v.member_ids,
+        "created_at": v.created_at,
+        "gate_value": v.gate_value,
+        "metadata": v.metadata,
+    })
+}
+
+/// 超边列表响应（`{"hyperedges":[...], "total": N}`）。
+fn hyperedge_list_response(rows: &[crate::HyperedgeView]) -> HttpResponse {
+    let items: Vec<Value> = rows.iter().map(hyperedge_json).collect();
+    let total = items.len();
+    HttpResponse::json(
+        200,
+        serde_json::json!({"hyperedges": items, "total": total}).to_string(),
+    )
+}
+
+/// GET /hyperedges/{hyperedge_id}（B11）：R9-9 接真实 backend。
+///
+/// 三态：后端不支持 → 503 `Hyperedge manager not available`；缺失 → 404
+/// `Hyperedge {id} not found`；命中 → 200 `HyperedgeResponse`。
 pub fn hyperedge_get(
-    _hyperedge_id: &str,
+    hyperedge_id: &str,
     _req: &HttpRequest,
-    _ctx: &crate::AppContext,
+    ctx: &crate::AppContext,
 ) -> HttpResponse {
-    unavailable("Hyperedge manager not available")
-}
-
-/// GET /hyperedges（B12）：`limit 1..=500`（默认 50）→ 校验后 503。
-pub fn hyperedges_list(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    if let Err(r) = query_int_range(req, "limit", 50, 1, 500) {
-        return r;
+    match ctx.store.get_hyperedge(hyperedge_id) {
+        None => unavailable("Hyperedge manager not available"),
+        Some(None) => not_found(&format!("Hyperedge {hyperedge_id} not found")),
+        Some(Some(view)) => HttpResponse::json(200, hyperedge_json(&view).to_string()),
     }
-    unavailable("Hyperedge system not available")
 }
 
-/// GET /hyperedges/by-node/{node_id}（B13）
+/// GET /hyperedges（B12）：R9-9 接真实 backend。
+///
+/// `limit` 缺省 50、须 1..=500（非法 → 422 `limit must be an integer between 1 and 500`）；
+/// 后端不支持 → 503 `Hyperedge system not available`；200 `{"hyperedges":[...], "total": N}`
+/// （`created_at DESC`）。
+pub fn hyperedges_list(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let limit = match req.query_param("limit") {
+        None => 50usize,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) if (1..=500).contains(&n) => n as usize,
+            _ => return unprocessable("limit must be an integer between 1 and 500"),
+        },
+    };
+    match ctx.store.list_hyperedges(limit) {
+        None => unavailable("Hyperedge system not available"),
+        Some(rows) => hyperedge_list_response(&rows),
+    }
+}
+
+/// GET /hyperedges/by-node/{node_id}（B13）：R9-9 接真实 backend（与 B14 同源）。
 pub fn hyperedges_by_node(
-    _node_id: &str,
+    node_id: &str,
     _req: &HttpRequest,
-    _ctx: &crate::AppContext,
+    ctx: &crate::AppContext,
 ) -> HttpResponse {
-    unavailable("HyperedgeManager not available")
+    match ctx.store.hyperedges_by_node(node_id) {
+        None => unavailable("HyperedgeManager not available"),
+        Some(rows) => hyperedge_list_response(&rows),
+    }
 }
 
-/// GET /nodes/{node_id}/hyperedges（B14）
-pub fn node_hyperedges(
-    _node_id: &str,
-    _req: &HttpRequest,
-    _ctx: &crate::AppContext,
-) -> HttpResponse {
-    unavailable("Hyperedge manager not available")
+/// GET /nodes/{node_id}/hyperedges（B14）：R9-9 接真实 backend（与 B13 同源）。
+pub fn node_hyperedges(node_id: &str, _req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    match ctx.store.node_hyperedges(node_id) {
+        None => unavailable("Hyperedge manager not available"),
+        Some(rows) => hyperedge_list_response(&rows),
+    }
 }
 
 /// GET /conflicts（B15）：`limit 1..=500`、`include_resolved` bool → 校验后 503。

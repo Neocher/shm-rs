@@ -7,16 +7,19 @@
 //!
 //! 测试可经 [`OverGraphWriterBackend::store`] 取共享句柄读回（`Store::execute(GetNode)`）。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_engine::{
-    DefenseChecker, DefensePrecheckStep, DefenseVerdict, NoopStep, PipelineError, PipelineOutcome,
-    PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep, StepOutcome, TauConfig, TauRegisterStep,
-    WriteContext, WritePipeline, WriteRequest, WriteStepId,
+    DefenseChecker, DefensePrecheckStep, DefenseVerdict, EntityCandidate, ExtractFactsStep,
+    NoopStep, PipelineError, PipelineOutcome, PipelineStep, RpeGateStep, SsmClassifier,
+    SsmGateStep, StepOutcome, TauConfig, TauRegisterStep, WriteContext, WritePipeline,
+    WriteRequest, WriteStepId, extract_entity_candidates,
 };
+use shm_model::Entity;
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
@@ -31,6 +34,13 @@ use crate::{
 const ERROR_DETAILS_MAX: usize = 3;
 /// 单条 `error_details` 截断字符数（对齐 Python `str(e)[:80]`）。
 const ERROR_DETAIL_CHARS: usize = 80;
+
+/// R9-9 超边窗口（秒；对齐 Python `_auto_create_hyperedges`：3600s 情节窗 / 300s 时态窗）。
+const HYPEREDGE_WINDOW_SECS: f64 = 3600.0;
+/// R9-9 时态窗口（秒）。
+const HYPEREDGE_TEMPORAL_SECS: f64 = 300.0;
+/// R9-9 每 source 窗口缓冲上限（对齐 Python `LIMIT 20`）。
+const HYPEREDGE_RECENT_CAP: usize = 20;
 
 /// 追加一条 error detail：最多 3 条、每条截断 80 字符（对齐 Python `error_details`）。
 fn push_error_detail(details: &mut Vec<String>, message: &str) {
@@ -157,6 +167,11 @@ pub struct OverGraphWriterBackend {
     flush_count: Arc<AtomicUsize>,
     write_gate: Option<Arc<Mutex<()>>>,
     bm25: Option<Arc<RwLock<Bm25Index>>>,
+    /// R9-9：按 source 的进程内窗口缓冲（`(created_at, episode_id)`，插入序 ≈ 升序；
+    /// 每次判定前剪枝 `< now-3600` 并截到最新 20 条；D-window 漂移）。
+    recent: Mutex<BTreeMap<String, Vec<(f64, String)>>>,
+    /// R9-9：超边序号（`hedge:{id_base}:{seq}`，单调）。
+    hedge_seq: AtomicU64,
 }
 
 impl OverGraphWriterBackend {
@@ -179,7 +194,7 @@ impl OverGraphWriterBackend {
             Box::new(NoopStep::new(WriteStepId::OntologyValidate)),
             Box::new(NoopStep::new(WriteStepId::WriteQueue)),
             Box::new(NoopStep::new(WriteStepId::ConflictRevoke)),
-            Box::new(NoopStep::new(WriteStepId::ExtractFacts)),
+            Box::new(ExtractFactsStep::new()),
             Box::new(NoopStep::new(WriteStepId::Disambiguate)),
             Box::new(NoopStep::new(WriteStepId::VersionChain)),
             Box::new(NoopStep::new(WriteStepId::AsyncEmbedding)),
@@ -201,6 +216,8 @@ impl OverGraphWriterBackend {
             flush_count: Arc::new(AtomicUsize::new(0)),
             write_gate: opts.write_gate,
             bm25: opts.bm25,
+            recent: Mutex::new(BTreeMap::new()),
+            hedge_seq: AtomicU64::new(0),
         }
     }
 
@@ -290,6 +307,7 @@ impl OverGraphWriterBackend {
         episode_id: &str,
         input: &WriteInput,
         tau_initial: f64,
+        entities: &[EntityCandidate],
     ) -> Result<(), StoreError> {
         let mut props = Props::new();
         props.insert("id".to_string(), PropValue::Str(episode_id.to_string()));
@@ -328,8 +346,201 @@ impl OverGraphWriterBackend {
             let _guard = self.lock_write();
             Self::upsert_episode_node(&self.store, episode_id.to_string(), props, dense)?;
             self.bm25_add(episode_id, &input.content);
+            // R9-9：写门内、EpisodeNode upsert 之后：实体（EntityNode+MENTIONS）→ 超边窗口
+            // 判定（HyperedgeNode+HYPEREDGE_MEMBER）。fail-open（失败只 eprintln，不改 outcome）。
+            self.write_entities(episode_id, input.created_at, entities);
+            self.write_hyperedges(episode_id, &input.source, input.created_at);
         }
         self.notify_write();
+        Ok(())
+    }
+
+    /// R9-9：实体落库（`EntityNode` + `MENTIONS` 边）；逐实体 fail-open。
+    ///
+    /// 生产路径经 [`Self::persist_episode`] 调用；`pub` 仅作 fail-open 单测 seam。
+    #[doc(hidden)]
+    pub fn write_entities(&self, episode_id: &str, now: f64, candidates: &[EntityCandidate]) {
+        for candidate in candidates {
+            if let Err(e) = self.write_one_entity(episode_id, now, candidate) {
+                eprintln!("writer: entity failed: {e}");
+            }
+        }
+    }
+
+    /// R9-9：单个实体落库（`Entity::new` 确定性 id + props 对齐 Python `create_entity`
+    /// + `MENTIONS` 边 EntityNode → EpisodeNode 幂等）。
+    fn write_one_entity(
+        &self,
+        episode_id: &str,
+        now: f64,
+        candidate: &EntityCandidate,
+    ) -> Result<(), StoreError> {
+        let entity = Entity::new(&candidate.name, &candidate.entity_type, now)
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        let ent_id = entity.id().0.clone();
+        let mut props = Props::new();
+        props.insert("id".to_string(), PropValue::Str(ent_id.clone()));
+        props.insert(
+            "name".to_string(),
+            PropValue::Str(entity.name().to_string()),
+        );
+        props.insert(
+            "norm_name".to_string(),
+            PropValue::Str(entity.norm_name().to_string()),
+        );
+        props.insert(
+            "entity_type".to_string(),
+            PropValue::Str(entity.entity_type().to_string()),
+        );
+        props.insert("archived".to_string(), PropValue::Bool(entity.archived()));
+        props.insert(
+            "created_at".to_string(),
+            PropValue::Float(entity.created_at()),
+        );
+        self.store
+            .upsert_node(NodeLabel::EntityNode, &ent_id, &props, None)?;
+        self.store.upsert_edge(
+            &NodeRef {
+                label: NodeLabel::EntityNode,
+                key: ent_id,
+            },
+            &NodeRef {
+                label: NodeLabel::EpisodeNode,
+                key: episode_id.to_string(),
+            },
+            &EdgeLabel::Mentions,
+            &Props::new(),
+        )?;
+        Ok(())
+    }
+
+    /// R9-9：超边自动创建（对齐 Python `_auto_create_hyperedges` 窗口语义 / 落库形状）。
+    ///
+    /// 窗口 = 同 source、`created_at >= now-3600`、排除自身、按 `created_at DESC` 前 20；
+    /// `recent` = window 中 `created_at >= now-300`（保持 DESC 序）。判定**后**才把 self 追加。
+    /// fail-open：任一超边创建失败只 eprintln，不阻塞主写。
+    ///
+    /// 生产路径经 [`Self::persist_episode`] 调用；`pub` 仅作单测 seam。
+    #[doc(hidden)]
+    pub fn write_hyperedges(&self, episode_id: &str, source: &str, now: f64) {
+        let mut guard = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+        let entries = guard.entry(source.to_string()).or_default();
+
+        // 每次判定前剪枝：`created_at < now-3600` 丢弃；每 source 最多保留最新 20 条。
+        let cutoff = now - HYPEREDGE_WINDOW_SECS;
+        entries.retain(|(ts, _)| *ts >= cutoff);
+        if entries.len() > HYPEREDGE_RECENT_CAP {
+            let drop_n = entries.len() - HYPEREDGE_RECENT_CAP;
+            entries.drain(0..drop_n);
+        }
+
+        // 窗口（排除自身，created_at DESC；同刻按插入序倒序 = 最新在前）前 20 条。
+        let mut ordered: Vec<(f64, usize, String)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, id))| id.as_str() != episode_id)
+            .map(|(idx, (ts, id))| (*ts, idx, id.clone()))
+            .collect();
+        ordered.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        let window: Vec<(f64, String)> = ordered
+            .into_iter()
+            .take(HYPEREDGE_RECENT_CAP)
+            .map(|(ts, _, id)| (ts, id))
+            .collect();
+        let window_ids: Vec<String> = window.iter().map(|(_, id)| id.clone()).collect();
+        let recent_ids: Vec<String> = window
+            .iter()
+            .filter(|(ts, _)| *ts >= now - HYPEREDGE_TEMPORAL_SECS)
+            .map(|(_, id)| id.clone())
+            .collect();
+
+        // temporal：recent>=2 → [self]+recent[:4]；recent==1 → [self, recent[0]]。
+        if recent_ids.len() >= 2 {
+            let mut members = vec![episode_id.to_string()];
+            members.extend(recent_ids.iter().take(4).cloned());
+            self.try_create_hyperedge("temporal", &members, now, source);
+        } else if recent_ids.len() == 1 {
+            let members = vec![episode_id.to_string(), recent_ids[0].clone()];
+            self.try_create_hyperedge("temporal", &members, now, source);
+        }
+        // episode：window>=4 → [self]+window[:7]。
+        if window_ids.len() >= 4 {
+            let mut members = vec![episode_id.to_string()];
+            members.extend(window_ids.iter().take(7).cloned());
+            self.try_create_hyperedge("episode", &members, now, source);
+        }
+
+        // 判定后把 self 追加进缓冲（保持最新 20 条）。
+        entries.push((now, episode_id.to_string()));
+        if entries.len() > HYPEREDGE_RECENT_CAP {
+            let drop_n = entries.len() - HYPEREDGE_RECENT_CAP;
+            entries.drain(0..drop_n);
+        }
+    }
+
+    /// fail-open 包装：失败只留痕（`eprintln`），不冒泡。
+    fn try_create_hyperedge(&self, htype: &str, members: &[String], now: f64, source: &str) {
+        if let Err(e) = self.create_hyperedge(htype, members, now, source) {
+            eprintln!("writer: hyperedge failed: {e}");
+        }
+    }
+
+    /// 落一条超边：`HyperedgeNode` props 对齐 Python `_persist_hyperedge`
+    /// + 每条成员 `HYPEREDGE_MEMBER` 边（HyperedgeNode → EpisodeNode，`upsert_edge` 幂等）。
+    fn create_hyperedge(
+        &self,
+        htype: &str,
+        members: &[String],
+        now: f64,
+        source: &str,
+    ) -> Result<(), StoreError> {
+        let seq = self.hedge_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("hedge:{}:{}", self.id_base, seq);
+        let metadata = if htype == "temporal" {
+            serde_json::json!({
+                "start_time": now - HYPEREDGE_TEMPORAL_SECS,
+                "end_time": now,
+            })
+        } else {
+            serde_json::json!({ "topic": format!("batch_{source}_{}", now as i64) })
+        };
+        let mut props = Props::new();
+        props.insert("id".to_string(), PropValue::Str(id.clone()));
+        props.insert("type".to_string(), PropValue::Str(htype.to_string()));
+        props.insert("created_at".to_string(), PropValue::Float(now));
+        props.insert("gate_value".to_string(), PropValue::Float(1.0));
+        props.insert("metadata".to_string(), PropValue::Str(metadata.to_string()));
+        props.insert(
+            "agent_scope".to_string(),
+            PropValue::Str("\"global\"".to_string()),
+        );
+        props.insert(
+            "source_agent_id".to_string(),
+            PropValue::Str("system".to_string()),
+        );
+        props.insert("source_timestamp".to_string(), PropValue::Float(0.0));
+        props.insert("supersession_of".to_string(), PropValue::Null);
+        self.store
+            .upsert_node(NodeLabel::HyperedgeNode, &id, &props, None)?;
+        let from = NodeRef {
+            label: NodeLabel::HyperedgeNode,
+            key: id,
+        };
+        for member in members {
+            self.store.upsert_edge(
+                &from,
+                &NodeRef {
+                    label: NodeLabel::EpisodeNode,
+                    key: member.clone(),
+                },
+                &EdgeLabel::HyperedgeMember,
+                &Props::new(),
+            )?;
+        }
         Ok(())
     }
 
@@ -349,15 +560,15 @@ impl WriterBackend for OverGraphWriterBackend {
             source: input.source.clone(),
             force_promote: input.force_promote,
         };
-        let mut outcome = match self.pipeline.run(&req) {
-            Ok(o) => o,
-            Err(e) => PipelineOutcome::Error(e.to_string()),
+        let (mut outcome, entities) = match self.pipeline.run_ctx(&req) {
+            Ok((o, ctx)) => (o, ctx.entities),
+            Err(e) => (PipelineOutcome::Error(e.to_string()), Vec::new()),
         };
         let tau_initial = *self.tau_initial.lock().unwrap();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let episode_id = format!("ep:{}:{}:{}", input.source, self.id_base, seq);
         if outcome == PipelineOutcome::Created
-            && let Err(e) = self.persist_episode(&episode_id, input, tau_initial)
+            && let Err(e) = self.persist_episode(&episode_id, input, tau_initial, &entities)
         {
             outcome = PipelineOutcome::Error(e.to_string());
         }
@@ -484,7 +695,8 @@ impl WriterBackend for OverGraphWriterBackend {
             metadata: input.metadata.clone(),
             created_at: input.created_at,
         };
-        match self.persist_episode(&episode_id, &wi, 1.0) {
+        let entities = extract_entity_candidates(&input.text);
+        match self.persist_episode(&episode_id, &wi, 1.0, &entities) {
             Ok(()) => MultimodalResult {
                 episode_id,
                 persisted: true,
