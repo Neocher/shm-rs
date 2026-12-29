@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use shm_http::Bm25Config;
+use shm_http::{Bm25Config, EntityConfig};
 use shm_server::config::{
     ApiConfig, Config, ConfigError, EF_SEARCH_DEFAULT, EF_SEARCH_ENV, EF_SEARCH_MAX,
     LLM_DEFAULT_QUEUE_CAPACITY, LlmConfig, Value, bm25_config_from, coerce_value,
-    ef_search_config_from, llm_config_from, parse_yaml, process_env,
+    ef_search_config_from, entity_config_from, llm_config_from, parse_yaml, process_env,
 };
 
 fn repo_defaults_path() -> PathBuf {
@@ -28,7 +28,7 @@ fn no_env() -> BTreeMap<String, String> {
 // ------------------------------------------------------------------ 断言 #1
 
 #[test]
-fn parses_full_defaults_yaml_242_lines() {
+fn parses_full_defaults_yaml_243_lines() {
     let path = repo_defaults_path();
     let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
     // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233；
@@ -38,10 +38,12 @@ fn parses_full_defaults_yaml_242_lines() {
     // R9-13 在既有 `llm:` 段内新增 llm.enabled / llm.queue_capacity 两键 → 240 + 2 = 242
     // （孔明 P2 裁定：行数断言按实际行数同步，非语义放宽；design 预估 243 为「新增 llm 段」
     //  假设，实际 defaults.yaml 已有 `llm:` 段 → 复用段落，行数 242）。
+    // R9-16 新增 retrieval.entity_enabled 一键 → 242 + 1 = 243
+    // （孔明 P2 基线纠正：242→243；唯一改动的既有断言，语义随配置文档化更新非放宽）。
     assert_eq!(
         text.lines().count(),
-        242,
-        "true defaults.yaml must be 242 lines"
+        243,
+        "true defaults.yaml must be 243 lines"
     );
 
     let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");
@@ -487,6 +489,68 @@ fn bm25_config_from_fallbacks() {
         default,
         "k1=0 / b<0 / top_k<0 回落默认"
     );
+}
+
+// ------------------------------------------------------------------ R9-16 retrieval.entity_enabled
+
+/// R9-16：`entity_config_from` 默认值（defaults.yaml `entity_enabled: true` + 复用
+/// `fusion_entity_topk=100`）。
+#[test]
+fn entity_config_from_defaults() {
+    let config = Config::load(&repo_defaults_path(), &no_env()).expect("load defaults.yaml");
+    assert_eq!(entity_config_from(&config), EntityConfig::default());
+    assert!(EntityConfig::default().enabled);
+    assert_eq!(EntityConfig::default().top_k, 100);
+    // 缺 retrieval 段 → 全默认。
+    let cfg = Config::from_yaml_str("api:\n  host: \"127.0.0.1\"\n", &no_env()).expect("parse");
+    assert_eq!(entity_config_from(&cfg), EntityConfig::default());
+}
+
+/// R9-16：`entity_config_from` 覆盖生效（enabled / fusion_entity_topk）+ 两段 env
+/// `SHM_RETRIEVAL__ENTITY_ENABLED` 自动可覆盖。
+#[test]
+fn entity_config_from_overrides_and_env() {
+    let yaml = "retrieval:\n  entity_enabled: false\n  fusion_entity_topk: 50\n";
+    let cfg = Config::from_yaml_str(yaml, &no_env()).expect("parse");
+    let got = entity_config_from(&cfg);
+    assert!(!got.enabled);
+    assert_eq!(got.top_k, 50);
+
+    // env `SHM_RETRIEVAL__ENTITY_ENABLED`（两段）覆盖 YAML 值。
+    let env_map = env(&[("SHM_RETRIEVAL__ENTITY_ENABLED", "false")]);
+    let cfg_env = Config::from_yaml_str(
+        "retrieval:\n  entity_enabled: true\n  fusion_entity_topk: 30\n",
+        &env_map,
+    )
+    .expect("parse with env");
+    let got_env = entity_config_from(&cfg_env);
+    assert!(
+        !got_env.enabled,
+        "env SHM_RETRIEVAL__ENTITY_ENABLED=false 生效"
+    );
+    assert_eq!(got_env.top_k, 30);
+}
+
+/// R9-16：`entity_config_from` 非法值回落默认（enabled 非 bool → true；
+/// fusion_entity_topk 非正/非整数/非数 → 100）。
+#[test]
+fn entity_config_from_fallbacks() {
+    let default = EntityConfig::default();
+    let bad = "retrieval:\n  entity_enabled: notabool\n  fusion_entity_topk: 0\n";
+    let cfg = Config::from_yaml_str(bad, &no_env()).expect("parse bad");
+    assert_eq!(entity_config_from(&cfg), default, "非法值全回落默认");
+
+    let bad_types = "retrieval:\n  fusion_entity_topk: xyz\n";
+    let cfg = Config::from_yaml_str(bad_types, &no_env()).expect("parse bad types");
+    assert_eq!(entity_config_from(&cfg), default, "非法类型全回落默认");
+
+    let frac = "retrieval:\n  fusion_entity_topk: 1.5\n";
+    let cfg = Config::from_yaml_str(frac, &no_env()).expect("parse frac");
+    assert_eq!(entity_config_from(&cfg), default, "非整数回落默认");
+
+    let neg = "retrieval:\n  fusion_entity_topk: -5\n";
+    let cfg = Config::from_yaml_str(neg, &no_env()).expect("parse neg");
+    assert_eq!(entity_config_from(&cfg), default, "负数回落默认");
 }
 
 // ------------------------------------------------------------------ R9-12 ef_search（T1/T2/T3/T3b）

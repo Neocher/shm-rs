@@ -24,6 +24,7 @@ use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::bm25::Bm25Index;
+use crate::entity_index::EntityIndex;
 use crate::fact_queue::FactQueueHandle;
 use crate::{
     DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
@@ -143,6 +144,10 @@ pub struct WriterOptions {
     ///
     /// 在写门 `lock_write()` 内、store 变更成功后更新（add/remove）；失败路径不触碰索引。
     pub bm25: Option<Arc<RwLock<Bm25Index>>>,
+    /// R9-16：实体内存索引（`None` → 不维护，既有行为零回归）。
+    ///
+    /// 在写门内、EntityNode/MENTIONS 落库成功后更新；失败路径不触碰。
+    pub entities: Option<Arc<RwLock<EntityIndex>>>,
     /// R9-13：LLM 事实抽取异步队列句柄（`None` → 不入队，既有行为零回归）。
     ///
     /// `run_pipeline` 在 `persist_episode` 成功（`Created`）且
@@ -163,6 +168,7 @@ impl Default for WriterOptions {
             flush_after_batch: true,
             write_gate: None,
             bm25: None,
+            entities: None,
             fact_queue: None,
         }
     }
@@ -183,6 +189,8 @@ pub struct OverGraphWriterBackend {
     flush_count: Arc<AtomicUsize>,
     write_gate: Option<Arc<Mutex<()>>>,
     bm25: Option<Arc<RwLock<Bm25Index>>>,
+    /// R9-16：实体内存索引（`None` → 不维护）。
+    entities: Option<Arc<RwLock<EntityIndex>>>,
     /// R9-13：LLM 事实抽取异步队列句柄（`None` → 不入队）。
     fact_queue: Option<FactQueueHandle>,
     /// R9-9：按 source 的进程内窗口缓冲（`(created_at, episode_id)`，插入序 ≈ 升序；
@@ -234,6 +242,7 @@ impl OverGraphWriterBackend {
             flush_count: Arc::new(AtomicUsize::new(0)),
             write_gate: opts.write_gate,
             bm25: opts.bm25,
+            entities: opts.entities,
             fact_queue: opts.fact_queue,
             recent: Mutex::new(BTreeMap::new()),
             hedge_seq: AtomicU64::new(0),
@@ -267,6 +276,17 @@ impl OverGraphWriterBackend {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .add(id, content);
+        }
+    }
+
+    /// R9-16：实体索引 upsert（`norm_name → entity_id`）；写门内、store 成功后调用。
+    /// 纯 `HashMap::insert`（不扩写门驻锁）。
+    fn entity_add(&self, norm_name: &str, entity_id: &str) {
+        if let Some(index) = &self.entities {
+            index
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(norm_name, entity_id);
         }
     }
 
@@ -380,8 +400,10 @@ impl OverGraphWriterBackend {
     #[doc(hidden)]
     pub fn write_entities(&self, episode_id: &str, now: f64, candidates: &[EntityCandidate]) {
         for candidate in candidates {
-            if let Err(e) = self.write_one_entity(episode_id, now, candidate) {
-                eprintln!("writer: entity failed: {e}");
+            match self.write_one_entity(episode_id, now, candidate) {
+                // R9-16：仅 store 写成功（EntityNode + MENTIONS 均落库）后增量更新索引。
+                Ok((norm, eid)) => self.entity_add(&norm, &eid),
+                Err(e) => eprintln!("writer: entity failed: {e}"),
             }
         }
     }
@@ -393,7 +415,7 @@ impl OverGraphWriterBackend {
         episode_id: &str,
         now: f64,
         candidate: &EntityCandidate,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(String, String), StoreError> {
         let entity = Entity::new(&candidate.name, &candidate.entity_type, now)
             .map_err(|e| StoreError::Other(e.to_string()))?;
         let ent_id = entity.id().0.clone();
@@ -421,7 +443,7 @@ impl OverGraphWriterBackend {
         self.store.upsert_edge(
             &NodeRef {
                 label: NodeLabel::EntityNode,
-                key: ent_id,
+                key: ent_id.clone(),
             },
             &NodeRef {
                 label: NodeLabel::EpisodeNode,
@@ -430,7 +452,7 @@ impl OverGraphWriterBackend {
             &EdgeLabel::Mentions,
             &Props::new(),
         )?;
-        Ok(())
+        Ok((entity.norm_name().to_string(), ent_id))
     }
 
     /// R9-9：超边自动创建（对齐 Python `_auto_create_hyperedges` 窗口语义 / 落库形状）。

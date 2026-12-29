@@ -3,7 +3,8 @@
 //! - [`OverGraphVectorCandidateSource`]（`CandidateSource`）：vector 路真实
 //!   （`embed(query)` → `OverGraphStore::vector_search_dense(100, None)`，默认
 //!   label=[EpisodeNode]，对齐 Python `vector_search_dense`）；bm25 路可选注入
-//!   （`with_bm25`；未注入 → 空，D2「无索引注入 / entity 空」）；entity 仍空。
+//!   （`with_bm25`；未注入 → 空，D2「无索引注入 / entity 空」）；entity 路可选注入
+//!   （R9-16 `with_entity_index` / `set_entity_index`；未注入 → 空，零回归）。
 //! - [`OverGraphRetrievalBackend`]（`RetrievalBackend`）：`retrieve` 委托
 //!   `FusionRetrievalBackend`（三路 FUSION，vector 通道真实）；`search_vector` 直调
 //!   `vector_search_dense`。
@@ -13,14 +14,16 @@
 //! 漂移：D6 写路径 `AsyncEmbedding=NoopStep` → 写入的 `EpisodeNode` 不含 dense_vector，
 //! 「写后立刻 retrieve 命中」只对预置 dense corpus 验证；D2 无索引注入时 bm25 空 / entity 空。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use shm_retrieval::budget::Clock as BudgetClock;
 use shm_retrieval::{Candidate, FusedItem, SRC_VECTOR};
-use shm_store::StoreError;
+use shm_store::{EdgeLabel, NodeLabel, NodeRef, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::bm25::{Bm25Index, DEFAULT_BM25_TOPK};
+use crate::entity_index::{DEFAULT_ENTITY_TOPK, EntityIndex, substring_eligible};
 use crate::vector_search::FUSION_VECTOR_TOPK;
 use crate::{
     CandidateSource, Embed, FusionRetrievalBackend, RetrievalBackend, RetrieveRequest,
@@ -55,6 +58,10 @@ pub struct OverGraphVectorCandidateSource {
     bm25: Option<Arc<RwLock<Bm25Index>>>,
     /// R9-7：BM25 通道候选深度（`query` 截断；默认 [`DEFAULT_BM25_TOPK`] = 100）。
     bm25_topk: usize,
+    /// R9-16：实体内存索引（`None` → entity 通道空，零回归）。
+    entities: Option<Arc<RwLock<EntityIndex>>>,
+    /// R9-16：实体通道候选深度（默认复用 `fusion_entity_topk` = 100）。
+    entity_topk: usize,
 }
 
 impl OverGraphVectorCandidateSource {
@@ -75,6 +82,8 @@ impl OverGraphVectorCandidateSource {
             last_vector_error,
             bm25: None,
             bm25_topk: DEFAULT_BM25_TOPK,
+            entities: None,
+            entity_topk: DEFAULT_ENTITY_TOPK,
         }
     }
 
@@ -94,6 +103,28 @@ impl OverGraphVectorCandidateSource {
     pub fn set_bm25_index(&mut self, index: Option<Arc<RwLock<Bm25Index>>>, top_k: usize) {
         self.bm25 = index;
         self.bm25_topk = if top_k == 0 { DEFAULT_BM25_TOPK } else { top_k };
+    }
+
+    /// R9-16：注入实体索引 + 候选深度（`top_k` 缺省/非正 → [`DEFAULT_ENTITY_TOPK`]）。
+    pub fn with_entity_index(
+        store: Arc<OverGraphStore>,
+        embed: Arc<dyn Embed>,
+        index: Arc<RwLock<EntityIndex>>,
+        top_k: usize,
+    ) -> Self {
+        let mut s = Self::new(store, embed);
+        s.set_entity_index(Some(index), top_k);
+        s
+    }
+
+    /// R9-16：设置/清空实体索引与候选深度（`top_k` 非正 → 默认 100）。
+    pub fn set_entity_index(&mut self, index: Option<Arc<RwLock<EntityIndex>>>, top_k: usize) {
+        self.entities = index;
+        self.entity_topk = if top_k == 0 {
+            DEFAULT_ENTITY_TOPK
+        } else {
+            top_k
+        };
     }
 
     fn set_error(&self, e: Option<String>) {
@@ -140,8 +171,77 @@ impl CandidateSource for OverGraphVectorCandidateSource {
         guard.query(query, self.bm25_topk)
     }
 
-    fn entity(&self, _query: &str) -> Vec<Candidate> {
-        Vec::new()
+    /// R9-16：entity 通道（实体名匹配 → `MENTIONS` 出边 → `EpisodeNode`）。
+    ///
+    /// - 未注入索引 → `[]`（零回归）。
+    /// - 候选 = 规则抽取精确查表 + 已知 `norm_name` 子串扫描（阈值 `>=2 CJK || >=3 ASCII`）。
+    /// - 读 `EntityNode --MENTIONS--> EpisodeNode`（**出边**，D-direction）且只取目标为
+    ///   `EpisodeNode` 的边；单实体读失败 fail-open（continue）。
+    /// - `score = k / total`（k = 命中该 episode 的实体数，total = 本次命中实体总数），clamp [0,1]。
+    fn entity(&self, query: &str) -> Vec<Candidate> {
+        let Some(index) = &self.entities else {
+            return Vec::new();
+        };
+        let guard = index
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut matched: HashSet<String> = HashSet::new();
+        // (1) 规则抽取（R9-9 纯函数）→ 精确 norm_name 查表。
+        for c in shm_engine::extract_entity_candidates(query) {
+            let norm = c.name.trim().to_lowercase();
+            if let Some(id) = guard.get(&norm) {
+                matched.insert(id.to_string());
+            }
+        }
+        // (2) 已知 norm_name 子串扫描（阈值门控；query 与 norm 均小写后 contains）。
+        let ql = query.to_lowercase();
+        for norm in guard.norm_names() {
+            if substring_eligible(norm)
+                && ql.contains(norm.as_str())
+                && let Some(id) = guard.get(norm)
+            {
+                matched.insert(id.to_string());
+            }
+        }
+        if matched.is_empty() {
+            return Vec::new();
+        }
+
+        // (3) entity_id → MENTIONS 出边 → EpisodeNode 集合（D-direction：出边非入边）。
+        let mut episode_hits: HashMap<String, usize> = HashMap::new();
+        for eid in &matched {
+            let node = NodeRef {
+                label: NodeLabel::EntityNode,
+                key: eid.clone(),
+            };
+            let Ok(edges) = self.store.edges(&node, Some(EdgeLabel::Mentions)) else {
+                continue; // fail-open：单实体读失败不影响其它实体
+            };
+            for e in edges {
+                if e.to.label == NodeLabel::EpisodeNode {
+                    *episode_hits.entry(e.to.key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // (4) score = 命中该 episode 的实体数 / 本次命中实体总数（clamp [0,1]）。
+        let total = matched.len().max(1) as f64;
+        let mut out: Vec<Candidate> = episode_hits
+            .into_iter()
+            .map(|(node_id, k)| Candidate {
+                node_id,
+                score: (k as f64 / total).clamp(0.0, 1.0),
+            })
+            .collect();
+        // score 降序 + node_id 升序（确定性）。
+        out.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+        out.truncate(self.entity_topk);
+        out
     }
 
     fn vector_unavailable(&self) -> bool {
@@ -173,7 +273,15 @@ impl OverGraphRetrievalBackend {
         embed: Box<dyn Embed>,
         clock: Arc<dyn BudgetClock>,
     ) -> Self {
-        Self::with_clock_and_bm25(store, embed, clock, None, DEFAULT_BM25_TOPK)
+        Self::with_clock_and_indexes(
+            store,
+            embed,
+            clock,
+            None,
+            DEFAULT_BM25_TOPK,
+            None,
+            DEFAULT_ENTITY_TOPK,
+        )
     }
 
     /// R9-7（P2/b）：注入 BM25 索引 + 候选深度（默认真实时钟）。
@@ -185,21 +293,63 @@ impl OverGraphRetrievalBackend {
         index: Arc<RwLock<Bm25Index>>,
         top_k: usize,
     ) -> Self {
-        Self::with_clock_and_bm25(
+        Self::with_clock_and_indexes(
             store,
             embed,
             Arc::new(SystemBudgetClock),
             Some(index),
             top_k,
+            None,
+            DEFAULT_ENTITY_TOPK,
         )
     }
 
-    fn with_clock_and_bm25(
+    /// R9-16：注入 BM25 + 实体索引（默认真实时钟；任一为 `None` → 该通道空）。
+    pub fn with_bm25_and_entity(
+        store: Arc<OverGraphStore>,
+        embed: Box<dyn Embed>,
+        bm25: Option<Arc<RwLock<Bm25Index>>>,
+        bm25_topk: usize,
+        entity: Option<Arc<RwLock<EntityIndex>>>,
+        entity_topk: usize,
+    ) -> Self {
+        Self::with_clock_and_indexes(
+            store,
+            embed,
+            Arc::new(SystemBudgetClock),
+            bm25,
+            bm25_topk,
+            entity,
+            entity_topk,
+        )
+    }
+
+    /// R9-16：仅注入实体索引（无 BM25；默认真实时钟）。
+    pub fn with_entity_index(
+        store: Arc<OverGraphStore>,
+        embed: Box<dyn Embed>,
+        index: Arc<RwLock<EntityIndex>>,
+        top_k: usize,
+    ) -> Self {
+        Self::with_clock_and_indexes(
+            store,
+            embed,
+            Arc::new(SystemBudgetClock),
+            None,
+            DEFAULT_BM25_TOPK,
+            Some(index),
+            top_k,
+        )
+    }
+
+    fn with_clock_and_indexes(
         store: Arc<OverGraphStore>,
         embed: Box<dyn Embed>,
         clock: Arc<dyn BudgetClock>,
         bm25: Option<Arc<RwLock<Bm25Index>>>,
-        top_k: usize,
+        bm25_topk: usize,
+        entity: Option<Arc<RwLock<EntityIndex>>>,
+        entity_topk: usize,
     ) -> Self {
         let embed: Arc<dyn Embed> = Arc::from(embed);
         let last_vector_error = Arc::new(Mutex::new(None));
@@ -208,7 +358,8 @@ impl OverGraphRetrievalBackend {
             Arc::clone(&embed),
             Arc::clone(&last_vector_error),
         );
-        source.set_bm25_index(bm25, top_k);
+        source.set_bm25_index(bm25, bm25_topk);
+        source.set_entity_index(entity, entity_topk);
         let fusion = FusionRetrievalBackend::new(Box::new(source), clock);
         Self {
             fusion,

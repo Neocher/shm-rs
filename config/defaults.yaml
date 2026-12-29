@@ -128,6 +128,7 @@ retrieval:
   fusion_vector_topk: 100        # FUSION 向量通道 FAISS 检索深度
   fusion_bm25_topk: 100          # FUSION BM25 通道候选深度
   fusion_entity_topk: 100        # FUSION 实体通道候选深度（GQL LIMIT 走 k*2）
+  entity_enabled: true           # R9-16 实体索引通道开关（默认 true；深度复用 fusion_entity_topk）
   # 【P0 达摩院收敛】扩池后跨通道近重复去重（仅 FUSION 生效）：归一化文本字符
   # bigram Jaccard ≥ fusion_dedup_threshold 判近重复，贪心保留融合分最高代表项，
   # 防近重复项把有效证据挤出 top-40；短文本跳过防误杀；异常静默降级原列表
