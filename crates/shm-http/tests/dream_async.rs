@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 
 use serde_json::Value;
 use shm_engine::dream::{DreamSchedulerConfig, TriggerMode};
@@ -468,4 +468,227 @@ fn background_success_matches_inline_candidate_shape() {
     .into_iter()
     .collect();
     assert_eq!(rec.stats, expected);
+}
+
+// ── #9 硬要求 1 并发交错：旧 epoch 收口与新 epoch 受理在两锁之间交错 ────────
+//
+// 两把锁（lock1 判 epoch 后释放，再 complete/abort）的实现在「A 已判 epoch 相等、
+// 尚未 finish；B begin_reset 受理新 epoch」窗口里，会让旧 epoch 的 finish 清掉新 job 的
+// is_running。单锁实现下两种线性化顺序（A 先 / B 先）都保持 is_running=true。
+#[test]
+fn concurrent_reset_never_loses_is_running_to_stale_completion() {
+    const ROUNDS: usize = 20_000;
+
+    let shared = Arc::new(DreamShared::new(0.0));
+    let old_epoch_slot = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(Barrier::new(3));
+
+    // 线程 A：旧 epoch 收口（偶数轮 complete_if_epoch、奇数轮 abort_if_epoch）。
+    let a = {
+        let shared = Arc::clone(&shared);
+        let slot = Arc::clone(&old_epoch_slot);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                barrier.wait();
+                let old = slot.load(Ordering::SeqCst);
+                if round % 2 == 0 {
+                    shared.complete_if_epoch(old, 0.0);
+                } else {
+                    shared.abort_if_epoch(old, 0.0);
+                }
+                barrier.wait();
+            }
+        })
+    };
+    // 线程 B：reset 受理新 epoch（单锁 begin_reset）。
+    let b = {
+        let shared = Arc::clone(&shared);
+        let slot = Arc::clone(&old_epoch_slot);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                let old = slot.load(Ordering::SeqCst);
+                let new_epoch = shared.begin_reset();
+                assert_eq!(
+                    new_epoch,
+                    old + 1,
+                    "begin_reset 必须在锁内推进 epoch（旧={old}）"
+                );
+                barrier.wait();
+            }
+        })
+    };
+
+    for round in 0..ROUNDS {
+        // 归一：清 is_running（可能 +1 run_count，取基线）。
+        let cur = shared.current_epoch();
+        shared.complete_if_epoch(cur, 0.0);
+        let old_epoch = shared.begin_explicit().expect("旧 job 受理");
+        let base_count = shared.snapshot().run_count;
+        old_epoch_slot.store(old_epoch, Ordering::SeqCst);
+        barrier.wait(); // 释放 A、B
+        barrier.wait(); // 等 A、B 完成本轮
+
+        assert!(
+            shared.is_running(),
+            "round {round}: 新 epoch 的 is_running 被旧 epoch 的收口清掉（epoch 守卫与 finish 非同一把锁）"
+        );
+        let count = shared.snapshot().run_count;
+        // 偶数轮（complete）：A 先于 B 时合法 +1；奇数轮（abort）永不 +1。
+        let max_delta = if round % 2 == 0 { 1 } else { 0 };
+        assert!(
+            count >= base_count && count <= base_count + max_delta,
+            "round {round}: run_count 被旧 epoch 越界增加（delta={})",
+            count - base_count
+        );
+    }
+
+    a.join().expect("A 线程");
+    b.join().expect("B 线程");
+    // 每轮：main begin_explicit(+1) + B begin_reset(+1)。
+    assert_eq!(shared.current_epoch() as usize, ROUNDS * 2);
+}
+
+// ── #10 B2 并发：并发 tick 与 reset 竞争时，reset 每次都必须推进 epoch ──────
+//
+// 旧实现（force_stop + begin_explicit 两次加锁）：tick 可在两锁之间把 is_running 置回
+// true → begin_explicit 返回 None → reset 不推进 epoch（返回旧 epoch 的 running 且不派发）。
+#[test]
+fn concurrent_tick_never_swallows_reset_epoch() {
+    let (shared, _jobs) = capture_shared();
+    let cfg = default_scheduler_cfg();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let shared = shared.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                // now=601：min_interval 600s / idle 300s 均满足；只要 is_running=false 就抢占成 idle。
+                let _ = shared.tick_with_epoch(601.0, &cfg);
+            }
+        })
+    };
+
+    let rounds: u64 = 5_000;
+    for i in 1..=rounds {
+        let epoch = shared.begin_reset();
+        assert_eq!(
+            epoch, i,
+            "reset 必须每次推进 epoch（不得被并发 tick 抢走 is_running）"
+        );
+        assert!(shared.is_running(), "reset 受理后必须处于 running");
+    }
+    stop.store(true, Ordering::SeqCst);
+    ticker.join().expect("ticker 线程");
+    assert_eq!(shared.current_epoch(), rounds);
+}
+
+// ── #11 孔明补充 2：调度线程 idle dream 在跑（epoch=0）时 /dream/reset ───────
+#[test]
+fn reset_while_idle_dream_running_dispatches_new_epoch_job() {
+    let audit = Arc::new(CountingAudit {
+        appends: AtomicUsize::new(0),
+    });
+    let audit_dyn: Arc<dyn AuditBackend> = audit.clone();
+    let (dream, jobs) = capture_shared();
+    let ctx = make_ctx(
+        fixed_clock(0),
+        dream,
+        Box::new(AuditStore { audit: audit_dyn }),
+    );
+
+    // 调度线程 idle dream 抢先触发：is_running=true、epoch=0（不经 spawner）。
+    let cfg = default_scheduler_cfg();
+    let (mode, idle_epoch) = ctx
+        .dream
+        .tick_with_epoch(601.0, &cfg)
+        .expect("推进 min_interval+idle 后触发");
+    assert_eq!(mode, TriggerMode::Idle);
+    assert_eq!(idle_epoch, 0, "idle dream 未受理 explicit → epoch=0");
+    assert_eq!(jobs_len(&jobs), 0, "idle dream 不经 spawner 派发");
+
+    // /dream/reset：单锁 begin_reset → epoch=1 → 立即 200 新 epoch dream_id + 派发新 job。
+    let resp = handle(post("/dream/reset", "{}"), &admin_cfg(), &ctx);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(
+        resp.body, "{\"dream_id\":\"dream_0_1\",\"status\":\"running\",\"error\":null}",
+        "reset 必须返回新 epoch 的 dream_id"
+    );
+    assert_eq!(jobs_len(&jobs), 1, "reset 必须派发新 job");
+    assert_eq!(ctx.dream.current_epoch(), 1);
+
+    // 旧 idle job 完成：stale → false；不清新 job is_running、不 +run_count。
+    assert!(
+        !ctx.dream.complete_if_epoch(idle_epoch, 601.0),
+        "旧 idle dream 收口必须被守卫吞掉"
+    );
+    let st = ctx.dream.state();
+    assert!(
+        st.scheduler.is_running,
+        "旧 idle dream 不得误清新 job 的 is_running"
+    );
+    assert_eq!(st.run_count, 0, "旧 idle dream 不得误 +1");
+
+    // 新 job 完成：+1 + 候选 + audit。
+    take_job(&jobs)();
+    let st = ctx.dream.state();
+    assert_eq!(st.run_count, 1, "新 job 完成后 +1");
+    assert!(!st.scheduler.is_running);
+    let cands = ctx.candidates.list(10);
+    assert_eq!(cands.len(), 1, "新 job 落候选");
+    assert_eq!(cands[0].dream_id, "dream_0_1");
+    assert_eq!(audit.appends.load(Ordering::SeqCst), 1, "新 job 追加 audit");
+}
+
+// ── #12 M6：旧 epoch panic 不得写/覆盖新 epoch 的 last_error ────────────────
+#[test]
+fn stale_panic_does_not_overwrite_new_epoch_last_error() {
+    let (dream, jobs) = capture_shared();
+    let ctx = make_ctx(
+        fixed_clock(0),
+        dream.with_source(Arc::new(PanicSource)),
+        Box::new(AuditStore {
+            audit: Arc::new(CountingAudit {
+                appends: AtomicUsize::new(0),
+            }),
+        }),
+    );
+
+    // 旧 job（epoch=1）受理后被 reset 取代（epoch=2）。
+    let r1 = handle(post("/memories/dream/trigger", "{}"), &admin_cfg(), &ctx);
+    assert_eq!(r1.status, 200, "{}", r1.body);
+    let r2 = handle(post("/dream/reset", "{}"), &admin_cfg(), &ctx);
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    assert_eq!(
+        r2.body,
+        "{\"dream_id\":\"dream_0_2\",\"status\":\"running\",\"error\":null}"
+    );
+    assert_eq!(jobs_len(&jobs), 2);
+
+    // 旧 job panic：abort_if_epoch(1)=false → record_error_if_epoch(1,"panic") 必须被拒。
+    take_job(&jobs)();
+    let st = ctx.dream.state();
+    assert!(
+        st.scheduler.is_running,
+        "旧 epoch panic 不得清新 job 的 is_running"
+    );
+    assert_eq!(
+        st.last_error, None,
+        "旧 epoch panic 不得写新 epoch 的 last_error"
+    );
+    // 直接调守卫版（M6 变异点）：必须返回 false、不得覆盖。
+    assert!(!ctx.dream.record_error_if_epoch(1, "panic"));
+    assert_eq!(ctx.dream.last_error(), None);
+
+    // 新 epoch panic：正常 abort + record_error("panic")。
+    take_job(&jobs)();
+    let st = ctx.dream.state();
+    assert!(
+        !st.scheduler.is_running,
+        "新 epoch panic 后 is_running 必须释放"
+    );
+    assert_eq!(st.last_error.as_deref(), Some("panic"));
+    assert_eq!(st.run_count, 0, "panic 不计数");
 }

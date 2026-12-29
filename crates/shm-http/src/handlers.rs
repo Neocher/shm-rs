@@ -1426,19 +1426,18 @@ pub fn dream_trigger(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespons
 
 /// POST /dream/reset
 ///
-/// `force_stop`（只清 `is_running`，D4）→ 重新受理（新 epoch，旧 job 收口被 stale 守卫
-/// 吞掉）→ 立即回 `200 {dream_id, status:"running", error:null}` + 派发后台 job。
-/// 不可用 → 503。
+/// **单锁原子** `begin_reset()`（清 `is_running` + 置位 + `run_epoch += 1` 同一把锁内，
+/// 返修 B2：不再 `force_stop()` → `begin_explicit()` 两次加锁，调度线程 `tick_with_epoch`
+/// 无窗口可抢 `is_running` 导致 reset 不推进 epoch）→ 立即回
+/// `200 {dream_id, status:"running", error:null}` + 派发后台 job（旧 job 收口被 stale 守卫
+/// 吞掉，D7）。不可用 → 503。
 pub fn dream_reset(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     if !ctx.dream.is_available() {
         return unavailable("Dream scheduler not available");
     }
     let now_u = ctx.now();
-    ctx.dream.force_stop();
-    match ctx.dream.begin_explicit() {
-        None => running_without_spawn(ctx, now_u),
-        Some(epoch) => accept_explicit_dream(ctx, now_u, epoch),
-    }
+    let epoch = ctx.dream.begin_reset();
+    accept_explicit_dream(ctx, now_u, epoch)
 }
 
 /// GET /dream/candidates

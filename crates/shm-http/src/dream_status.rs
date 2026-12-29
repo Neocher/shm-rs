@@ -249,6 +249,22 @@ impl DreamShared {
         self.lock().scheduler.is_running = false;
     }
 
+    /// 后台 reset 的**锁内原子**受理（R9-4 返修 B2 / 孔明补充 1）：单次加锁内
+    /// `{ 若 is_running → 清为 false；is_running = true；run_epoch += 1；返回新 epoch }`。
+    ///
+    /// 等价于 `force_stop()` + `begin_explicit()` 合并为同一把锁（两次加锁时调度线程
+    /// `tick_with_epoch` 可在两锁之间抢到 `is_running` → `begin_explicit()` 返回 `None`
+    /// → reset 不推进 epoch、不派发新 job）。不动 `last_run_time` / `last_error`。
+    pub fn begin_reset(&self) -> u64 {
+        let mut s = self.lock();
+        if s.scheduler.is_running {
+            s.scheduler.is_running = false;
+        }
+        s.scheduler.is_running = true;
+        s.run_epoch += 1;
+        s.run_epoch
+    }
+
     /// 取锁（中毒 → `into_inner`，不 panic；硬要求 3）。
     fn lock(&self) -> MutexGuard<'_, DreamState> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
