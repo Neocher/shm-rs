@@ -489,8 +489,18 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
 /// R6：四个 dream 键读共享快照 `ctx.dream`（scheduler 线程写）：`dream_scheduler_running`
 /// = `scheduler.is_running`；`last_dream_time` 未跑过 `null` / 跑过数字（f64）；
 /// `dream_run_count` u64；`write_queue` 恒 `{}`（无写队列，D4）。
+///
+/// R9-11：`uptime_seconds` = `ctx.uptime()`（`{u}.0` 恒浮点串）；`memory` 读
+/// `/proc/self/status`（`rss_mb`/`vms_mb`/`memory_status`），读失败只输出
+/// `{"memory_status":"unknown"}`（省略 rss_mb/vms_mb，保 golden 必现键）。
 pub fn health(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    HttpResponse::json(200, health_body(ctx, crate::procfs::read_mem_info()))
+}
+
+/// `/health` 响应体拼装（纯函数；`mem = None` 走读失败分支，供 unit 测 T15）。
+fn health_body(ctx: &crate::AppContext, mem: Option<crate::procfs::MemInfo>) -> String {
     let now = ctx.now() as f64;
+    let uptime = format!("{}.0", ctx.uptime());
     let snap = ctx.dream.snapshot();
     let last_dream_time = match snap.last_dream_time {
         Some(t) if t.is_finite() => format!("{t}"),
@@ -499,27 +509,38 @@ pub fn health(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     // R8W-1：真实后端经 `StoreBackend::health_stats` 提供统计；占位后端 `None` → 保留硬编码 0
     // （既有 in-memory `/health` 测试零回归）。
     let stats = ctx.store.health_stats().unwrap_or_default();
-    let body = format!(
+    // R9-11：memory 读成功 → {rss_mb,vms_mb,memory_status}；读失败 → 仅 {memory_status:"unknown"}。
+    let memory = match mem {
+        Some(m) => format!(
+            "{{\"rss_mb\":{:.2},\"vms_mb\":{:.2},\"memory_status\":\"{}\"}}",
+            m.rss_mb,
+            m.vms_mb,
+            crate::procfs::memory_status_of(Some(m.rss_mb))
+        ),
+        None => "{\"memory_status\":\"unknown\"}".to_string(),
+    };
+    format!(
         concat!(
             "{{\"status\":\"ok\",\"graph_connected\":true,\"faiss_loaded\":true,",
             "\"dream_scheduler_running\":{},\"timestamp\":{},",
-            "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":0.0,",
+            "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":{},",
             "\"vector_index_size\":{},\"faiss_index_size\":0,\"chain_verified\":true,",
             "\"node_count\":{},\"hyperedge_count\":{},\"last_dream_time\":{},\"dream_run_count\":{},",
             "\"circuit_breaker\":{{\"state\":\"not_configured\"}},",
-            "\"memory\":{{\"memory_status\":\"unknown\"}},\"write_queue\":{{}}}}}}"
+            "\"memory\":{},\"write_queue\":{{}}}}}}"
         ),
         snap.running,
         now,
         VERSION,
         VERSION_NAME,
+        uptime,
         stats.vector_index_size,
         stats.node_count,
         stats.hyperedge_count,
         last_dream_time,
-        snap.run_count
-    );
-    HttpResponse::json(200, body)
+        snap.run_count,
+        memory
+    )
 }
 
 /// GET /api/health（轻量探活，恒 200；恰好 3 键）。
@@ -2742,4 +2763,46 @@ pub fn conflicts_reconcile_log(req: &HttpRequest, _ctx: &crate::AppContext) -> H
         200,
         "{\"reconciler_log\":[],\"reconciler_stats\":{},\"tx_manager_log\":[],\"total_reconciler\":0,\"total_tx_manager\":0}",
     )
+}
+
+#[cfg(test)]
+mod health_body_tests {
+    use super::health_body;
+    use crate::{Clock, FixedClock, test_context};
+    use std::sync::Arc;
+
+    /// T15（R9-11）：读 `/proc` 失败（`mem = None`）→ `memory` 只有 `memory_status:"unknown"`，
+    /// 无 `rss_mb` / `vms_mb`；其余 golden 必现键仍齐。
+    #[test]
+    fn t15_health_body_read_failure_omits_rss_and_reports_unknown() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(0));
+        let ctx = test_context(clock);
+        let body = health_body(&ctx, None);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("health body is JSON");
+        assert_eq!(v["status"].as_str(), Some("ok"));
+        let mem = v["stats"]["memory"].as_object().expect("memory object");
+        assert_eq!(
+            mem.get("memory_status").and_then(|x| x.as_str()),
+            Some("unknown"),
+            "read failure must report unknown: {body}"
+        );
+        assert!(!mem.contains_key("rss_mb"), "must omit rss_mb: {body}");
+        assert!(!mem.contains_key("vms_mb"), "must omit vms_mb: {body}");
+        // 必现键（除 memory 两键外）不丢
+        for path in [
+            "stats.version",
+            "stats.uptime_seconds",
+            "stats.vector_index_size",
+            "stats.node_count",
+            "stats.circuit_breaker",
+            "stats.write_queue",
+        ] {
+            let mut cur = &v;
+            for seg in path.split('.') {
+                cur = cur
+                    .get(seg)
+                    .unwrap_or_else(|| panic!("missing {path} in read-failure body: {body}"));
+            }
+        }
+    }
 }

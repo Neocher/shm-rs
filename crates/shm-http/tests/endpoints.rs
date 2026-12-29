@@ -177,7 +177,17 @@ fn health_keyset_matches_golden_recursively() {
     let mut extras = Vec::new();
     walk_trie(&v, "", &trie, &mut leaves, &mut extras);
 
-    // 不多：任何层级都不允许多发键（含 stats.* / stats.memory.* 深层）
+    // R9-11（孔明裁定 A）：`stats.memory.rss_mb` / `stats.memory.vms_mb` 是两个「易变真值」字段——
+    // golden/health.json 生成时把 `stats.memory` 折叠为 `memory_status`（易变），但 Python 真值
+    // 确实返回 rss_mb/vms_mb（observability/health.py:205-206）。恰好这两条允许为额外键；
+    // 其余任何层级的多发键仍失败。
+    const VOLATILE_MEMORY_EXTRAS: [&str; 2] = ["stats.memory.rss_mb", "stats.memory.vms_mb"];
+    let extras: Vec<String> = extras
+        .into_iter()
+        .filter(|p| !VOLATILE_MEMORY_EXTRAS.contains(&p.as_str()))
+        .collect();
+
+    // 不多：除上面两条易变真值外，任何层级都不允许多发键（含 stats.* / stats.memory.* 深层）
     assert!(
         extras.is_empty(),
         "unexpected extra health keys: {extras:?}"
@@ -201,9 +211,22 @@ fn health_keyset_matches_golden_recursively() {
     assert_eq!(top, expected_top, "top-level key set drift");
 
     // 深层键确实存在（抓「只比顶层」的假绿）
-    assert_eq!(
-        v["stats"]["memory"]["memory_status"].as_str(),
-        Some("unknown")
+    // P6（R9-11）：memory 接真值 → Linux 读 /proc/self/status 得 rss_mb/vms_mb；
+    // 测试进程 RSS ≪ 6144MB → memory_status "ok"（原 "unknown" 是 R3 占位）。
+    assert_eq!(v["stats"]["memory"]["memory_status"].as_str(), Some("ok"));
+    assert!(
+        v["stats"]["memory"]["rss_mb"]
+            .as_f64()
+            .is_some_and(|x| x > 0.0),
+        "rss_mb must be > 0: {}",
+        v["stats"]["memory"]
+    );
+    assert!(
+        v["stats"]["memory"]["vms_mb"]
+            .as_f64()
+            .is_some_and(|x| x > 0.0),
+        "vms_mb must be > 0: {}",
+        v["stats"]["memory"]
     );
     assert!(v["stats"]["circuit_breaker"].is_object());
     assert!(v["stats"]["write_queue"].is_object());
