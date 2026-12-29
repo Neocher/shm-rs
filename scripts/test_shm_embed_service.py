@@ -35,7 +35,7 @@ class ShmEmbedServiceTest(unittest.TestCase):
         self.assertGreater(len(self.text.strip()), 0)
 
     def test_u2_execstart_points_to_python_shm_embed_with_port_18091(self):
-        """U2：ExecStart 指向 python3.12 shm_embed.py --port 18091（抓：入口/端口漂移）。"""
+        """U2：ExecStart 指向 python3.12 shm_embed.py --port 18091 --device cuda（抓：入口/端口/device 漂移）。"""
         exec_lines = [ln for ln in self.lines if ln.startswith("ExecStart=")]
         self.assertEqual(len(exec_lines), 1, "ExecStart 必须且只有一行")
         exec_start = exec_lines[0]
@@ -43,6 +43,8 @@ class ShmEmbedServiceTest(unittest.TestCase):
         self.assertIn("shm_embed.py", exec_start)
         self.assertIn("--port 18091", exec_start)
         self.assertNotIn("run_server.py", exec_start)
+        self.assertIn("--device cuda", exec_start)   # 新增：抓「缺 --device cuda / 回退 cpu」
+        self.assertNotIn("--device cpu", exec_start) # 新增：抓「显式写了 cpu」（防回归）
 
     def test_u3_working_directory_is_python_repo(self):
         """U3：WorkingDirectory 含 Python 仓（抓：cwd 错 → 找不到 embedding.encoder）。"""

@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/home/user/.local/bin/python3.12 /home/user/shm-rs/scripts/shm_embed.py --port 18091
+ExecStart=/home/user/.local/bin/python3.12 /home/user/shm-rs/scripts/shm_embed.py --port 18091 --device cuda
 WorkingDirectory=/home/user/self-evolving-hypergraph-memory
 Environment=SHM_PYTHON_REPO=/home/user/self-evolving-hypergraph-memory
 Restart=on-failure

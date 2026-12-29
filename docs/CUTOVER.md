@@ -154,3 +154,12 @@ python3 scripts/rollback_drill.py --apply --root <tmp>    # 演练还原 + 写 d
 演练只做本地可判定检查（备份存在 + checksum 匹配 + 状态置 `rolled_back`）；
 **真实 Python 主服务健康由 operator 确认**（见上文回滚步骤的 systemd 手工步骤），
 脚本不触网、不碰生产 `data/`、不碰 systemctl、不伪造「已切回」。
+
+### sidecar embedding device（GPU）口径
+
+1. 生产实际用 systemd `drop-in`（`~/.config/systemd/user/shm-embed.service.d/10-cuda.conf`，`ExecStart=... --device cuda`）；仓库 unit 已同步 `--device cuda`，与 drop-in 一致。运维过渡步骤（仅操作员执行，脚本不代跑）：把仓库 unit 拷到 `~/.config/systemd/user/shm-embed.service` → `rm` 该 drop-in → `systemctl --user daemon-reload` → 重启 sidecar 一次 → 验证 `systemctl --user cat shm-embed.service`、`curl -s 127.0.0.1:18091/health`、日志 `requested=cuda → cuda`、embed 单条延迟仍 ~7ms。
+2. `--device cuda` 在 GPU 不可用 / 未编译 CUDA 时不会硬失败：`embedding/encoder.py::_resolve_device` 对 `"cuda"` 先看 `torch.cuda.is_available()`，为假则静默**降级 cpu**。
+3. 验证 cuda 生效：`curl -s 127.0.0.1:18091/health`，并看 sidecar 日志 `Embedding device resolved: requested=cuda → cuda`；若日志出现 `requested=cuda → cpu` 即已回退 cpu（GPU 未生效）。
+4. **单实例**：sidecar 恒 1 实例（权重常驻，多实例近似线性涨内存，见 R9-14 报告「实例数」结论），禁止手动再起第二个 sidecar。
+5. 内存数字引用 R9-14 报告 `benchmarks/embed_memory_eval.json`（bge-m3 权重 + ORT arena + Python 基础；cuda 路径走 ST PyTorch fp16、跳过 CPU-only ONNX）。
+6. `MemoryHigh`/`MemoryMax` 资源限制 **MemoryHigh 另立任务**，本任务不改 unit 任何资源字段。
