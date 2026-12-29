@@ -13,11 +13,11 @@ use std::time::Duration;
 use shm_http::{
     AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, EvidenceFile,
     FileDreamCandidateStore, HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend,
-    OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions,
+    OverGraphStoreBackend, OverGraphWriterBackend, WriterOptions, build_bm25_index_for_config,
 };
 use shm_server::config::{
-    Config, flush_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
-    resolve_data_dir,
+    Config, bm25_config_from, flush_config_from, parse_embed_endpoint, process_env,
+    process_env_with_dev_mode, resolve_data_dir,
 };
 use shm_server::flush::{FlushCounters, spawn_flush_scheduler_with_gate};
 use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
@@ -51,6 +51,7 @@ fn run() -> Result<(), String> {
 
     let dream_cfg = scheduler::dream_config_from(&config);
     let flush_cfg = flush_config_from(&config);
+    let bm25_cfg = bm25_config_from(&config);
     let (max_duration, cpu_affinity, memory_limit) = scheduler::recorded_only(&config);
 
     // R8W-1（design §2）：SHM_DATA_DIR 优先（缺省 `./data`），DB = `{data_dir}/shm_overgraph_db`；
@@ -62,6 +63,31 @@ fn run() -> Result<(), String> {
     // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
     let store = OverGraphStore::open_locked(&db_path)
         .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    // R9-7（P3/P4）：BM25 内存倒排索引——启动建（fail-open：读错 → WARNING + 空索引，不阻断启动）。
+    // `bm25_enabled=false` → 不建索引、不注入（bm25 通道空 = 现状零回归）。
+    let build_start = std::time::Instant::now();
+    let bm25 = build_bm25_index_for_config(&store, &bm25_cfg);
+    let build_ms = build_start.elapsed().as_millis();
+    match &bm25 {
+        Some(index) => {
+            let stats = index
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stats();
+            eprintln!(
+                "shm-server bm25: built index of {} docs in {build_ms}ms ({} terms, {} postings \
+                 entries, ~{} bytes, k1={}, b={}, top_k={})",
+                stats.total_docs,
+                stats.terms,
+                stats.postings_entries,
+                stats.estimated_bytes,
+                bm25_cfg.k1,
+                bm25_cfg.b,
+                bm25_cfg.top_k,
+            );
+        }
+        None => eprintln!("shm-server bm25: disabled (retrieval.bm25_enabled=false)"),
+    }
     // R8W-3：dream 真实数据源（`store.clone()` 共享 DatabaseEngine 句柄；原实例仍持 flock）。
     let dream_source: Arc<dyn DreamDataSource> =
         Arc::new(OverGraphDreamDataSource::new(store.clone()));
@@ -97,12 +123,21 @@ fn run() -> Result<(), String> {
             on_write: Some(on_write),
             flush_after_batch: flush_cfg.flush_after_batch,
             write_gate: Some(Arc::clone(&write_gate)),
+            bm25: bm25.clone(),
             ..WriterOptions::default()
         },
     );
     let mut shared_store = writer.store();
     let store_backend = OverGraphStoreBackend::with_audit(Arc::clone(&shared_store), audit);
-    let retrieval = OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed));
+    let retrieval = match bm25.clone() {
+        Some(index) => OverGraphRetrievalBackend::with_bm25(
+            Arc::clone(&shared_store),
+            Box::new(embed),
+            index,
+            bm25_cfg.top_k,
+        ),
+        None => OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed)),
+    };
 
     let server = Server::bind(&api.host, api.port)
         .map_err(|e| format!("bind {}:{} failed: {e}", api.host, api.port))?;

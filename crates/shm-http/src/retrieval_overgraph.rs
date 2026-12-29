@@ -2,8 +2,8 @@
 //!
 //! - [`OverGraphVectorCandidateSource`]（`CandidateSource`）：vector 路真实
 //!   （`embed(query)` → `OverGraphStore::vector_search_dense(100, None)`，默认
-//!   label=[EpisodeNode]，对齐 Python `vector_search_dense`）；bm25/entity 空（D9：
-//!   无 BM25 索引 / 实体检索）。
+//!   label=[EpisodeNode]，对齐 Python `vector_search_dense`）；bm25 路可选注入
+//!   （`with_bm25`；未注入 → 空，D2「无索引注入 / entity 空」）；entity 仍空。
 //! - [`OverGraphRetrievalBackend`]（`RetrievalBackend`）：`retrieve` 委托
 //!   `FusionRetrievalBackend`（三路 FUSION，vector 通道真实）；`search_vector` 直调
 //!   `vector_search_dense`。
@@ -11,15 +11,16 @@
 //!   vector 通道空（软降级 200，`degraded` 由管线预算决定）。
 //!
 //! 漂移：D6 写路径 `AsyncEmbedding=NoopStep` → 写入的 `EpisodeNode` 不含 dense_vector，
-//! 「写后立刻 retrieve 命中」只对预置 dense corpus 验证；D9 bm25/entity 通道空。
+//! 「写后立刻 retrieve 命中」只对预置 dense corpus 验证；D2 无索引注入时 bm25 空 / entity 空。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use shm_retrieval::budget::Clock as BudgetClock;
 use shm_retrieval::{Candidate, FusedItem, SRC_VECTOR};
 use shm_store::StoreError;
 use shm_store_overgraph::OverGraphStore;
 
+use crate::bm25::{Bm25Index, DEFAULT_BM25_TOPK};
 use crate::vector_search::FUSION_VECTOR_TOPK;
 use crate::{
     CandidateSource, Embed, FusionRetrievalBackend, RetrievalBackend, RetrieveRequest,
@@ -44,16 +45,20 @@ fn map_store_error(e: StoreError) -> SearchError {
     SearchError::Store(e.to_string())
 }
 
-/// 仅 vector 通道真实的 OverGraph 候选源（embed → `vector_search_dense`）。
+/// OverGraph 候选源（vector 路真实 + 可选 BM25 倒排索引；entity 恒空）。
 pub struct OverGraphVectorCandidateSource {
     store: Arc<OverGraphStore>,
     embed: Arc<dyn Embed>,
     /// 最近一次 `vector()` 的上游失败原因（`None` = 通道可用）；与 backend 共享。
     last_vector_error: Arc<Mutex<Option<String>>>,
+    /// R9-7：BM25 内存倒排索引（`None` → bm25 通道空，零回归）。
+    bm25: Option<Arc<RwLock<Bm25Index>>>,
+    /// R9-7：BM25 通道候选深度（`query` 截断；默认 [`DEFAULT_BM25_TOPK`] = 100）。
+    bm25_topk: usize,
 }
 
 impl OverGraphVectorCandidateSource {
-    /// 由共享 store 句柄 + 查询向量来源构造。
+    /// 由共享 store 句柄 + 查询向量来源构造（无 BM25 索引 → bm25 通道空）。
     pub fn new(store: Arc<OverGraphStore>, embed: Arc<dyn Embed>) -> Self {
         Self::with_error_cell(store, embed, Arc::new(Mutex::new(None)))
     }
@@ -68,7 +73,27 @@ impl OverGraphVectorCandidateSource {
             store,
             embed,
             last_vector_error,
+            bm25: None,
+            bm25_topk: DEFAULT_BM25_TOPK,
         }
+    }
+
+    /// R9-7（P2/b）：注入 BM25 索引 + 候选深度（`top_k` 缺省/非正 → [`DEFAULT_BM25_TOPK`]）。
+    pub fn with_bm25(
+        store: Arc<OverGraphStore>,
+        embed: Arc<dyn Embed>,
+        index: Arc<RwLock<Bm25Index>>,
+        top_k: usize,
+    ) -> Self {
+        let mut s = Self::new(store, embed);
+        s.set_bm25_index(Some(index), top_k);
+        s
+    }
+
+    /// 设置/清空 BM25 索引与候选深度（`top_k` 非正 → 默认 100）。
+    pub fn set_bm25_index(&mut self, index: Option<Arc<RwLock<Bm25Index>>>, top_k: usize) {
+        self.bm25 = index;
+        self.bm25_topk = if top_k == 0 { DEFAULT_BM25_TOPK } else { top_k };
     }
 
     fn set_error(&self, e: Option<String>) {
@@ -105,8 +130,14 @@ impl CandidateSource for OverGraphVectorCandidateSource {
         }
     }
 
-    fn bm25(&self, _query: &str) -> Vec<Candidate> {
-        Vec::new()
+    fn bm25(&self, query: &str) -> Vec<Candidate> {
+        let Some(index) = &self.bm25 else {
+            return Vec::new();
+        };
+        let guard = index
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.query(query, self.bm25_topk)
     }
 
     fn entity(&self, _query: &str) -> Vec<Candidate> {
@@ -142,14 +173,43 @@ impl OverGraphRetrievalBackend {
         embed: Box<dyn Embed>,
         clock: Arc<dyn BudgetClock>,
     ) -> Self {
+        Self::with_clock_and_bm25(store, embed, clock, None, DEFAULT_BM25_TOPK)
+    }
+
+    /// R9-7（P2/b）：注入 BM25 索引 + 候选深度（默认真实时钟）。
+    ///
+    /// `top_k` 透传至候选源（`bm25()` 截断深度 = `top_k`；0 → 默认 100）。
+    pub fn with_bm25(
+        store: Arc<OverGraphStore>,
+        embed: Box<dyn Embed>,
+        index: Arc<RwLock<Bm25Index>>,
+        top_k: usize,
+    ) -> Self {
+        Self::with_clock_and_bm25(
+            store,
+            embed,
+            Arc::new(SystemBudgetClock),
+            Some(index),
+            top_k,
+        )
+    }
+
+    fn with_clock_and_bm25(
+        store: Arc<OverGraphStore>,
+        embed: Box<dyn Embed>,
+        clock: Arc<dyn BudgetClock>,
+        bm25: Option<Arc<RwLock<Bm25Index>>>,
+        top_k: usize,
+    ) -> Self {
         let embed: Arc<dyn Embed> = Arc::from(embed);
         let last_vector_error = Arc::new(Mutex::new(None));
-        let source = Box::new(OverGraphVectorCandidateSource::with_error_cell(
+        let mut source = OverGraphVectorCandidateSource::with_error_cell(
             Arc::clone(&store),
             Arc::clone(&embed),
             Arc::clone(&last_vector_error),
-        ));
-        let fusion = FusionRetrievalBackend::new(source, clock);
+        );
+        source.set_bm25_index(bm25, top_k);
+        let fusion = FusionRetrievalBackend::new(Box::new(source), clock);
         Self {
             fusion,
             store,

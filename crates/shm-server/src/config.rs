@@ -774,3 +774,48 @@ pub fn flush_config_from(config: &Config) -> crate::flush::FlushSchedulerConfig 
         flush_after_batch,
     }
 }
+
+// ------------------------------------------------------------------ R9-7 retrieval.bm25_*
+
+/// R9-7：从 `config` 的 `retrieval` 段读 BM25 配置三键（默认 `enabled=true` / `k1=1.2` /
+/// `b=0.75`），`top_k` 复用 `retrieval.fusion_bm25_topk`（默认 100，不新增键）。
+///
+/// 非法值回落默认：`k1` 非有限 / <=0 → 1.2；`b` 非有限或不在 [0,1] → 0.75；
+/// `top_k` 非正 → 100；`enabled` 非 bool → `true`。
+pub fn bm25_config_from(config: &Config) -> shm_http::Bm25Config {
+    let default = shm_http::Bm25Config::default();
+    let enabled = config
+        .get("retrieval", "bm25_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default.enabled);
+    let k1 = match config.get("retrieval", "bm25_k1").and_then(|v| v.as_f64()) {
+        Some(f) if f.is_finite() && f > 0.0 => f,
+        _ => default.k1,
+    };
+    let b = match config.get("retrieval", "bm25_b").and_then(|v| v.as_f64()) {
+        Some(f) if f.is_finite() && (0.0..=1.0).contains(&f) => f,
+        _ => default.b,
+    };
+    let top_k = match config.get("retrieval", "fusion_bm25_topk") {
+        Some(v) => {
+            if let Some(n) = v.as_i64() {
+                if n > 0 { n as usize } else { default.top_k }
+            } else if let Some(f) = v.as_f64() {
+                if f.is_finite() && f > 0.0 && f.fract() == 0.0 {
+                    f as usize
+                } else {
+                    default.top_k
+                }
+            } else {
+                default.top_k
+            }
+        }
+        None => default.top_k,
+    };
+    shm_http::Bm25Config {
+        enabled,
+        k1,
+        b,
+        top_k,
+    }
+}

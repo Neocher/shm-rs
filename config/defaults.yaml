@@ -161,6 +161,11 @@ retrieval:
   # 超时兜底。in-flight < 阈值时行为与现状逐字节一致（零回归底线）。
   retrieval_load_shedding_enabled: true   # 高并发卸载总开关（false = 与改动前逐字节一致，可回退）
   retrieval_load_shedding_threshold: 4    # in-flight ≥ 该值 → 触发卸载（真实超载才生效；<=0 关闭卸载）
+  # R9-7：BM25 内存倒排通道（补文本召回；false = 关闭，不建索引、不注入 → bm25 通道空 = 现状零回归）
+  bm25_enabled: true             # 开关（默认 true）
+  bm25_k1: 1.2                   # BM25 k1（Okapi 词频饱和；非有限/<=0 → 回落 1.2）
+  bm25_b: 0.75                   # BM25 b（文档长度归一 ∈[0,1]；超界/非有限 → 回落 0.75）
+  # bm25 通道候选深度复用 fusion_bm25_topk（100，已存在），不新增键
 
 embedding:
   model_name: "BAAI/bge-m3"  # v6.1: 多语言 embedding（1024d，MRL 截断 512 匹配 HNSW；ONNX O2 CPU 版由 encoder 自动加载）

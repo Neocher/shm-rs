@@ -24,6 +24,7 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod bm25;
 pub mod dream_candidate;
 pub mod dream_persist;
 pub mod dream_run;
@@ -45,6 +46,11 @@ pub mod whitelist;
 pub mod working_memory;
 pub mod writer;
 
+pub use bm25::{
+    BM25_MAX_DOC_TOKENS, Bm25Config, Bm25Index, Bm25Stats, DEFAULT_BM25_B, DEFAULT_BM25_K1,
+    DEFAULT_BM25_TOPK, build_bm25_index, build_bm25_index_for_config, build_bm25_index_with,
+    tokenize,
+};
 pub use dream_candidate::{
     CommunitySummary, DreamCandidateRecord, DreamCandidateStore, DreamCandidateSummary,
     InMemoryDreamCandidateStore, MergeOp, PruneOp,

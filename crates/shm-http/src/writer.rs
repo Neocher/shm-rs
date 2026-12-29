@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_engine::{
@@ -20,6 +20,7 @@ use shm_engine::{
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
+use crate::bm25::Bm25Index;
 use crate::{
     DeleteNamespaceOutcome, Embed, MediaError, MediaKind, MultimodalInput, MultimodalResult,
     PromoteOutcome, RelationItem, RelationsOutcome, RestoreOutcome, WriteInput, WriteResult,
@@ -118,6 +119,10 @@ pub struct WriterOptions {
     /// 只包「store 变更段」（upsert_node / upsert_edge / delete_node / flush）；
     /// 不包 embed 计算与纯管线步（修正 2）。
     pub write_gate: Option<Arc<Mutex<()>>>,
+    /// R9-7：BM25 内存倒排索引（`None` → 不维护索引，既有行为零回归）。
+    ///
+    /// 在写门 `lock_write()` 内、store 变更成功后更新（add/remove）；失败路径不触碰索引。
+    pub bm25: Option<Arc<RwLock<Bm25Index>>>,
 }
 
 impl Default for WriterOptions {
@@ -132,6 +137,7 @@ impl Default for WriterOptions {
             on_write: None,
             flush_after_batch: true,
             write_gate: None,
+            bm25: None,
         }
     }
 }
@@ -150,6 +156,7 @@ pub struct OverGraphWriterBackend {
     flush_after_batch: bool,
     flush_count: Arc<AtomicUsize>,
     write_gate: Option<Arc<Mutex<()>>>,
+    bm25: Option<Arc<RwLock<Bm25Index>>>,
 }
 
 impl OverGraphWriterBackend {
@@ -193,6 +200,7 @@ impl OverGraphWriterBackend {
             flush_after_batch: opts.flush_after_batch,
             flush_count: Arc::new(AtomicUsize::new(0)),
             write_gate: opts.write_gate,
+            bm25: opts.bm25,
         }
     }
 
@@ -212,6 +220,27 @@ impl OverGraphWriterBackend {
     fn notify_write(&self) {
         if let Some(cb) = &self.on_write {
             cb();
+        }
+    }
+
+    /// R9-7：同步 BM25 索引（upsert 语义：同 id 先删旧再插新；空 content → 移除）。
+    /// 只在写门内、store 变更成功后调用（失败路径不触碰索引）。
+    fn bm25_add(&self, id: &str, content: &str) {
+        if let Some(index) = &self.bm25 {
+            index
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .add(id, content);
+        }
+    }
+
+    /// R9-7：从 BM25 索引移除（幂等）。
+    fn bm25_remove(&self, id: &str) {
+        if let Some(index) = &self.bm25 {
+            index
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(id);
         }
     }
 
@@ -298,6 +327,7 @@ impl OverGraphWriterBackend {
         {
             let _guard = self.lock_write();
             Self::upsert_episode_node(&self.store, episode_id.to_string(), props, dense)?;
+            self.bm25_add(episode_id, &input.content);
         }
         self.notify_write();
         Ok(())
@@ -376,7 +406,7 @@ impl WriterBackend for OverGraphWriterBackend {
         let dense = self.embed_content(&content);
         let mut props = Props::new();
         props.insert("id".to_string(), PropValue::Str(new_id.clone()));
-        props.insert("content".to_string(), PropValue::Str(content));
+        props.insert("content".to_string(), PropValue::Str(content.clone()));
         props.insert("source".to_string(), PropValue::Str("promoted".to_string()));
         props.insert(
             "source_type".to_string(),
@@ -399,6 +429,7 @@ impl WriterBackend for OverGraphWriterBackend {
                     message: e.to_string(),
                 };
             }
+            self.bm25_add(&new_id, &content);
         }
         self.notify_write();
         PromoteOutcome::Created { episode_id: new_id }
@@ -503,6 +534,7 @@ impl WriterBackend for OverGraphWriterBackend {
                     message: e.to_string(),
                 };
             }
+            self.bm25_add(episode_id, &content);
         }
         self.notify_write();
         RestoreOutcome::Restored
@@ -553,6 +585,7 @@ impl WriterBackend for OverGraphWriterBackend {
                         message: e.to_string(),
                     };
                 }
+                self.bm25_remove(&edge.to.key);
                 count += 1;
             }
             if let Err(e) = self.store.delete_node(NodeLabel::SessionNode, namespace) {
