@@ -890,3 +890,53 @@ pub fn ef_search_config_from(config: &Config, env: &BTreeMap<String, String>) ->
         }
     }
 }
+
+// ------------------------------------------------------------------ R9-13 llm.*
+
+/// R9-13：`llm.queue_capacity` 默认值（P6）。
+pub const LLM_DEFAULT_QUEUE_CAPACITY: usize = 1024;
+
+/// R9-13：`llm` 段配置（`enabled` 默认 `false` → 零回归；`queue_capacity` 默认 1024）。
+///
+/// `api_key` 不在配置段（由 `shm_llm::resolve_api_key` 解析：构造参数 > 六 env > `~/.hermes/.env`）。
+/// 环境变量 `SHM_LLM__ENABLED` / `SHM_LLM__QUEUE_CAPACITY` 走既有两段 `apply_env_overrides`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlmConfig {
+    pub enabled: bool,
+    pub queue_capacity: usize,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue_capacity: LLM_DEFAULT_QUEUE_CAPACITY,
+        }
+    }
+}
+
+/// R9-13：从 `config` 的 `llm` 段读两键（默认 `enabled=false` / `queue_capacity=1024`）。
+///
+/// 非法值回落默认：`enabled` 非 bool → `false`；`queue_capacity` 非正整数 → 1024（+ WARNING）。
+pub fn llm_config_from(config: &Config) -> LlmConfig {
+    let enabled = config
+        .get("llm", "enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let queue_capacity = match config.get("llm", "queue_capacity") {
+        None => LLM_DEFAULT_QUEUE_CAPACITY,
+        Some(Value::Int(i)) if *i > 0 => *i as usize,
+        Some(Value::Float(f)) if f.is_finite() && f.fract() == 0.0 && *f > 0.0 => *f as usize,
+        Some(other) => {
+            eprintln!(
+                "shm-server config: WARNING llm.queue_capacity={other:?} invalid -> fallback to \
+                 {LLM_DEFAULT_QUEUE_CAPACITY} (must be positive integer)"
+            );
+            LLM_DEFAULT_QUEUE_CAPACITY
+        }
+    };
+    LlmConfig {
+        enabled,
+        queue_capacity,
+    }
+}

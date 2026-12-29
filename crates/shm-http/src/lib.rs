@@ -30,6 +30,7 @@ pub mod dream_persist;
 pub mod dream_run;
 pub mod dream_status;
 pub mod embed;
+pub mod fact_queue;
 pub mod handlers;
 pub mod memory_reads;
 pub mod middleware;
@@ -68,6 +69,11 @@ pub use dream_status::{
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
     EmbedError, FixedEmbedder, HttpEmbed,
+};
+pub use fact_queue::{
+    DEFAULT_QUEUE_CAPACITY, DEFAULT_SHUTDOWN_TIMEOUT, FACT_AUDIT_REASON, FactExtractor, FactJob,
+    FactQueue, FactQueueConfig, FactQueueCounters, FactQueueHandle, FactRecord, FactSink,
+    MIN_CONTENT_CHARS, write_atomic_facts,
 };
 pub use vector_search::{
     FUSION_VECTOR_TOPK, FlatVectorRetrievalBackend, LoadError, VectorOnlyCandidateSource,

@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use shm_http::Bm25Config;
 use shm_server::config::{
-    ApiConfig, Config, ConfigError, EF_SEARCH_DEFAULT, EF_SEARCH_ENV, EF_SEARCH_MAX, Value,
-    bm25_config_from, coerce_value, ef_search_config_from, parse_yaml, process_env,
+    ApiConfig, Config, ConfigError, EF_SEARCH_DEFAULT, EF_SEARCH_ENV, EF_SEARCH_MAX,
+    LLM_DEFAULT_QUEUE_CAPACITY, LlmConfig, Value, bm25_config_from, coerce_value,
+    ef_search_config_from, llm_config_from, parse_yaml, process_env,
 };
 
 fn repo_defaults_path() -> PathBuf {
@@ -27,17 +28,20 @@ fn no_env() -> BTreeMap<String, String> {
 // ------------------------------------------------------------------ 断言 #1
 
 #[test]
-fn parses_full_defaults_yaml_240_lines() {
+fn parses_full_defaults_yaml_242_lines() {
     let path = repo_defaults_path();
     let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
     // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233；
     // R9-6 新增 api.workers / api.request_queue 两行 → 233 + 2 = 235；
     // R9-7 新增 retrieval.bm25_*（1 行注释 + 3 键 + 1 行复用说明注释 = 5 行）→ 235 + 5 = 240
-    // （孔明裁定 A：随配置文档化更新该行数计数断言，非放宽；设计称「无行数断言」有误，记偏离）。
+    // （孔明裁定 A：随配置文档化更新该行数计数断言，非放宽；设计称「无行数断言」有误，记偏离）；
+    // R9-13 在既有 `llm:` 段内新增 llm.enabled / llm.queue_capacity 两键 → 240 + 2 = 242
+    // （孔明 P2 裁定：行数断言按实际行数同步，非语义放宽；design 预估 243 为「新增 llm 段」
+    //  假设，实际 defaults.yaml 已有 `llm:` 段 → 复用段落，行数 242）。
     assert_eq!(
         text.lines().count(),
-        240,
-        "true defaults.yaml must be 240 lines"
+        242,
+        "true defaults.yaml must be 242 lines"
     );
 
     let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");
@@ -579,4 +583,51 @@ fn t3b_three_segment_env_not_consumed_by_two_segment_mechanism() {
     assert!(cfg.raw().get("graph__hnsw").is_none());
     // 显式读 env 才拿到 96。
     assert_eq!(ef_search_config_from(&cfg, &e), 96);
+}
+
+// ------------------------------------------------------------------ R9-13 llm.*
+
+#[test]
+fn llm_defaults_from_full_defaults_yaml() {
+    let path = repo_defaults_path();
+    let cfg = Config::load(&path, &no_env()).expect("load full defaults.yaml");
+    let llm = llm_config_from(&cfg);
+    assert!(!llm.enabled, "llm.enabled 默认 false（零回归）");
+    assert_eq!(llm.queue_capacity, 1024, "llm.queue_capacity 默认 1024");
+    assert_eq!(llm.queue_capacity, LLM_DEFAULT_QUEUE_CAPACITY);
+    assert_eq!(llm, LlmConfig::default());
+}
+
+#[test]
+fn llm_env_overrides_and_invalid_capacity_fallback() {
+    // 两段 env 机制（`SHM_LLM__<KEY>`：`apply_env_overrides` 零新解析）。
+    let e = env(&[
+        ("SHM_LLM__ENABLED", "true"),
+        ("SHM_LLM__QUEUE_CAPACITY", "16"),
+    ]);
+    let cfg = Config::from_yaml_str("llm:\n  enabled: false\n  queue_capacity: 1024\n", &e)
+        .expect("parse");
+    let llm = llm_config_from(&cfg);
+    assert!(llm.enabled);
+    assert_eq!(llm.queue_capacity, 16);
+
+    // 非法 capacity（0 / 负数 / 非整数）→ 回退 1024；非 bool enabled → false。
+    let cfg2 = Config::from_yaml_str("llm:\n  enabled: 1\n  queue_capacity: 0\n", &no_env())
+        .expect("parse");
+    let llm2 = llm_config_from(&cfg2);
+    assert!(!llm2.enabled);
+    assert_eq!(llm2.queue_capacity, 1024);
+    let cfg3 = Config::from_yaml_str("llm:\n  queue_capacity: -3\n", &no_env()).expect("parse");
+    assert_eq!(llm_config_from(&cfg3).queue_capacity, 1024);
+
+    // 缺 section → 默认（enabled=false / 1024）。
+    let cfg4 = Config::from_yaml_str("api:\n  port: 1\n", &no_env()).expect("parse");
+    assert_eq!(llm_config_from(&cfg4), LlmConfig::default());
+}
+
+#[test]
+fn min_content_chars_matches_shm_llm() {
+    // shm-http 不依赖 shm-llm：两处常量同源（Python `len(content) < 80`），在此侧断言相等。
+    assert_eq!(shm_http::MIN_CONTENT_CHARS, shm_llm::MIN_CONTENT_CHARS);
+    assert_eq!(shm_llm::MIN_CONTENT_CHARS, 80);
 }

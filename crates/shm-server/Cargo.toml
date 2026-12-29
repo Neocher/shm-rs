@@ -11,6 +11,7 @@ path = "src/main.rs"
 libc = "0.2"
 shm-http = { path = "../shm-http" }
 shm-engine = { path = "../shm-engine" }
+shm-llm = { path = "../shm-llm" }
 shm-store = { path = "../shm-store" }
 shm-store-overgraph = { path = "../shm-store-overgraph" }
 
