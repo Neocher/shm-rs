@@ -9,7 +9,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use shm_http::{InMemoryStoreBackend, OverGraphStoreBackend, StoreBackend};
+use shm_http::{
+    Clock, FixedClock, HttpConfig, HttpRequest, InMemoryStoreBackend, OverGraphStoreBackend,
+    StoreBackend, handle, test_context,
+};
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Query, Store};
 use shm_store_overgraph::OverGraphStore;
 
@@ -167,6 +170,10 @@ fn t2_second_open_locked_same_path_is_error() {
 fn t7_health_stats_tracks_real_counts() {
     let _g = db_guard();
     let (store, backend, dir) = open_backend("t7");
+    // R9-3（P6）：语义更新——由「每次调用都重算」→「5s TTL 后重算」。
+    // 注入 FixedClock 并在写后 advance(5) 强制过期（不是放宽断言）。
+    let clock = Rc::new(FixedClock::new(1000));
+    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
     // 占位后端（in-memory）→ None（硬编码 0 保留）。
     assert_eq!(InMemoryStoreBackend::default().health_stats(), None);
 
@@ -187,6 +194,7 @@ fn t7_health_stats_tracks_real_counts() {
         "h1",
         props(&[("members", PropValue::Int(2))]),
     );
+    clock.advance(5); // R9-3：TTL 到期（差恰 5，不 < 5）→ 重算
     let after = backend.health_stats().expect("real backend Some");
     assert_eq!(after.node_count, before.node_count + 2);
     assert_eq!(
@@ -201,9 +209,135 @@ fn t7_health_stats_tracks_real_counts() {
         "e2",
         props(&[("content", PropValue::Str("b".to_string()))]),
     );
+    clock.advance(5); // R9-3：再次过期 → 重算
     let after2 = backend.health_stats().expect("real backend Some");
     assert_eq!(after2.node_count, after.node_count + 1);
     assert_eq!(after2.hyperedge_count, 1);
+    close_store(&store);
+    cleanup(&dir);
+}
+
+// ── R9-3：/health 5s TTL 缓存（hermetic：注入 FixedClock，零真实时间/sleep）───
+
+/// T1（首次必算）+ 边界：4s 命中不重算（返回陈旧值）、恰 5s 重算。
+#[test]
+fn ttl_health_stats_hits_within_ttl_and_recomputes_at_exactly_5s() {
+    let _g = db_guard();
+    let (store, backend, dir) = open_backend("ttl_hit");
+    let clock = Rc::new(FixedClock::new(100));
+    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+
+    // (a) 首次必算：cached=None 短路 → 真实计数。
+    let first = backend.health_stats().expect("first Some");
+    assert_eq!(first.node_count, 0);
+    assert_eq!(first.hyperedge_count, 0);
+
+    // (b) DB 实际 +2；推进 4s（差 4 < 5）→ 命中旧缓存（不 borrow store、不重算）。
+    upsert(&store, NodeLabel::EpisodeNode, "e1", props(&[]));
+    upsert(&store, NodeLabel::EpisodeNode, "e2", props(&[]));
+    clock.advance(4);
+    let hit = backend.health_stats().expect("hit Some");
+    assert_eq!(hit.node_count, 0, "TTL 内应返回缓存陈旧值，不重算");
+    assert_eq!(hit.hyperedge_count, 0);
+
+    // (c)(d) 恰 5s（t=105，差 5 不 < 5）→ 重算得到新计数。
+    clock.advance(1);
+    let fresh = backend.health_stats().expect("expired Some");
+    assert_eq!(fresh.node_count, 2, "满 5s 必须重算");
+    close_store(&store);
+    cleanup(&dir);
+}
+
+/// T4：时钟起点为 0 时也能命中缓存（不得把 `last_refresh != 0` 当「从未计算」哨兵）。
+#[test]
+fn ttl_health_stats_hits_when_clock_starts_at_zero() {
+    let _g = db_guard();
+    let (store, backend, dir) = open_backend("ttl_zero");
+    let clock = Rc::new(FixedClock::new(0));
+    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+
+    let first = backend.health_stats().expect("first Some");
+    assert_eq!(first.node_count, 0);
+    upsert(&store, NodeLabel::EpisodeNode, "e1", props(&[]));
+    clock.advance(4); // t=4，差 4 < 5 → 命中（cached 为 Some，不靠 last_refresh 非 0）
+    let hit = backend.health_stats().expect("hit Some");
+    assert_eq!(hit.node_count, 0, "t=0 起点也应命中缓存（cached 判首算）");
+    clock.advance(1); // t=5 → 重算
+    let fresh = backend.health_stats().expect("expired Some");
+    assert_eq!(fresh.node_count, 1);
+    close_store(&store);
+    cleanup(&dir);
+}
+
+/// T2：失败不缓存、不返回旧缓存、下次调用重试（不因失败写入 last_refresh/cached）。
+#[test]
+fn ttl_health_stats_failure_is_not_cached_and_old_cache_is_not_returned() {
+    let _g = db_guard();
+    let (store, backend, dir) = open_backend("ttl_fail");
+    let clock = Rc::new(FixedClock::new(100));
+    let backend = backend.with_clock(Rc::clone(&clock) as Rc<dyn Clock>);
+
+    let first = backend.health_stats().expect("first Some");
+    assert_eq!(first.node_count, 0);
+
+    // TTL 内关闭 store：命中缓存（零 DB）仍返回旧成功值。
+    close_store(&store);
+    clock.advance(4);
+    assert_eq!(
+        backend.health_stats(),
+        Some(first),
+        "TTL 内命中缓存（不触碰已关闭 store）"
+    );
+
+    // 过期 → 重算失败：None（不返回旧缓存）。
+    clock.advance(1);
+    assert_eq!(backend.health_stats(), None, "失败必须返回 None");
+    // 失败不写缓存：再次调用仍走重算路径 → 仍 None（若误缓存旧值会返回 Some）。
+    assert_eq!(backend.health_stats(), None, "失败不缓存，下次仍重试");
+    cleanup(&dir);
+}
+
+/// T3（f）：handler 层 `timestamp`/`dream_*` 实时，而 `node_count` 在 TTL 内可陈旧；
+/// cache 时钟过期后 `node_count` 重算。健康 21 键集由既有 golden 测试覆盖（零改动）。
+#[test]
+fn health_handler_realtime_fields_while_counts_cached() {
+    let _g = db_guard();
+    let (store, backend, dir) = open_backend("ttl_handler");
+    let cache_clock = Rc::new(FixedClock::new(100));
+    let backend = backend.with_clock(Rc::clone(&cache_clock) as Rc<dyn Clock>);
+
+    let ctx_clock = Rc::new(FixedClock::new(100));
+    let mut ctx = test_context(Rc::clone(&ctx_clock) as Rc<dyn Clock>);
+    ctx.store = Box::new(backend);
+    let cfg = HttpConfig::default();
+
+    let r1 = handle(HttpRequest::new("GET", "/health"), &cfg, &ctx);
+    assert_eq!(r1.status, 200, "{}", r1.body);
+    assert!(r1.body.contains("\"timestamp\":100,"), "{}", r1.body);
+    assert!(r1.body.contains("\"dream_run_count\":0,"), "{}", r1.body);
+    assert!(r1.body.contains("\"node_count\":0,"), "{}", r1.body);
+
+    // 写 1 个节点；推进 ctx 时钟与 dream 快照，但不推进 cache 时钟（TTL 内）。
+    upsert(&store, NodeLabel::EpisodeNode, "e1", props(&[]));
+    ctx_clock.advance(3);
+    ctx.dream.complete(103.0);
+
+    let r2 = handle(HttpRequest::new("GET", "/health"), &cfg, &ctx);
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    assert!(r2.body.contains("\"timestamp\":103,"), "{}", r2.body);
+    assert!(r2.body.contains("\"dream_run_count\":1,"), "{}", r2.body);
+    assert!(
+        r2.body.contains("\"node_count\":0,"),
+        "TTL 内 node_count 可陈旧：{}",
+        r2.body
+    );
+
+    // cache 时钟过期（差 5）→ node_count 重算；realtime 字段继续实时。
+    cache_clock.advance(5);
+    let r3 = handle(HttpRequest::new("GET", "/health"), &cfg, &ctx);
+    assert_eq!(r3.status, 200, "{}", r3.body);
+    assert!(r3.body.contains("\"node_count\":1,"), "{}", r3.body);
+    assert!(r3.body.contains("\"timestamp\":103,"), "{}", r3.body);
     close_store(&store);
     cleanup(&dir);
 }

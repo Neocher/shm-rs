@@ -38,6 +38,21 @@ impl Clock for FixedClock {
     }
 }
 
+/// 系统时钟（`SystemTime` 秒级；`OverGraphStoreBackend` 健康统计缓存默认时钟）。
+///
+/// D1：整秒粒度（`as_secs()`）vs Python `time.time()` 亚秒；TTL 判定 `<5` 语义一致。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
 /// token 元信息（scope）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenInfo {
