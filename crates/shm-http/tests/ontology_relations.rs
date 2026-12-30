@@ -135,6 +135,7 @@ fn slot(confidence: f64, direction: Option<&str>) -> EntityRelationSlot {
     EntityRelationSlot {
         confidence,
         direction: direction.map(str::to_string),
+        solidified: true,
     }
 }
 

@@ -105,7 +105,10 @@ fn relations_written_can_be_read_back_and_none_is_dropped() {
     let (status, v) = f.call("GET", zhang, None);
     assert_eq!(status, 200);
     for pred in ["认识", "雇佣", "导致"] {
-        assert!(v.to_string().contains(pred), "缺 {pred}: {v}");
+        assert_eq!(
+            v[pred]["李四"]["solidified"], false,
+            "缺 {pred} 或误报为已固化: {v}"
+        );
     }
     let (status, v) = f.call("GET", &format!("{zhang}/neighbors"), None);
     assert_eq!(status, 200);

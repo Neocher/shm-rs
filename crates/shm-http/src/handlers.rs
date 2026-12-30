@@ -1295,7 +1295,7 @@ pub fn episode_get(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
 
 /// GET /ontology/entity/{entity_id}/relations（R5-03）
 ///
-/// 固化 REL 边子集 `{pred: {dst: {confidence, solidified:true, direction?}}}`（D1：不读侧车）；
+/// 关系边 `{pred: {dst: {confidence, solidified, direction?}}}`（D1：不读侧车）；
 /// 后端不支持 → 503 `{"detail":"Not supported by backend"}`；entity 不存在 → `200 {}`（D6，不 404）。
 pub fn entity_relations(entity_id: &str, ctx: &crate::AppContext) -> HttpResponse {
     match ctx.store.get_entity_relations(entity_id) {
@@ -1329,7 +1329,7 @@ fn parse_predicates(req: &HttpRequest) -> Option<Vec<String>> {
         .map(|s| s.split(',').map(|p| p.trim().to_string()).collect())
 }
 
-/// `EntityRelations` → JSON（`solidified: true` 恒发；出边槽无 `direction` 键）。
+/// `EntityRelations` → JSON（`solidified` 恒发；出边槽无 `direction` 键）。
 fn render_entity_relations(rels: &EntityRelations) -> String {
     let mut root = serde_json::Map::new();
     for (pred, dsts) in rels {
@@ -1337,7 +1337,7 @@ fn render_entity_relations(rels: &EntityRelations) -> String {
         for (dst, slot) in dsts {
             let mut smap = serde_json::Map::new();
             smap.insert("confidence".to_string(), Value::from(slot.confidence));
-            smap.insert("solidified".to_string(), Value::Bool(true));
+            smap.insert("solidified".to_string(), Value::Bool(slot.solidified));
             if let Some(dir) = &slot.direction {
                 smap.insert("direction".to_string(), Value::String(dir.clone()));
             }

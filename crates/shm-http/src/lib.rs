@@ -128,6 +128,8 @@ pub struct EntityRelationSlot {
     pub confidence: f64,
     /// 入边标记：`Some("in")` = 槽位由入边填充；出边 `None`（不写 `direction` 键）。
     pub direction: Option<String>,
+    /// 固化边（带 `predicate` 属性）为 `true`；`POST /batch/relations` 直接写入的为 `false`。
+    pub solidified: bool,
 }
 
 /// 实体关系映射 `{predicate: {dst_id: slot}}`（对齐 Python `get_entity_relations` 固化子集）。
@@ -448,28 +450,30 @@ pub fn read_entity_relations<S: Store>(store: &mut S, entity_id: &str) -> Entity
 /// 槽位并标 `direction="in"`；与 `read_entity_relations` 同一份逻辑，供无锁 `&self` 路径复用）。
 pub fn entity_relations_from_edges(out_edges: &[EdgeRef], in_edges: &[EdgeRef]) -> EntityRelations {
     let mut rels: EntityRelations = BTreeMap::new();
-    for edge in out_edges {
-        if let Some((pred, confidence)) = rel_edge_pred_confidence(edge) {
-            rels.entry(pred).or_default().insert(
-                edge.to.key.clone(),
-                EntityRelationSlot {
-                    confidence,
-                    direction: None,
-                },
-            );
+    // 入边在后：dst = 源端点（`from`），覆盖同 (pred, dst) 槽位并标 direction="in"。
+    let edges = out_edges
+        .iter()
+        .map(|e| (e, &e.to.key, None))
+        .chain(in_edges.iter().map(|e| (e, &e.from.key, Some("in"))));
+    for (edge, dst, direction) in edges {
+        let Some((pred, confidence)) = rel_edge_pred_confidence(edge) else {
+            continue;
+        };
+        let solidified =
+            matches!(edge.props.get("predicate"), Some(PropValue::Str(s)) if !s.is_empty());
+        let dsts = rels.entry(pred).or_default();
+        // 未固化的同名关系不得盖掉固化槽位（会丢 confidence）。
+        if !solidified && dsts.get(dst).is_some_and(|slot| slot.solidified) {
+            continue;
         }
-    }
-    for edge in in_edges {
-        if let Some((pred, confidence)) = rel_edge_pred_confidence(edge) {
-            // 入边：dst = 源端点（`from`），覆盖同 (pred, dst) 槽位并标 direction="in"。
-            rels.entry(pred).or_default().insert(
-                edge.from.key.clone(),
-                EntityRelationSlot {
-                    confidence,
-                    direction: Some("in".to_string()),
-                },
-            );
-        }
+        dsts.insert(
+            dst.clone(),
+            EntityRelationSlot {
+                confidence,
+                direction: direction.map(str::to_string),
+                solidified,
+            },
+        );
     }
     rels
 }
