@@ -22,6 +22,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_governance::audit::{
@@ -80,6 +81,9 @@ pub fn format_utc_timestamp(secs: u64) -> String {
 pub struct AuditChainFile {
     path: PathBuf,
     clock: AuditClock,
+    /// 进程内读写互斥：追加独占（读尾块 → 写新块不可交错），trace 共享（不读到半个块）。
+    /// 跨进程互斥由 DB 的 flock（`open_locked`）保证。
+    lock: RwLock<()>,
 }
 
 impl AuditChainFile {
@@ -88,6 +92,7 @@ impl AuditChainFile {
         Self {
             path: path.into(),
             clock: Box::new(system_unix_secs),
+            lock: RwLock::new(()),
         }
     }
 
@@ -96,6 +101,7 @@ impl AuditChainFile {
         Self {
             path: path.into(),
             clock,
+            lock: RwLock::new(()),
         }
     }
 
@@ -181,14 +187,16 @@ impl AuditChainFile {
                 let hash = compute_hash(&prev_hash, ops, stats, &timestamp);
                 let block_json = serialize_audit_block(&prev_hash, ops, &timestamp, stats, &hash);
                 let mut file = file;
-                file.set_len(write_pos).map_err(io_err)?;
                 file.seek(SeekFrom::Start(write_pos)).map_err(io_err)?;
                 let payload = if empty_array {
                     format!("[{block_json}]")
                 } else {
                     format!(", {block_json}]")
                 };
+                // 先覆写再裁尾（不先截断）：写入失败时已有块不受影响。
                 file.write_all(payload.as_bytes()).map_err(io_err)?;
+                file.set_len(write_pos + payload.len() as u64)
+                    .map_err(io_err)?;
                 file.sync_all().map_err(io_err)?;
                 Ok(hash)
             }
@@ -198,10 +206,12 @@ impl AuditChainFile {
 
 impl AuditBackend for AuditChainFile {
     fn trace(&self, node_id: &str) -> Option<AuditTrace> {
+        let _guard = self.lock.read().unwrap_or_else(|p| p.into_inner());
         self.trace_file(node_id)
     }
 
     fn append(&self, ops: &[AuditOperation], stats: &BlockStats) -> Result<String, SidecarError> {
+        let _guard = self.lock.write().unwrap_or_else(|p| p.into_inner());
         self.append_file(ops, stats)
     }
 }

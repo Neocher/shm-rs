@@ -489,3 +489,32 @@ fn audit_trace_http_200_with_fixture_chain() {
     let _ = store_rc.as_ref().clone().close();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 并发追加不丢块、不断链；并发 trace 不读到半个块。
+#[test]
+fn concurrent_appends_keep_chain_intact() {
+    let dir = fresh_dir("concurrent");
+    let audit = AuditChainFile::new(dir.join("audit_chain.json"));
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let audit = &audit;
+            s.spawn(move || {
+                for i in 0..10 {
+                    let op = GovOp {
+                        op_type: GovOpType::Create,
+                        node_id: format!("n{t}_{i}"),
+                        old_value: None,
+                        new_value: None,
+                        reason: "t".to_string(),
+                    };
+                    audit.append(&[op], &empties()).expect("append");
+                    assert!(audit.trace("n0_0").expect("trace").chain_verified);
+                }
+            });
+        }
+    });
+    let trace = audit.trace("n0_0").expect("trace");
+    assert!(trace.chain_verified);
+    assert_eq!(trace.total_blocks, 40);
+    let _ = fs::remove_dir_all(&dir);
+}

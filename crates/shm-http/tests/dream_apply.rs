@@ -234,6 +234,7 @@ fn writer_with(
             bm25,
             write_gate,
             id_base: Some("applytest".to_string()),
+            dream_apply_enabled: true,
             ..WriterOptions::default()
         },
     )
@@ -474,7 +475,13 @@ fn a3_merge_content_and_delete_source_preserving_other_props() {
         &[("namespace", PropValue::Str("ns1".to_string()))],
         None,
     );
-    seed_episode(&store, "s", "beta banana", &[], None);
+    seed_episode(
+        &store,
+        "s",
+        "beta banana",
+        &[("namespace", PropValue::Str("ns1".to_string()))],
+        None,
+    );
     let writer = writer_with(
         &store,
         Some(Arc::new(MockEmbed::ok_default(one_hot(3)))),
@@ -513,16 +520,16 @@ fn a3_merge_content_and_delete_source_preserving_other_props() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// A4：merge content 按 char 截断到 2000（非 byte）
+// A4：合并后超过 2000 字符 → 整条跳过，两条都原样保留（不截断）
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn a4_merge_content_truncated_to_2000_chars() {
+fn a4_oversized_merge_is_skipped_without_loss() {
     let _g = db_guard();
     let (store, dir) = open_dense("a4");
-    // 1500 + 11 + 1000 = 2511 chars（多字节 'é'：byte 长度 2×）→ 截到 2000 chars。
+    // 1500 + 11 + 1000 = 2511 chars（多字节 'é'）→ 超限。
     let t_content = "é".repeat(1500);
-    let s_content = "é".repeat(1000);
+    let s_content = "ü".repeat(1000);
     seed_episode(&store, "t", &t_content, &[], None);
     seed_episode(&store, "s", &s_content, &[], None);
     let writer = writer_with(
@@ -545,15 +552,8 @@ fn a4_merge_content_truncated_to_2000_chars() {
 
     let resp = apply(&ctx, &cfg, "dream_a4");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-    let merged = get_content(&handle_store, "t").expect("target exists");
-    assert_eq!(merged.chars().count(), 2000, "按 char 截断到 2000");
-    assert!(
-        merged.ends_with('é'),
-        "截断边界落在 char 上（不切坏多字节）"
-    );
-    // 1500 个 'é' + " | merged: "（11 chars）+ 489 个 'é'。
-    assert!(merged.contains(" | merged: "));
-    assert!(get_props(&handle_store, "s").is_none());
+    assert_eq!(get_content(&handle_store, "t"), Some(t_content));
+    assert_eq!(get_content(&handle_store, "s"), Some(s_content));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1049,11 +1049,12 @@ fn a13_success_appends_audit_block_outside_write_gate() {
                 && o.reason == "dream_apply: merge"),
         "R3：merge 的 Delete 指向被删的 source（e2）: {ops:?}"
     );
-    assert!(
-        ops.iter()
-            .all(|o| o.old_value.is_none() && o.new_value.is_none()),
-        "old_value/new_value 应为 None: {ops:?}"
-    );
+    // 被删/被改的节点都留有原文快照，可据审计恢复。
+    for (id, content) in [("e1", "one"), ("e2", "two"), ("e3", "three")] {
+        let op = ops.iter().find(|o| o.node_id == id).expect("op");
+        let old = json(op.old_value.as_deref().expect("old_value"));
+        assert_eq!(old["content"], content, "{ops:?}");
+    }
     let stats = spy.stats().expect("stats recorded");
     assert_eq!(stats.created, 1, "实建社区数");
     assert_eq!(stats.updated, 1, "实际 merge 成功数");
@@ -1727,7 +1728,7 @@ fn r5_merge_source_protected_is_skipped() {
 }
 
 #[test]
-fn r5_merge_target_missing_deletes_source_only() {
+fn r5_merge_target_missing_keeps_source() {
     let _g = db_guard();
     let (store, dir) = open_dense("r5tgt");
     seed_episode(&store, "s", "S0", &[], None);
@@ -1753,15 +1754,16 @@ fn r5_merge_target_missing_deletes_source_only() {
     assert_eq!(
         json(&dry.body)["would_merge"],
         0,
-        "target 缺失 → delete-only，不计 would_merge: {}",
+        "target 缺失 → 跳过，不计 would_merge: {}",
         dry.body
     );
 
     let resp = apply(&ctx, &cfg, "dream_r5tgt");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-    assert!(
-        get_props(&handle_store, "s").is_none(),
-        "target 缺失 → 只删 source"
+    assert_eq!(
+        get_content(&handle_store, "s").as_deref(),
+        Some("S0"),
+        "target 缺失 → 必须保留 source"
     );
     assert!(get_props(&handle_store, "ghost_t").is_none());
 
@@ -1920,4 +1922,101 @@ fn x3_in_memory_backend_dry_run_returns_planned() {
         backend.apply_dream(&ops, false),
         shm_http::DreamApplyOutcome::Applied { .. }
     ));
+}
+
+// ═══ 止损：默认关闭 / 隔离域 / 链式合并 ═══
+
+fn apply_fixture(
+    store: &Arc<OverGraphStore>,
+    enabled: bool,
+    merges: &[(&str, &str)],
+) -> AppContext {
+    let writer = shm_http::OverGraphWriterBackend::with_options(
+        store.as_ref().clone(),
+        shm_http::WriterOptions {
+            embed: Some(Arc::new(MockEmbed::ok_default(one_hot(3)))),
+            dream_apply_enabled: enabled,
+            ..Default::default()
+        },
+    );
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_x", &[], merges, &[]));
+    make_ctx(
+        store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        candidates,
+    )
+}
+
+#[test]
+fn apply_is_disabled_by_default_but_dry_run_works() {
+    let _g = db_guard();
+    assert!(!shm_http::WriterOptions::default().dream_apply_enabled);
+    let (store, dir) = open_dense("disabled");
+    seed_episode(&store, "t", "T", &[], None);
+    seed_episode(&store, "s", "S", &[], None);
+    let ctx = apply_fixture(&store, false, &[("s", "t")]);
+    let cfg = admin_cfg();
+
+    let dry = apply_dry(&ctx, &cfg, "dream_x");
+    assert_eq!(json(&dry.body)["would_merge"], 1, "{}", dry.body);
+    let resp = apply(&ctx, &cfg, "dream_x");
+    assert_eq!(resp.status, 200);
+    let v = json(&resp.body);
+    assert_eq!(v["success"], false, "{}", resp.body);
+    assert!(v["message"].as_str().unwrap().contains("disabled"));
+    assert_eq!(get_content(&store, "t").as_deref(), Some("T"));
+    assert_eq!(get_content(&store, "s").as_deref(), Some("S"));
+
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+#[test]
+fn merge_never_crosses_namespace_or_visibility() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("scope");
+    let ns = |n: &str| ("namespace", PropValue::Str(n.to_string()));
+    let shared = ("visibility", PropValue::Str("shared".to_string()));
+    seed_episode(&store, "t", "T", &[ns("a"), shared], None);
+    seed_episode(&store, "other_ns", "B", &[ns("b")], None);
+    seed_episode(&store, "private", "P", &[ns("a")], None);
+    let ctx = apply_fixture(&store, true, &[("other_ns", "t"), ("private", "t")]);
+    let cfg = admin_cfg();
+
+    let dry = apply_dry(&ctx, &cfg, "dream_x");
+    assert_eq!(json(&dry.body)["would_merge"], 0, "{}", dry.body);
+    let resp = apply(&ctx, &cfg, "dream_x");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_eq!(get_content(&store, "t").as_deref(), Some("T"));
+    assert_eq!(get_content(&store, "other_ns").as_deref(), Some("B"));
+    assert_eq!(get_content(&store, "private").as_deref(), Some("P"));
+
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+#[test]
+fn chained_merge_keeps_all_content() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("chain");
+    for (id, c) in [("a", "AAA"), ("b", "BBB"), ("c", "CCC")] {
+        seed_episode(&store, id, c, &[], None);
+    }
+    let ctx = apply_fixture(&store, true, &[("a", "b"), ("b", "c")]);
+    let resp = apply(&ctx, &admin_cfg(), "dream_x");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    let c = get_content(&store, "c").expect("c");
+    for part in ["AAA", "BBB", "CCC"] {
+        assert!(c.contains(part), "{c}");
+    }
+    assert!(get_props(&store, "a").is_none() && get_props(&store, "b").is_none());
+
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
 }

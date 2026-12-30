@@ -189,6 +189,15 @@ pub fn dream_config_from(config: &crate::config::Config) -> DreamSchedulerConfig
     }
 }
 
+/// `dream.apply_enabled`：是否允许 `/dream/candidates/{id}/apply` 真执行（缺省/非 bool → `false`；
+/// env `SHM_DREAM__APPLY_ENABLED`）。
+pub fn dream_apply_enabled_from(config: &crate::config::Config) -> bool {
+    config
+        .get("dream", "apply_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// P5：三项覆盖参数只读记录（不实现，D2）——`(max_dream_duration_seconds,
 /// cpu_affinity_low_priority, memory_limit_mb)`。
 pub fn recorded_only(config: &crate::config::Config) -> (Option<f64>, Option<bool>, Option<i64>) {

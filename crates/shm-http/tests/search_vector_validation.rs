@@ -227,18 +227,27 @@ fn query_missing_or_non_str_422() {
     }
 }
 
-// ── 12. namespace 忽略（不改变结果）──────────────────────────────────────────
+// ── 12. namespace：空串/null = 不限；不支持过滤的后端 fail-closed ──────────────
 
 #[test]
-fn namespace_is_ignored() {
+fn namespace_unsupported_backend_fails_closed() {
     let (s1, b1) = call(real_backend(), &json!({"query": "q0", "limit": 5}));
-    let (s2, b2) = call(
+    assert_eq!(s1, 200, "{b1}");
+    for ns in [json!(null), json!("")] {
+        let (s, b) = call(
+            real_backend(),
+            &json!({"query": "q0", "limit": 5, "namespace": ns}),
+        );
+        assert_eq!((s, b), (200, b1.clone()));
+    }
+    // 平面索引没有 namespace 属性：宁可 503，也不返回未过滤结果。
+    let (s, b) = call(
         real_backend(),
         &json!({"query": "q0", "limit": 5, "namespace": "ns_other"}),
     );
-    assert_eq!(s1, 200, "{b1}");
-    assert_eq!(s2, 200, "{b2}");
-    assert_eq!(b1, b2, "namespace 不应影响结果");
+    assert_eq!(s, 503, "{b}");
+    let (s, _) = call(real_backend(), &json!({"query": "q0", "namespace": 1}));
+    assert_eq!(s, 422);
 }
 
 // ── 13. 空索引 + 已知 key → 200 空结果契约 ───────────────────────────────────

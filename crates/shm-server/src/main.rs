@@ -189,6 +189,7 @@ fn run() -> Result<(), String> {
             bm25: bm25.clone(),
             entities: entity_index.clone(),
             fact_queue: fact_queue.clone(),
+            dream_apply_enabled: scheduler::dream_apply_enabled_from(&config),
             ..WriterOptions::default()
         },
     );

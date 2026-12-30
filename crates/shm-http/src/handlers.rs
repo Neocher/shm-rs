@@ -465,7 +465,21 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
             _ => return unprocessable("limit must be an integer between 1 and 200"),
         },
     };
-    let result = match ctx.retrieval.search_vector(query, limit) {
+    // 非空 namespace → 只返回该命名空间 + shared；缺省/空串 → 不限（既有行为）。
+    let namespace = match body.get("namespace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return unprocessable("namespace must be a string"),
+    };
+    let searched = match namespace {
+        None => ctx.retrieval.search_vector(query, limit),
+        Some(ns) => {
+            let scope = crate::RetrieveScope::new(Some(ns), true, false);
+            ctx.retrieval.search_vector_in(query, limit, &scope)
+        }
+    };
+    let result = match searched {
         Ok(r) => r,
         Err(_) => return unavailable("vector search unavailable"),
     };
@@ -1567,6 +1581,25 @@ pub fn dream_candidate_apply(
                 ),
             )
         }
+        crate::DreamApplyOutcome::Partial {
+            audit_ops,
+            audit_stats,
+        } => {
+            // 中途失败：已执行部分照样留审计；不标 applied，可重跑。
+            if let Some(audit) = ctx.store.audit_backend()
+                && let Err(e) = audit.append(&audit_ops, &audit_stats)
+            {
+                eprintln!("dream apply (partial) audit append failed (fail-open): {e}");
+            }
+            unavailable("Dream apply interrupted by store error; partial changes were audited")
+        }
+        crate::DreamApplyOutcome::Disabled => HttpResponse::json(
+            200,
+            format!(
+                "{{\"success\":false,\"dream_id\":\"{}\",\"message\":\"Dream apply is disabled (dream.apply_enabled=false); use dry_run=true to preview\"}}",
+                json_escape(dream_id)
+            ),
+        ),
         crate::DreamApplyOutcome::Aborted { prune, total } => HttpResponse::json(
             200,
             format!(

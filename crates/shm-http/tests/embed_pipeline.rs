@@ -615,7 +615,10 @@ fn t10_sidecar_up_retrieve_degraded_false_nonempty() {
     let ctx = make_ctx(Box::new(writer), Box::new(retrieval));
 
     let ret = handle(
-        post("/memories/retrieve", r#"{"query":"q","top_k":5}"#),
+        post(
+            "/memories/retrieve",
+            r#"{"query":"q","top_k":5,"include_archived":true}"#,
+        ),
         &cfg,
         &ctx,
     );

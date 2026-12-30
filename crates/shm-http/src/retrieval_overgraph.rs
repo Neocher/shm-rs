@@ -11,14 +11,18 @@
 //! - embed 失败：`search_vector` → `SearchError::Embed`（HTTP 503）；`retrieve` →
 //!   vector 通道空（软降级 200，`degraded` 由管线预算决定）。
 //!
+//! 隔离：`namespace` / `visibility` / `archived` 在**每一路召回内部**过滤（[`RetrieveScope`]），
+//! 过滤后不足时加深召回，故不会因最后才过滤而凑不满 `top_k`；读属性失败 fail-closed（该路空）。
+//!
 //! 漂移：D6 写路径 `AsyncEmbedding=NoopStep` → 写入的 `EpisodeNode` 不含 dense_vector，
 //! 「写后立刻 retrieve 命中」只对预置 dense corpus 验证；D2 无索引注入时 bm25 空 / entity 空。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use shm_retrieval::budget::Clock as BudgetClock;
-use shm_retrieval::{Candidate, FusedItem, SRC_VECTOR};
+use shm_retrieval::{Candidate, FusedItem, RERANK_INPUT_K, SRC_VECTOR};
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
@@ -27,7 +31,7 @@ use crate::entity_index::{DEFAULT_ENTITY_TOPK, EntityIndex, substring_eligible};
 use crate::vector_search::FUSION_VECTOR_TOPK;
 use crate::{
     CandidateSource, Embed, FusionRetrievalBackend, RetrievalBackend, RetrieveRequest,
-    RetrieveResult, SearchError, VectorResult,
+    RetrieveResult, RetrieveScope, SearchError, VectorResult,
 };
 
 /// 真实时钟（秒，UNIX 纪元；检索预算用，`Clock: Send + Sync`）。
@@ -48,12 +52,16 @@ fn map_store_error(e: StoreError) -> SearchError {
     SearchError::Store(e.to_string())
 }
 
-/// OverGraph 候选源（vector 路真实 + 可选 BM25 倒排索引；entity 恒空）。
+/// 召回加深倍数（过滤后不足时 `depth *= 8`，直到够数或该路取尽）。
+const DEEPEN_FACTOR: usize = 8;
+
+/// OverGraph 候选源（vector 路真实 + 可选 BM25 / 实体索引）。直接用作 [`CandidateSource`]
+/// 时不过滤；按请求过滤见 [`ScopedSource`]。
 pub struct OverGraphVectorCandidateSource {
     store: Arc<OverGraphStore>,
     embed: Arc<dyn Embed>,
-    /// 最近一次 `vector()` 的上游失败原因（`None` = 通道可用）；与 backend 共享。
-    last_vector_error: Arc<Mutex<Option<String>>>,
+    /// 最近一次 `vector()` 的上游失败原因（`None` = 通道可用）。
+    last_vector_error: Mutex<Option<String>>,
     /// R9-7：BM25 内存倒排索引（`None` → bm25 通道空，零回归）。
     bm25: Option<Arc<RwLock<Bm25Index>>>,
     /// R9-7：BM25 通道候选深度（`query` 截断；默认 [`DEFAULT_BM25_TOPK`] = 100）。
@@ -67,19 +75,10 @@ pub struct OverGraphVectorCandidateSource {
 impl OverGraphVectorCandidateSource {
     /// 由共享 store 句柄 + 查询向量来源构造（无 BM25 索引 → bm25 通道空）。
     pub fn new(store: Arc<OverGraphStore>, embed: Arc<dyn Embed>) -> Self {
-        Self::with_error_cell(store, embed, Arc::new(Mutex::new(None)))
-    }
-
-    /// 注入共享错误槽（backend 读同信号，`vector_unavailable()` 反映最近一次查询）。
-    pub fn with_error_cell(
-        store: Arc<OverGraphStore>,
-        embed: Arc<dyn Embed>,
-        last_vector_error: Arc<Mutex<Option<String>>>,
-    ) -> Self {
         Self {
             store,
             embed,
-            last_vector_error,
+            last_vector_error: Mutex::new(None),
             bm25: None,
             bm25_topk: DEFAULT_BM25_TOPK,
             entities: None,
@@ -136,39 +135,26 @@ impl OverGraphVectorCandidateSource {
     }
 }
 
-impl CandidateSource for OverGraphVectorCandidateSource {
-    fn vector(&self, query: &str) -> Vec<Candidate> {
-        self.set_error(None);
-        let v = match self.embed.embed(query) {
-            Ok(v) => v,
-            Err(e) => {
-                self.set_error(Some(e.to_string()));
-                return Vec::new();
-            }
-        };
-        match self.store.vector_search_dense(&v, FUSION_VECTOR_TOPK, None) {
-            Ok(hits) => hits
-                .into_iter()
-                .map(|(node_id, score)| Candidate {
-                    node_id,
-                    score: score as f64,
-                })
-                .collect(),
-            Err(e) => {
-                self.set_error(Some(e.to_string()));
-                Vec::new()
-            }
-        }
+impl OverGraphVectorCandidateSource {
+    fn vector_hits(&self, v: &[f32], depth: usize) -> Result<Vec<Candidate>, StoreError> {
+        let hits = self.store.vector_search_dense(v, depth, None)?;
+        Ok(hits
+            .into_iter()
+            .map(|(node_id, score)| Candidate {
+                node_id,
+                score: score as f64,
+            })
+            .collect())
     }
 
-    fn bm25(&self, query: &str) -> Vec<Candidate> {
+    fn bm25_hits(&self, query: &str, depth: usize) -> Vec<Candidate> {
         let Some(index) = &self.bm25 else {
             return Vec::new();
         };
         let guard = index
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.query(query, self.bm25_topk)
+        guard.query(query, depth)
     }
 
     /// R9-16：entity 通道（实体名匹配 → `MENTIONS` 出边 → `EpisodeNode`）。
@@ -178,7 +164,7 @@ impl CandidateSource for OverGraphVectorCandidateSource {
     /// - 读 `EntityNode --MENTIONS--> EpisodeNode`（**出边**，D-direction）且只取目标为
     ///   `EpisodeNode` 的边；单实体读失败 fail-open（continue）。
     /// - `score = k / total`（k = 命中该 episode 的实体数，total = 本次命中实体总数），clamp [0,1]。
-    fn entity(&self, query: &str) -> Vec<Candidate> {
+    fn entity_hits(&self, query: &str, depth: usize) -> Vec<Candidate> {
         let Some(index) = &self.entities else {
             return Vec::new();
         };
@@ -240,8 +226,64 @@ impl CandidateSource for OverGraphVectorCandidateSource {
                 .total_cmp(&a.score)
                 .then_with(|| a.node_id.cmp(&b.node_id))
         });
-        out.truncate(self.entity_topk);
+        out.truncate(depth);
         out
+    }
+
+    /// 带过滤的一路召回：取 `depth` 条 → 按 `scope` 过滤 → 不足 `want` 且该路未取尽则加深重取。
+    /// 结果保持原排序，至多 `depth` 条。
+    fn recall(
+        &self,
+        scope: &RetrieveScope<'_>,
+        want: usize,
+        depth: usize,
+        fetch: impl Fn(usize) -> Result<Vec<Candidate>, StoreError>,
+    ) -> Result<Vec<Candidate>, StoreError> {
+        if scope.is_unrestricted() {
+            return fetch(depth);
+        }
+        let want = want.min(depth);
+        let mut k = depth;
+        loop {
+            let hits = fetch(k)?;
+            let exhausted = hits.len() < k;
+            let keys: Vec<String> = hits.iter().map(|c| c.node_id.clone()).collect();
+            let nodes = self.store.get_nodes_batch(NodeLabel::EpisodeNode, &keys)?;
+            let mut kept: Vec<Candidate> = hits
+                .into_iter()
+                .zip(nodes)
+                .filter(|(_, node)| node.as_ref().is_some_and(|(_, p)| scope.allows(p)))
+                .map(|(c, _)| c)
+                .collect();
+            if kept.len() >= want || exhausted {
+                kept.truncate(depth);
+                return Ok(kept);
+            }
+            k = k.saturating_mul(DEEPEN_FACTOR);
+        }
+    }
+}
+
+impl CandidateSource for OverGraphVectorCandidateSource {
+    fn vector(&self, query: &str) -> Vec<Candidate> {
+        let result = self
+            .embed
+            .embed(query)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                self.vector_hits(&v, FUSION_VECTOR_TOPK)
+                    .map_err(|e| e.to_string())
+            });
+        self.set_error(result.as_ref().err().cloned());
+        result.unwrap_or_default()
+    }
+
+    fn bm25(&self, query: &str) -> Vec<Candidate> {
+        self.bm25_hits(query, self.bm25_topk)
+    }
+
+    fn entity(&self, query: &str) -> Vec<Candidate> {
+        self.entity_hits(query, self.entity_topk)
     }
 
     fn vector_unavailable(&self) -> bool {
@@ -252,13 +294,75 @@ impl CandidateSource for OverGraphVectorCandidateSource {
     }
 }
 
+/// 单次请求的候选源：三路召回均按 `scope` 过滤；降级信号只属于本请求（并发请求互不串扰）。
+struct ScopedSource<'a> {
+    inner: &'a OverGraphVectorCandidateSource,
+    scope: RetrieveScope<'a>,
+    /// 每路过滤后至少要凑到的条数（受该路召回深度封顶）。
+    want: usize,
+    degraded: AtomicBool,
+}
+
+impl ScopedSource<'_> {
+    /// 某一路失败 → 该路空 + 本请求降级（不放行未过滤的候选）。
+    fn or_degrade<E: std::fmt::Display>(
+        &self,
+        channel: &str,
+        result: Result<Vec<Candidate>, E>,
+    ) -> Vec<Candidate> {
+        result.unwrap_or_else(|e| {
+            eprintln!("retrieve: {channel} channel unavailable: {e}");
+            self.degraded.store(true, Ordering::Relaxed);
+            Vec::new()
+        })
+    }
+}
+
+impl CandidateSource for ScopedSource<'_> {
+    fn vector(&self, query: &str) -> Vec<Candidate> {
+        let result = self
+            .inner
+            .embed
+            .embed(query)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                self.inner
+                    .recall(&self.scope, self.want, FUSION_VECTOR_TOPK, |k| {
+                        self.inner.vector_hits(&v, k)
+                    })
+                    .map_err(|e| e.to_string())
+            });
+        self.or_degrade("vector", result)
+    }
+
+    fn bm25(&self, query: &str) -> Vec<Candidate> {
+        let result = self
+            .inner
+            .recall(&self.scope, self.want, self.inner.bm25_topk, |k| {
+                Ok(self.inner.bm25_hits(query, k))
+            });
+        self.or_degrade("bm25", result)
+    }
+
+    fn entity(&self, query: &str) -> Vec<Candidate> {
+        let result = self
+            .inner
+            .recall(&self.scope, self.want, self.inner.entity_topk, |k| {
+                Ok(self.inner.entity_hits(query, k))
+            });
+        self.or_degrade("entity", result)
+    }
+
+    fn vector_unavailable(&self) -> bool {
+        self.degraded.load(Ordering::Relaxed)
+    }
+}
+
 /// 真实检索后端：FUSION（vector 通道走 OverGraph）+ 向量搜索直通。
 pub struct OverGraphRetrievalBackend {
+    /// 管线配置（自带候选源为空；候选由每次请求的 [`ScopedSource`] 提供）。
     fusion: FusionRetrievalBackend,
-    store: Arc<OverGraphStore>,
-    embed: Arc<dyn Embed>,
-    /// 与候选源共享的「最近一次 vector 通道不可用」信号。
-    last_vector_error: Arc<Mutex<Option<String>>>,
+    source: OverGraphVectorCandidateSource,
 }
 
 impl OverGraphRetrievalBackend {
@@ -352,55 +456,57 @@ impl OverGraphRetrievalBackend {
         entity_topk: usize,
     ) -> Self {
         let embed: Arc<dyn Embed> = Arc::from(embed);
-        let last_vector_error = Arc::new(Mutex::new(None));
-        let mut source = OverGraphVectorCandidateSource::with_error_cell(
-            Arc::clone(&store),
-            Arc::clone(&embed),
-            Arc::clone(&last_vector_error),
-        );
+        let mut source = OverGraphVectorCandidateSource::new(store, embed);
         source.set_bm25_index(bm25, bm25_topk);
         source.set_entity_index(entity, entity_topk);
-        let fusion = FusionRetrievalBackend::new(Box::new(source), clock);
         Self {
-            fusion,
-            store,
-            embed,
-            last_vector_error,
+            fusion: FusionRetrievalBackend::empty(clock),
+            source,
         }
     }
+}
 
-    /// 最近一次 `retrieve`/`vector` 的向量通道上游失败原因（`None` = 可用）。
-    pub fn last_vector_error(&self) -> Option<String> {
-        self.last_vector_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+fn vector_result(hits: Vec<Candidate>) -> VectorResult {
+    VectorResult {
+        results: hits
+            .into_iter()
+            .map(|c| FusedItem {
+                node_id: c.node_id,
+                score: c.score,
+                sources: SRC_VECTOR,
+                multi: false,
+            })
+            .collect(),
+        faiss_id: 0,
     }
 }
 
 impl RetrievalBackend for OverGraphRetrievalBackend {
     fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
-        self.fusion.retrieve(req)
+        let source = ScopedSource {
+            inner: &self.source,
+            scope: req.scope(),
+            // rerank 看头部 RERANK_INPUT_K 条，至少凑满它。
+            want: req.top_k.max(RERANK_INPUT_K),
+            degraded: AtomicBool::new(false),
+        };
+        self.fusion.retrieve_from(req, &source)
     }
 
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError> {
-        let v = self.embed.embed(query).map_err(SearchError::Embed)?;
-        let hits = self
-            .store
-            .vector_search_dense(&v, limit, None)
-            .map_err(map_store_error)?;
-        let results = hits
-            .into_iter()
-            .map(|(node_id, score)| FusedItem {
-                node_id,
-                score: score as f64,
-                sources: SRC_VECTOR,
-                multi: false,
-            })
-            .collect();
-        Ok(VectorResult {
-            results,
-            faiss_id: 0,
-        })
+        self.search_vector_in(query, limit, &RetrieveScope::new(None, true, true))
+    }
+
+    fn search_vector_in(
+        &self,
+        query: &str,
+        limit: usize,
+        scope: &RetrieveScope<'_>,
+    ) -> Result<VectorResult, SearchError> {
+        let v = self.source.embed.embed(query).map_err(SearchError::Embed)?;
+        self.source
+            .recall(scope, limit, limit, |k| self.source.vector_hits(&v, k))
+            .map(vector_result)
+            .map_err(map_store_error)
     }
 }

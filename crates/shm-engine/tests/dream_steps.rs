@@ -600,3 +600,20 @@ fn pipeline_deterministic() {
     let r2 = pipeline.run(&mut ctx2, &mut sink2).unwrap();
     assert_eq!(r1, r2);
 }
+
+/// 合并链按序执行安全：每个 source 至多一次，且任一 op 的目标在此前未被并走。
+#[test]
+fn resolve_never_targets_an_already_merged_node() {
+    let text = "the quick brown fox jumps over the lazy dog";
+    // tau 递增 → 首个节点先输给后者，触发「被并走后仍作目标」的旧缺陷。
+    let nodes: Vec<MemberNode> = (0..6)
+        .map(|i| node(&format!("n{i}"), text, 0.0, 0.1 * f64::from(i), false))
+        .collect();
+    let (_, ops) = resolve(&nodes, &CharNgramJaccard::default());
+    assert_eq!(ops.len(), 5, "6 条相同内容应并成 1 条: {ops:?}");
+    let mut gone = std::collections::BTreeSet::new();
+    for op in &ops {
+        assert!(!gone.contains(&op.new_value), "目标已被并走: {ops:?}");
+        assert!(gone.insert(op.node_id.clone()), "source 重复: {ops:?}");
+    }
+}

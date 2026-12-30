@@ -442,6 +442,9 @@ impl Similarity for CharNgramJaccard {
 
 /// RESOLVE：同社区两两 `sim >= 0.8` → 合并，τ 高者胜；protected 永不参与。
 /// 先按 id 升序（确定性，输入顺序无关）。
+///
+/// 链式合并安全：节点一旦被并走就不再作为目标，故 `ops` **按序执行**时每条的目标都仍存在
+/// （`a→b, b→c`：b 带着 a 的内容并入 c），且每个 source 至多出现一次。
 pub fn resolve(members: &[MemberNode], sim: &dyn Similarity) -> (Vec<MemberNode>, Vec<AuditOp>) {
     let mut nodes: Vec<MemberNode> = members.to_vec();
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -472,6 +475,10 @@ pub fn resolve(members: &[MemberNode], sim: &dyn Similarity) -> (Vec<MemberNode>
                     new_value: nodes[winner].id.clone(),
                     reason: "community_merge".to_string(),
                 });
+                if loser == i {
+                    // i 已被并走：不能再吸收后续节点（否则后续 op 的目标已被删除）。
+                    break;
+                }
             }
         }
     }

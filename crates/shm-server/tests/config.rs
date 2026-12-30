@@ -28,7 +28,7 @@ fn no_env() -> BTreeMap<String, String> {
 // ------------------------------------------------------------------ 断言 #1
 
 #[test]
-fn parses_full_defaults_yaml_243_lines() {
+fn parses_full_defaults_yaml_244_lines() {
     let path = repo_defaults_path();
     let text = std::fs::read_to_string(&path).expect("repo config/defaults.yaml");
     // R9-1 新增 write: 段（5 行 + 1 空行）→ 227 + 6 = 233；
@@ -40,10 +40,11 @@ fn parses_full_defaults_yaml_243_lines() {
     //  假设，实际 defaults.yaml 已有 `llm:` 段 → 复用段落，行数 242）。
     // R9-16 新增 retrieval.entity_enabled 一键 → 242 + 1 = 243
     // （孔明 P2 基线纠正：242→243；唯一改动的既有断言，语义随配置文档化更新非放宽）。
+    // 新增 dream.apply_enabled 一键 → 243 + 1 = 244。
     assert_eq!(
         text.lines().count(),
-        243,
-        "true defaults.yaml must be 243 lines"
+        244,
+        "true defaults.yaml must be 244 lines"
     );
 
     let config = Config::load(&path, &no_env()).expect("full defaults.yaml parses");

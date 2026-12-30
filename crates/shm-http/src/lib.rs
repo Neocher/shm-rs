@@ -571,10 +571,73 @@ impl Default for RetrieveRequest {
     }
 }
 
+/// 检索可见范围（召回阶段过滤用；见 [`RetrieveScope::allows`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetrieveScope<'a> {
+    /// `None` = 不限命名空间（MCP 契约「空 = 搜全部」；空串由 [`Self::new`] 归一为 `None`）。
+    pub namespace: Option<&'a str>,
+    pub include_shared: bool,
+    pub include_archived: bool,
+}
+
+impl<'a> RetrieveScope<'a> {
+    pub fn new(namespace: Option<&'a str>, include_shared: bool, include_archived: bool) -> Self {
+        Self {
+            namespace: namespace.filter(|n| !n.is_empty()),
+            include_shared,
+            include_archived,
+        }
+    }
+
+    /// 不过滤任何节点（调用方可省去属性读取）。
+    pub fn is_unrestricted(&self) -> bool {
+        self.namespace.is_none() && self.include_shared && self.include_archived
+    }
+
+    /// 节点是否可见：归档默认排除；`shared` 对所有命名空间可见（`include_shared=false` 时
+    /// 一律排除）；其余须 `namespace` 完全相同（无 `namespace` 的节点不属于任何命名空间）。
+    pub fn allows(&self, props: &shm_store::Props) -> bool {
+        let text = |key: &str| match props.get(key) {
+            Some(PropValue::Str(s)) => s.as_str(),
+            _ => "",
+        };
+        if !self.include_archived && sidecar::dream_source::prop_truthy(props, "archived") {
+            return false;
+        }
+        if text("visibility").eq_ignore_ascii_case("shared") {
+            return self.include_shared;
+        }
+        self.namespace.is_none_or(|ns| text("namespace") == ns)
+    }
+}
+
+impl RetrieveRequest {
+    /// 本请求的可见范围。
+    pub fn scope(&self) -> RetrieveScope<'_> {
+        RetrieveScope::new(
+            self.namespace.as_deref(),
+            self.include_shared,
+            self.include_archived,
+        )
+    }
+}
+
 /// 检索后端（retrieve 接收全字段 [`RetrieveRequest`]；search_vector 走向量索引）。
 pub trait RetrievalBackend: Send + Sync {
     fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult;
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError>;
+
+    /// 限定命名空间的向量搜索。默认实现 fail-closed 报错：不支持过滤的后端不得返回未过滤结果。
+    fn search_vector_in(
+        &self,
+        _query: &str,
+        _limit: usize,
+        _scope: &RetrieveScope<'_>,
+    ) -> Result<VectorResult, SearchError> {
+        Err(SearchError::Store(
+            "namespace filtering not supported by backend".to_string(),
+        ))
+    }
 }
 
 /// vector search 错误（embed 失败 / 索引错误 / 存储错误 → HTTP 503）。
@@ -775,6 +838,13 @@ pub enum DreamApplyOutcome {
         would_create_communities: usize,
         blocked: Vec<String>,
     },
+    /// 执行中途存储出错：已执行的 op 仍须写审计；不标 applied → 503（重跑幂等）。
+    Partial {
+        audit_ops: Vec<shm_governance::audit::AuditOperation>,
+        audit_stats: shm_governance::audit::BlockStats,
+    },
+    /// 真执行被配置关闭（`dream.apply_enabled=false`，默认）；干跑不受影响。
+    Disabled,
     /// 存储不可用 / 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
     Unavailable,
 }
@@ -978,8 +1048,13 @@ impl FusionRetrievalBackend {
     }
 }
 
-impl RetrievalBackend for FusionRetrievalBackend {
-    fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
+impl FusionRetrievalBackend {
+    /// 用本 backend 的管线配置跑一次检索，候选取自 `source`（调用方可按请求构造）。
+    pub(crate) fn retrieve_from(
+        &self,
+        req: &RetrieveRequest,
+        source: &dyn CandidateSource,
+    ) -> RetrieveResult {
         let chan_refs: Vec<ExpansionChannelFn<'_>> = self
             .channels
             .iter()
@@ -997,15 +1072,23 @@ impl RetrievalBackend for FusionRetrievalBackend {
             self.budget_s,
             self.clock.as_ref(),
             req.top_k,
-            self.source.as_ref(),
+            source,
             &pl,
         );
         RetrieveResult {
             results: resp.results,
             // P2：上游向量通道不可用（sidecar down / store 错）也是软降级信号。
-            degraded: resp.degraded || self.source.vector_unavailable(),
+            degraded: resp.degraded || source.vector_unavailable(),
             strategy: resp.strategy_used.as_str().to_string(),
         }
+    }
+}
+
+impl RetrievalBackend for FusionRetrievalBackend {
+    /// 注意：注入的 [`CandidateSource`] 看不到 `namespace` 等可见范围；需要隔离的后端应像
+    /// [`OverGraphRetrievalBackend`] 那样按请求构造候选源。
+    fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
+        self.retrieve_from(req, self.source.as_ref())
     }
 
     fn search_vector(&self, _query: &str, _limit: usize) -> Result<VectorResult, SearchError> {
