@@ -60,6 +60,10 @@ impl FileDreamCandidateStore {
     }
 
     fn read_record(&self, id: &str) -> Option<DreamCandidateRecord> {
+        // id 来自 URL（已解码）：不得借它跳出候选目录。
+        if id.contains(['/', '\\', '\0']) {
+            return None;
+        }
         let bytes = fs::read(self.path_for(id)).ok()?;
         let value: Value = serde_json::from_slice(&bytes).ok()?;
         parse_record(id, &value)

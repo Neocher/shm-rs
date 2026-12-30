@@ -129,8 +129,21 @@ fn run() -> Result<(), String> {
         Arc::new(OverGraphDreamDataSource::new(store.clone()));
     let scheduler_dream_store = store.clone();
     // R8W-3：文件侧车（全部由 data_dir 派生）——audit / evidence / dream_candidates。
-    let audit: Arc<dyn AuditBackend> =
-        Arc::new(AuditChainFile::new(data_dir.join("audit_chain.json")));
+    let audit_file = AuditChainFile::new(data_dir.join("audit_chain.json"));
+    if let Err(e) = audit_file.recover() {
+        eprintln!("shm-server audit: recovery failed: {e}");
+    }
+    let audit: Arc<dyn AuditBackend> = Arc::new(audit_file);
+    // 整链校验要读完整个文件（数百 MB），放后台；结果供 `/health.chain_verified`。
+    {
+        let audit = Arc::clone(&audit);
+        std::thread::spawn(move || match audit.trace("") {
+            Some(t) if !t.chain_verified => {
+                eprintln!("shm-server audit: chain verification FAILED")
+            }
+            _ => {}
+        });
+    }
     // R9-4（P1）：`Arc`（后台线程须持 owned 句柄）。
     let candidates: Arc<dyn shm_http::DreamCandidateStore> = Arc::new(
         FileDreamCandidateStore::new(data_dir.join("dream_candidates")),

@@ -22,7 +22,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_governance::audit::{
@@ -39,6 +39,10 @@ pub trait AuditBackend: Send + Sync {
     fn trace(&self, node_id: &str) -> Option<AuditTrace>;
     /// 追加一个 governance BLAKE3 块；返回新块 `hash`。
     fn append(&self, ops: &[AuditOperation], stats: &BlockStats) -> Result<String, SidecarError>;
+    /// 最近一次整链校验的结果；`None` = 未知（`/health.chain_verified` 如实输出 `null`）。
+    fn last_verified(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// 可注入 UTC 秒时钟（`args: () -> u64`）。
@@ -84,6 +88,8 @@ pub struct AuditChainFile {
     /// 进程内读写互斥：追加独占（读尾块 → 写新块不可交错），trace 共享（不读到半个块）。
     /// 跨进程互斥由 DB 的 flock（`open_locked`）保证。
     lock: RwLock<()>,
+    /// 最近一次整链校验的结果；`None` = 本进程尚未校验过。
+    verified: Mutex<Option<bool>>,
 }
 
 impl AuditChainFile {
@@ -93,6 +99,7 @@ impl AuditChainFile {
             path: path.into(),
             clock: Box::new(system_unix_secs),
             lock: RwLock::new(()),
+            verified: Mutex::new(None),
         }
     }
 
@@ -102,6 +109,7 @@ impl AuditChainFile {
             path: path.into(),
             clock,
             lock: RwLock::new(()),
+            verified: Mutex::new(None),
         }
     }
 
@@ -116,6 +124,7 @@ impl AuditChainFile {
         let mut source = JsonArraySource::new(file);
         let blocks = source.blocks().ok()?;
         let report = verify_chain(blocks, None);
+        *self.verified.lock().unwrap_or_else(|p| p.into_inner()) = Some(report.chain_verified);
 
         let file2 = File::open(&self.path).ok()?;
         let mut source2 = JsonArraySource::new(file2);
@@ -144,6 +153,75 @@ impl AuditChainFile {
         })
     }
 
+    fn journal_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".journal");
+        PathBuf::from(name)
+    }
+
+    /// 若上次追加中途崩溃（journal 仍在），把链恢复到完整状态。启动时与每次追加前调用。
+    ///
+    /// 尾块完整且哈希正确 → 保留；否则裁回追加前的位置。没有 journal 的损坏不猜测、不修改。
+    pub fn recover(&self) -> Result<(), SidecarError> {
+        let _guard = self.lock.write().unwrap_or_else(|p| p.into_inner());
+        self.recover_locked()
+    }
+
+    fn recover_locked(&self) -> Result<(), SidecarError> {
+        let raw = match fs::read(self.journal_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err(e)),
+        };
+        let journal: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| SidecarError::BadJson(e.to_string()))?;
+        let (Some(pos), Some(empty)) = (journal["pos"].as_u64(), journal["empty"].as_bool()) else {
+            return Err(SidecarError::BadStructure(
+                "audit journal is malformed".to_string(),
+            ));
+        };
+        let file = File::open(&self.path).map_err(io_err)?;
+        let len = file.metadata().map_err(io_err)?.len();
+        let intact = match inspect_tail(&file, len) {
+            Ok(Tail::EmptyArray { .. }) => true,
+            Ok(Tail::LastBlock { block, .. }) => {
+                compute_hash(
+                    &block.prev_hash,
+                    &block.operations,
+                    &block.stats,
+                    &block.timestamp,
+                ) == block.hash
+            }
+            Err(_) => false,
+        };
+        drop(file);
+        if intact {
+            return fs::remove_file(self.journal_path()).map_err(io_err);
+        }
+        eprintln!("audit chain: discarding a torn block at byte {pos}");
+        self.roll_back(pos, empty)
+    }
+
+    /// 裁掉 `pos` 之后的内容并补回数组结尾，然后删除 journal。
+    fn roll_back(&self, pos: u64, empty: bool) -> Result<(), SidecarError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(io_err)?;
+        if file.metadata().map_err(io_err)?.len() < pos {
+            return Err(SidecarError::BadStructure(
+                "audit chain is shorter than its journal position".to_string(),
+            ));
+        }
+        file.seek(SeekFrom::Start(pos)).map_err(io_err)?;
+        let tail: &[u8] = if empty { b"[]" } else { b"]" };
+        file.write_all(tail).map_err(io_err)?;
+        file.set_len(pos + tail.len() as u64).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+        fs::remove_file(self.journal_path()).map_err(io_err)
+    }
+
     /// 追加一个块（流式 O(1) 内存，见模块文档「修正 1」）。
     fn append_file(
         &self,
@@ -161,14 +239,9 @@ impl AuditChainFile {
                 {
                     fs::create_dir_all(parent).map_err(io_err)?;
                 }
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&self.path)
+                // 先写临时文件再改名：崩溃不会留下半个首块。
+                write_file_atomic(&self.path, format!("[{block_json}]").as_bytes())
                     .map_err(io_err)?;
-                file.write_all(format!("[{block_json}]").as_bytes())
-                    .map_err(io_err)?;
-                file.sync_all().map_err(io_err)?;
                 Ok(hash)
             }
             Err(e) => Err(io_err(e)),
@@ -193,11 +266,22 @@ impl AuditChainFile {
                 } else {
                     format!(", {block_json}]")
                 };
-                // 先覆写再裁尾（不先截断）：写入失败时已有块不受影响。
-                file.write_all(payload.as_bytes()).map_err(io_err)?;
-                file.set_len(write_pos + payload.len() as u64)
-                    .map_err(io_err)?;
-                file.sync_all().map_err(io_err)?;
+                // 先落 journal（追加起点）：写到一半崩溃时，`recover` 据此裁掉半个块。
+                let journal = format!("{{\"pos\":{write_pos},\"empty\":{empty_array}}}");
+                write_file_atomic(&self.journal_path(), journal.as_bytes()).map_err(io_err)?;
+                let written = file
+                    .write_all(payload.as_bytes())
+                    .and_then(|()| file.set_len(write_pos + payload.len() as u64))
+                    .and_then(|()| file.sync_all());
+                if let Err(e) = written {
+                    // 报错即视为没写入：无条件撤回，否则调用方会以为这块不存在。
+                    if let Err(undo) = self.roll_back(write_pos, empty_array) {
+                        eprintln!("audit chain rollback failed, will retry on next append: {undo}");
+                    }
+                    return Err(io_err(e));
+                }
+                // 块已落盘；journal 删不掉也无妨，下次 `recover` 会认出完整的尾块。
+                let _ = fs::remove_file(self.journal_path());
                 Ok(hash)
             }
         }
@@ -212,8 +296,29 @@ impl AuditBackend for AuditChainFile {
 
     fn append(&self, ops: &[AuditOperation], stats: &BlockStats) -> Result<String, SidecarError> {
         let _guard = self.lock.write().unwrap_or_else(|p| p.into_inner());
+        self.recover_locked()?;
         self.append_file(ops, stats)
     }
+
+    fn last_verified(&self) -> Option<bool> {
+        *self.verified.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// 写临时文件 → fsync → 改名 → fsync 目录。
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(parent)?.sync_all()
 }
 
 fn io_err(e: std::io::Error) -> SidecarError {
@@ -370,6 +475,12 @@ fn locate_tail(buf: &[u8], base: u64) -> Result<Option<Tail>, SidecarError> {
     }
     match buf[i - 1] {
         b'[' => {
+            // 只有顶层 `[` 才是空链；否则是在块内 `"operations": []` 处被截断的文件。
+            if base != 0 || !buf[..i - 1].iter().all(|b| is_ws(*b)) {
+                return Err(SidecarError::BadStructure(
+                    "audit chain is truncated inside a block".to_string(),
+                ));
+            }
             return Ok(Some(Tail::EmptyArray {
                 bracket_pos: base + (i - 1) as u64,
             }));

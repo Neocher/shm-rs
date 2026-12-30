@@ -232,7 +232,7 @@ pub fn finalize_dream_run(
             }
             let rec = candidate_record(dream_id.to_string(), now, &run);
             candidates.save(rec);
-            append_dream_audit(&run, audit);
+            append_dream_audit(dream_id, &run, audit);
             HttpResponse::json(
                 200,
                 format!("{{\"dream_id\":\"{dream_id}\",\"status\":\"ok\",\"error\":null}}"),
@@ -258,64 +258,39 @@ pub fn finalize_dream_run(
     }
 }
 
-/// dream 写路径追加审计块（R9-4 修正 2）：`audit: Some` → `audit.append`；失败 fail-open
-/// （`eprintln` 警告，不改 dream 响应、不截断 audit 文件）；`None` → 直接跳过。
-fn append_dream_audit(run: &DreamRun, audit: Option<&dyn crate::sidecar::audit::AuditBackend>) {
+/// 显式 dream 只生成候选、不改库，故只记一条「候选已生成」，不把候选里的 prune/merge
+/// 记成已执行的 delete/update（真正执行时由 `apply_dream` 记账）。追加失败只告警。
+fn append_dream_audit(
+    dream_id: &str,
+    run: &DreamRun,
+    audit: Option<&dyn crate::sidecar::audit::AuditBackend>,
+) {
     let Some(audit) = audit else {
         return;
     };
-    let ops = dream_audit_ops(&run.ctx);
-    let stats = dream_audit_stats(&run.ctx);
-    if let Err(e) = audit.append(&ops, &stats) {
+    let size = run.ctx.nodes.len() as u64;
+    let op = shm_governance::audit::AuditOperation {
+        op_type: shm_governance::audit::OpType::Create,
+        node_id: dream_id.to_string(),
+        old_value: None,
+        new_value: Some(format!(
+            "{{\"prune\":{},\"merge\":{}}}",
+            run.ctx.prune_ops.len(),
+            run.ctx.merge_ops.len()
+        )),
+        reason: DREAM_CANDIDATE_REASON.to_string(),
+    };
+    let stats = shm_governance::audit::BlockStats {
+        created: 0,
+        updated: 0,
+        deleted: 0,
+        before_size: size,
+        after_size: size,
+    };
+    if let Err(e) = audit.append(&[op], &stats) {
         eprintln!("dream audit append failed (fail-open): {e}");
     }
 }
 
-/// `ctx.prune_ops + ctx.merge_ops` → governance `AuditOperation`（修正 2 口径）：
-/// `Delete → delete` / `Update → update`；`old_value`/`new_value` 空字符串 → `None`；`reason` 原样。
-pub fn dream_audit_ops(ctx: &DreamCtx) -> Vec<shm_governance::audit::AuditOperation> {
-    let mut out = Vec::with_capacity(ctx.prune_ops.len() + ctx.merge_ops.len());
-    for op in ctx.prune_ops.iter().chain(ctx.merge_ops.iter()) {
-        let op_type = match op.op_type {
-            OpType::Delete => shm_governance::audit::OpType::Delete,
-            OpType::Update => shm_governance::audit::OpType::Update,
-        };
-        out.push(shm_governance::audit::AuditOperation {
-            op_type,
-            node_id: op.node_id.clone(),
-            old_value: if op.old_value.is_empty() {
-                None
-            } else {
-                Some(op.old_value.clone())
-            },
-            new_value: if op.new_value.is_empty() {
-                None
-            } else {
-                Some(op.new_value.clone())
-            },
-            reason: op.reason.clone(),
-        });
-    }
-    out
-}
-
-/// audit 块 stats（修正 2 口径）：`created = ctx.created`、`updated = Update op 数`、
-/// `deleted = ctx.deleted`、`before_size = ctx.nodes.len()`、
-/// `after_size = before_size.saturating_sub(deleted)`。
-pub fn dream_audit_stats(ctx: &DreamCtx) -> shm_governance::audit::BlockStats {
-    let updated = ctx
-        .prune_ops
-        .iter()
-        .chain(ctx.merge_ops.iter())
-        .filter(|op| op.op_type == OpType::Update)
-        .count() as u64;
-    let before_size = ctx.nodes.len() as u64;
-    let deleted = ctx.deleted as u64;
-    shm_governance::audit::BlockStats {
-        created: ctx.created as u64,
-        updated,
-        deleted,
-        before_size,
-        after_size: before_size.saturating_sub(deleted),
-    }
-}
+/// 审计 `reason`：候选已生成，尚未 apply。
+pub const DREAM_CANDIDATE_REASON: &str = "dream_candidate: generated, not applied";

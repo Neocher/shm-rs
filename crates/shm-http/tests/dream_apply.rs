@@ -108,11 +108,15 @@ impl Embed for MockEmbed {
     }
 }
 
-/// 审计 spy：记录 append 次数 / 最近 ops+stats / append 时写门是否已释放。
+/// 审计 spy：记录 append 次数 / 最近 ops+stats / append 时写门是否被持有。
 struct SpyAudit {
     gate: Option<Arc<Mutex<()>>>,
     calls: AtomicUsize,
-    gate_unlocked: AtomicBool,
+    gate_held: AtomicBool,
+    fail: bool,
+    /// append 时执行一次（模拟审计之后存储出错 / 观察改库前的状态）。
+    on_append: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    blocks: Mutex<Vec<Vec<AuditOperation>>>,
     last_ops: Mutex<Vec<AuditOperation>>,
     last_stats: Mutex<Option<BlockStats>>,
 }
@@ -122,7 +126,10 @@ impl SpyAudit {
         Self {
             gate,
             calls: AtomicUsize::new(0),
-            gate_unlocked: AtomicBool::new(false),
+            gate_held: AtomicBool::new(false),
+            fail: false,
+            on_append: Mutex::new(None),
+            blocks: Mutex::new(Vec::new()),
             last_ops: Mutex::new(Vec::new()),
             last_stats: Mutex::new(None),
         }
@@ -151,10 +158,17 @@ impl AuditBackend for SpyAudit {
 
     fn append(&self, ops: &[AuditOperation], stats: &BlockStats) -> Result<String, SidecarError> {
         if let Some(gate) = &self.gate {
-            // 写门已被释放 → try_lock 成功（审计 append 在写门之外）。
-            self.gate_unlocked
-                .store(gate.try_lock().is_ok(), Ordering::SeqCst);
+            // 写门被持有 → try_lock 失败（审计与随后的改库在同一临界区）。
+            self.gate_held
+                .store(gate.try_lock().is_err(), Ordering::SeqCst);
         }
+        if let Some(hook) = self.on_append.lock().unwrap().take() {
+            hook();
+        }
+        if self.fail {
+            return Err(SidecarError::BadStructure("audit disk full".to_string()));
+        }
+        self.blocks.lock().unwrap().push(ops.to_vec());
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_ops.lock().unwrap_or_else(|p| p.into_inner()) = ops.to_vec();
         *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(*stats);
@@ -968,11 +982,11 @@ fn a12_closed_store_returns_503_and_does_not_mark_applied() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// A13：成功 → spy audit append 计数 +1（写门外）+ ops/stats 形状
+// A13：成功 → spy audit append 计数 +1（写门内、改库前）+ ops/stats 形状
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn a13_success_appends_audit_block_outside_write_gate() {
+fn a13_success_appends_audit_block_inside_write_gate() {
     let _g = db_guard();
     let (store, dir) = open_dense("a13");
     seed_episode(&store, "e1", "one", &[], None);
@@ -1017,8 +1031,8 @@ fn a13_success_appends_audit_block_outside_write_gate() {
 
     assert_eq!(spy.calls(), 1, "成功 apply → 恰好 append 1 块");
     assert!(
-        spy.gate_unlocked.load(Ordering::SeqCst),
-        "审计 append 必须在写门之外（append 时 try_lock 成功）"
+        spy.gate_held.load(Ordering::SeqCst),
+        "审计 append 必须在写门内（审计之后、改库之前不得插入其他写）"
     );
     let ops = spy.ops();
     // R3：merge 记两条（Update(target=e3) + Delete(source=e2)），prune 记一条 Delete(e1)，
@@ -1903,7 +1917,7 @@ fn x3_in_memory_backend_dry_run_returns_planned() {
         merge: vec![("a".to_string(), "b".to_string())],
         communities: vec![("c".to_string(), vec!["x".to_string()])],
     };
-    match backend.apply_dream(&ops, true) {
+    match backend.apply_dream(&ops, true, None) {
         shm_http::DreamApplyOutcome::Planned {
             would_prune,
             would_merge,
@@ -1919,8 +1933,8 @@ fn x3_in_memory_backend_dry_run_returns_planned() {
     }
     // 非 dry_run 仍 Applied（保既有行为）。
     assert!(matches!(
-        backend.apply_dream(&ops, false),
-        shm_http::DreamApplyOutcome::Applied { .. }
+        backend.apply_dream(&ops, false, None),
+        shm_http::DreamApplyOutcome::Applied
     ));
 }
 
@@ -2019,4 +2033,143 @@ fn chained_merge_keeps_all_content() {
     drop(ctx);
     let _ = store.as_ref().clone().close();
     cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 先审计后执行：审计失败不改库；执行中途出错另记未执行的 op
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 种子 e1/e2/e3，候选 = prune e1 + merge e2→e3，返回 apply 响应、候选是否 applied。
+fn apply_with_spy(
+    name: &str,
+    spy: &Arc<SpyAudit>,
+    embed: MockEmbed,
+    check: impl FnOnce(&Arc<OverGraphStore>),
+    before: impl FnOnce(&Arc<OverGraphStore>),
+) -> (u16, String, bool) {
+    let (store, dir) = open_dense(name);
+    for (id, content) in [
+        ("e1", "one"),
+        ("e2", "two"),
+        ("e3", "three"),
+        ("e4", "four"),
+    ] {
+        seed_episode(&store, id, content, &[], None);
+    }
+    before(&store);
+    let writer = writer_with(&store, Some(Arc::new(embed)), None, None);
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    candidates.save(make_record("dream_x", &["e1"], &[("e2", "e3")], &[]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        Some(Arc::clone(spy) as Arc<dyn AuditBackend>),
+        Arc::clone(&candidates),
+    );
+    let resp = apply(&ctx, &admin_cfg(), "dream_x");
+    let applied = candidates.get("dream_x").expect("candidate").applied;
+    check(&store);
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
+    (resp.status, resp.body, applied)
+}
+
+#[test]
+fn audit_failure_refuses_apply_and_changes_nothing() {
+    let _g = db_guard();
+    let mut spy = SpyAudit::new(None);
+    spy.fail = true;
+    let spy = Arc::new(spy);
+    let (status, body, applied) = apply_with_spy(
+        "audit_refuse",
+        &spy,
+        MockEmbed::ok_default(one_hot(3)),
+        |store| {
+            for (id, content) in [("e1", "one"), ("e2", "two"), ("e3", "three")] {
+                assert_eq!(get_content(store, id).as_deref(), Some(content), "{id}");
+            }
+        },
+        |_| {},
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("nothing was changed"), "{body}");
+    assert!(!applied);
+}
+
+#[test]
+fn audit_is_written_before_any_change() {
+    let _g = db_guard();
+    let spy = Arc::new(SpyAudit::new(None));
+    let seen = Arc::new(Mutex::new(None));
+    let (status, body, applied) = apply_with_spy(
+        "audit_first",
+        &spy,
+        MockEmbed::ok_default(one_hot(3)),
+        |store| assert!(get_content(store, "e1").is_none()),
+        |store| {
+            let (store, seen) = (Arc::clone(store), Arc::clone(&seen));
+            *spy.on_append.lock().unwrap() = Some(Box::new(move || {
+                *seen.lock().unwrap() = get_content(&store, "e1");
+            }));
+        },
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(applied);
+    assert_eq!(seen.lock().unwrap().as_deref(), Some("one"));
+}
+
+#[test]
+fn partial_apply_audits_the_ops_that_did_not_run() {
+    let _g = db_guard();
+    let spy = Arc::new(SpyAudit::new(None));
+    // 维度不对的向量：prune 成功，merge 写 target 时被引擎拒绝。
+    let (status, body, applied) = apply_with_spy(
+        "partial",
+        &spy,
+        MockEmbed::ok_default(vec![1.0; 3]),
+        |store| {
+            assert!(get_content(store, "e1").is_none(), "prune 已执行");
+            assert_eq!(get_content(store, "e2").as_deref(), Some("two"));
+            assert_eq!(get_content(store, "e3").as_deref(), Some("three"));
+        },
+        |_| {},
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("partial changes were audited"), "{body}");
+    assert!(!applied);
+
+    let blocks = spy.blocks.lock().unwrap();
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0].len(), 3);
+    let undone: Vec<(&str, &str)> = blocks[1]
+        .iter()
+        .map(|o| (o.node_id.as_str(), o.reason.as_str()))
+        .collect();
+    let reason = "dream_apply: not executed (store error)";
+    assert_eq!(undone, vec![("e3", reason), ("e2", reason)]);
+}
+
+#[test]
+fn store_closed_after_audit_records_everything_as_not_executed() {
+    let _g = db_guard();
+    let spy = Arc::new(SpyAudit::new(None));
+    let (status, _, applied) = apply_with_spy(
+        "closed",
+        &spy,
+        MockEmbed::ok_default(one_hot(3)),
+        |_| {},
+        |store| {
+            let mut store = store.as_ref().clone();
+            *spy.on_append.lock().unwrap() = Some(Box::new(move || {
+                let _ = store.close();
+            }));
+        },
+    );
+    assert_eq!(status, 503);
+    assert!(!applied);
+    let blocks = spy.blocks.lock().unwrap();
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[1].len(), 3);
 }

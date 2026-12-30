@@ -323,17 +323,20 @@ fn search_vector_success_200() {
     assert!(v["faiss_id"].is_number());
 }
 
-// ── 13. /query 合法 MATCH → 200 ─────────────────────────────────────────────
+// ── 13. /query 合法 MATCH → 过白名单，但没有执行引擎 → 503 ─────────────────────────────────────────────
 #[test]
-fn query_readonly_200() {
+fn query_readonly_passes_whitelist_then_503() {
     let (_c, clock) = default_clock();
     let cfg = admin_cfg();
     let ctx = make_ctx(clock, default_rl());
     let req = post("/query", "{\"query\":\"MATCH (n) RETURN n\"}")
         .header("Authorization", "Bearer secret");
     let resp = handle(req, &cfg, &ctx);
-    assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, "{\"rows\":[],\"count\":0}");
+    assert_eq!(resp.status, 503);
+    assert_eq!(
+        resp.body,
+        "{\"detail\":\"Query execution is not implemented in this server\"}"
+    );
 }
 
 // ── 14. /query 非 MATCH → 400 ───────────────────────────────────────────────
@@ -366,7 +369,7 @@ fn query_write_keyword_400() {
     }
 }
 
-// ── 16. /query 字符串内写关键字 → 200 ───────────────────────────────────────
+// ── 16. /query 字符串内写关键字 → 不被拦（503 而非 400） ───────────────────────────────────────
 #[test]
 fn query_string_literal_not_blocked() {
     let (_c, clock) = default_clock();
@@ -375,8 +378,11 @@ fn query_string_literal_not_blocked() {
     let req = post("/query", "{\"query\":\"MATCH (n) RETURN \\\"DELETE\\\"\"}")
         .header("Authorization", "Bearer secret");
     let resp = handle(req, &cfg, &ctx);
-    assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, "{\"rows\":[],\"count\":0}");
+    assert_eq!(resp.status, 503);
+    assert_eq!(
+        resp.body,
+        "{\"detail\":\"Query execution is not implemented in this server\"}"
+    );
 }
 
 // ── 17. 未知路径 → 404 ──────────────────────────────────────────────────────
@@ -531,8 +537,7 @@ fn status_code_matrix_covers_all() {
     // 200
     codes.insert(
         handle(
-            post("/query", "{\"query\":\"MATCH (n) RETURN n\"}")
-                .header("Authorization", "Bearer secret"),
+            HttpRequest::new("GET", "/health").header("Authorization", "Bearer secret"),
             &cfg,
             &ctx,
         )

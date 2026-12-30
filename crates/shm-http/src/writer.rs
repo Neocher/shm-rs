@@ -26,6 +26,7 @@ use shm_store_overgraph::OverGraphStore;
 use crate::bm25::Bm25Index;
 use crate::entity_index::EntityIndex;
 use crate::fact_queue::FactQueueHandle;
+use crate::sidecar::audit::AuditBackend;
 use crate::{
     DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
     MultimodalInput, MultimodalResult, PromoteOutcome, RelationItem, RelationsOutcome,
@@ -51,6 +52,22 @@ const MERGE_CONTENT_MAX: usize = 2000;
 const APPLY_REASON_PRUNE: &str = "dream_apply: prune";
 /// R9-10：apply 审计 op 的 reason（merge 合并）。
 const APPLY_REASON_MERGE: &str = "dream_apply: merge";
+/// 审计 `reason`：前一个块已记账、但因存储出错而没有执行的 op。
+const APPLY_REASON_NOT_EXECUTED: &str = "dream_apply: not executed (store error)";
+
+/// 一条已算好、待执行的 dream 变更。
+enum DreamChange {
+    Prune {
+        id: String,
+    },
+    Merge {
+        source: String,
+        target: String,
+        props: Props,
+        merged: String,
+        dense: Vec<f32>,
+    },
+}
 
 /// 追加一条 error detail：最多 3 条、每条截断 80 字符（对齐 Python `error_details`）。
 fn push_error_detail(details: &mut Vec<String>, message: &str) {
@@ -720,10 +737,10 @@ impl OverGraphWriterBackend {
         }
     }
 
-    /// R9-10：`apply_dream` 实执行（调用方已持写门）：prune → merge → community。
+    /// `apply_dream` 实执行（调用方已持写门）：先算出全部变更，再写审计，最后才改库。
     ///
-    /// pre-flight（`count_nodes` fail-closed + `prune > 50%` 中止）在此前已完成；
-    /// 执行期逐 op 收错（首个 store 错误 → `Unavailable`，不引跨 op 事务，P2）。
+    /// 审计写不进去 → `AuditFailed`，一条数据都不动。执行中途存储出错时，再补一个块列出
+    /// 未执行的 op（`APPLY_REASON_NOT_EXECUTED`），使审计与库的实际状态一致。
     ///
     /// R4：`precomputed` 是写门外预计算的 merge 重嵌向量（键 = `merged` 内容）。
     fn apply_dream_locked(
@@ -731,60 +748,102 @@ impl OverGraphWriterBackend {
         ops: &DreamApplyOps,
         total: usize,
         precomputed: &HashMap<String, Option<Vec<f32>>>,
+        audit: Option<&dyn AuditBackend>,
     ) -> DreamApplyOutcome {
         let mut audit_ops = Vec::new();
-        let mut stats = shm_governance::audit::BlockStats {
-            created: 0,
-            updated: 0,
-            deleted: 0,
-            before_size: total as u64,
-            after_size: total as u64,
-        };
-        let result = self.execute_dream_ops(ops, precomputed, &mut audit_ops, &mut stats);
-        if let Ok(n) = self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
-            stats.after_size = n as u64;
-        }
-        match result {
-            Ok(()) => DreamApplyOutcome::Applied {
-                audit_ops,
-                audit_stats: stats,
-            },
+        let changes = match self.plan_dream_changes(ops, precomputed, &mut audit_ops) {
+            Ok(changes) => changes,
             Err(e) => {
-                eprintln!("dream apply interrupted by store error: {e}");
-                if audit_ops.is_empty() {
-                    DreamApplyOutcome::Unavailable
-                } else {
-                    DreamApplyOutcome::Partial {
-                        audit_ops,
-                        audit_stats: stats,
-                    }
-                }
+                eprintln!("dream apply planning failed: {e}");
+                return DreamApplyOutcome::Unavailable;
             }
+        };
+        let merges = changes
+            .iter()
+            .filter(|c| matches!(c, DreamChange::Merge { .. }))
+            .count();
+        let stats = shm_governance::audit::BlockStats {
+            created: ops.communities.len() as u64,
+            updated: merges as u64,
+            deleted: (changes.len() - merges) as u64,
+            before_size: total as u64,
+            after_size: total.saturating_sub(changes.len()) as u64,
+        };
+        if let Some(audit) = audit
+            && let Err(e) = audit.append(&audit_ops, &stats)
+        {
+            return DreamApplyOutcome::AuditFailed {
+                message: e.to_string(),
+            };
+        }
+
+        let mut done = 0usize;
+        let Err(e) = self.execute_dream_changes(changes, &ops.communities, &mut done) else {
+            return DreamApplyOutcome::Applied;
+        };
+        eprintln!("dream apply interrupted by store error: {e}");
+        let not_executed: Vec<_> = audit_ops
+            .drain(done..)
+            .map(|mut op| {
+                op.reason = APPLY_REASON_NOT_EXECUTED.to_string();
+                op
+            })
+            .collect();
+        if let Some(audit) = audit
+            && !not_executed.is_empty()
+        {
+            let after = self
+                .store
+                .count_nodes(Some(NodeLabel::EpisodeNode))
+                .unwrap_or(total);
+            let stats = shm_governance::audit::BlockStats {
+                created: 0,
+                updated: 0,
+                deleted: 0,
+                before_size: total as u64,
+                after_size: after as u64,
+            };
+            if let Err(e) = audit.append(&not_executed, &stats) {
+                eprintln!("dream apply: failed to audit the interrupted ops: {e}");
+            }
+        }
+        if done == 0 {
+            DreamApplyOutcome::Unavailable
+        } else {
+            DreamApplyOutcome::Partial
         }
     }
 
-    /// 逐 op 执行；每个变更成功后立即记入 `audit_ops`，故中途 `Err` 时它仍是已执行的全集。
-    fn execute_dream_ops(
+    /// 只读：算出 prune/merge 的实际变更，`audit_ops` 按执行顺序记账（prune 1 条、merge 2 条）。
+    ///
+    /// `overlay` 是「前面的变更执行后」的节点状态（`None` = 已删），使链式合并 a→b→c 看到的
+    /// 内容与真执行一致。
+    fn plan_dream_changes(
         &self,
         ops: &DreamApplyOps,
         precomputed: &HashMap<String, Option<Vec<f32>>>,
         audit_ops: &mut Vec<shm_governance::audit::AuditOperation>,
-        stats: &mut shm_governance::audit::BlockStats,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<DreamChange>, StoreError> {
         use shm_governance::audit::{AuditOperation, OpType};
 
-        // ── prune：DETACH DELETE + bm25_remove；protected/quarantine 跳过；缺失 no-op ──
+        let mut overlay: HashMap<String, Option<Props>> = HashMap::new();
+        let read = |overlay: &HashMap<String, Option<Props>>, id: &str| match overlay.get(id) {
+            Some(state) => Ok(state.clone()),
+            None => self
+                .store
+                .get_node(NodeLabel::EpisodeNode, id)
+                .map(|n| n.map(|(_, p)| p)),
+        };
+        let mut changes = Vec::new();
+
+        // ── prune：protected/quarantine 跳过；缺失 no-op ──
         for id in &ops.prune {
-            let props = match self.store.get_node(NodeLabel::EpisodeNode, id)? {
-                Some((_, p)) => p,
-                None => continue,
+            let Some(props) = read(&overlay, id)? else {
+                continue;
             };
             if Self::is_protected_or_quarantined(&props) {
                 continue;
             }
-            self.store.delete_node(NodeLabel::EpisodeNode, id)?;
-            self.bm25_remove(id);
-            stats.deleted += 1;
             audit_ops.push(AuditOperation {
                 op_type: OpType::Delete,
                 node_id: id.clone(),
@@ -792,35 +851,33 @@ impl OverGraphWriterBackend {
                 new_value: None,
                 reason: APPLY_REASON_PRUNE.to_string(),
             });
+            overlay.insert(id.clone(), None);
+            changes.push(DreamChange::Prune { id: id.clone() });
         }
 
-        // ── merge：读-合并-写 + B0 重嵌向量；失败/保护 → 整条 skip（不写 None 抹向量）──
+        // ── merge：任何一项不满足 → 整条跳过，source 与 target 都不动 ──
         for (source, target) in &ops.merge {
             if source == target {
                 continue; // 防自杀
             }
-            let source_props = match self.store.get_node(NodeLabel::EpisodeNode, source)? {
-                Some((_, p)) => p,
-                None => continue, // source 缺失 → skip no-op（不写 target）
+            let Some(source_props) = read(&overlay, source)? else {
+                continue;
             };
-            if Self::is_protected_or_quarantined(&source_props) {
+            // target 缺失 → 保留 source（删掉就没有任何副本了）。
+            let Some(target_props) = read(&overlay, target)? else {
+                continue;
+            };
+            if Self::is_protected_or_quarantined(&source_props)
+                || Self::is_protected_or_quarantined(&target_props)
+            {
                 continue;
             }
-            // target 缺失 → 整条跳过，保留 source（删掉就没有任何副本了）。
-            let Some((_, tp)) = self.store.get_node(NodeLabel::EpisodeNode, target)? else {
+            // 隔离域不同 / 合并后超长 → 跳过（不截断、不删 source）。
+            let Some(merged) = Self::merged_content(&target_props, &source_props) else {
                 continue;
             };
-            if Self::is_protected_or_quarantined(&tp) {
-                continue; // target 受保护 → 整条 skip（不改 content、不删 source）
-            }
-            // 隔离域不同 / 合并后超长 → 整条 skip（不截断、不删 source）。
-            let Some(merged) = Self::merged_content(&tp, &source_props) else {
-                continue;
-            };
-            // B0：必须重嵌向量；None（未注入 embed / embed 失败 / 维度错）→ 整条 skip，
-            // 绝不写 None 抹 target 既有 dense 向量。
-            // R4：embed 在写门外预计算（`precomputed` 以 merged 内容为键）；仅当门内状态与
-            // 门外读到的不一致（罕见并发竞态）才回落门内调用。
+            // B0：必须重嵌向量；拿不到就跳过，绝不写 None 抹掉 target 既有向量。
+            // R4：优先用写门外预计算的向量，链式合并或并发变化才回落门内调用。
             let dense = match precomputed.get(&merged) {
                 Some(d) => d.clone(),
                 None => self.embed_content(&merged),
@@ -828,24 +885,13 @@ impl OverGraphWriterBackend {
             let Some(dense) = dense else {
                 continue;
             };
-            let target_before = Self::props_snapshot(&tp);
-            let mut new_props = tp;
-            new_props.insert("content".to_string(), PropValue::Str(merged.clone()));
-            self.store
-                .upsert_node(NodeLabel::EpisodeNode, target, &new_props, Some(&dense))?;
-            self.bm25_add(target, &merged);
-            // R3：merge 记两条审计 op —— Update(target)（被改的）+ Delete(source)（被删的）。
-            // 每步成功后立即记账：删 source 失败时，target 的改写也已在审计里。
             audit_ops.push(AuditOperation {
                 op_type: OpType::Update,
                 node_id: target.clone(),
-                old_value: Some(target_before),
-                new_value: Some(merged),
+                old_value: Some(Self::props_snapshot(&target_props)),
+                new_value: Some(merged.clone()),
                 reason: APPLY_REASON_MERGE.to_string(),
             });
-            self.store.delete_node(NodeLabel::EpisodeNode, source)?;
-            self.bm25_remove(source);
-            stats.updated += 1;
             audit_ops.push(AuditOperation {
                 op_type: OpType::Delete,
                 node_id: source.clone(),
@@ -853,10 +899,59 @@ impl OverGraphWriterBackend {
                 new_value: Some(target.clone()),
                 reason: APPLY_REASON_MERGE.to_string(),
             });
+            let mut props = target_props;
+            props.insert("content".to_string(), PropValue::Str(merged.clone()));
+            overlay.insert(target.clone(), Some(props.clone()));
+            overlay.insert(source.clone(), None);
+            changes.push(DreamChange::Merge {
+                source: source.clone(),
+                target: target.clone(),
+                props,
+                merged,
+                dense,
+            });
+        }
+        Ok(changes)
+    }
+
+    /// 落库；`done` = 已执行的审计 op 数（与 `plan_dream_changes` 的记账顺序一一对应）。
+    fn execute_dream_changes(
+        &self,
+        changes: Vec<DreamChange>,
+        communities: &[(String, Vec<String>)],
+        done: &mut usize,
+    ) -> Result<(), StoreError> {
+        for change in changes {
+            match change {
+                DreamChange::Prune { id } => {
+                    self.store.delete_node(NodeLabel::EpisodeNode, &id)?;
+                    self.bm25_remove(&id);
+                    *done += 1;
+                }
+                DreamChange::Merge {
+                    source,
+                    target,
+                    props,
+                    merged,
+                    dense,
+                } => {
+                    self.store.upsert_node(
+                        NodeLabel::EpisodeNode,
+                        &target,
+                        &props,
+                        Some(&dense),
+                    )?;
+                    self.bm25_add(&target, &merged);
+                    *done += 1;
+                    self.store.delete_node(NodeLabel::EpisodeNode, &source)?;
+                    self.bm25_remove(&source);
+                    *done += 1;
+                }
+            }
         }
 
         // ── community：1:1 对齐 `PersistStage::persist()`（空 members 只建节点不建边）──
-        for (cid, members) in &ops.communities {
+        for (cid, members) in communities {
             let mut props = Props::new();
             props.insert("members".to_string(), PropValue::Str(members.join(",")));
             self.store
@@ -888,7 +983,6 @@ impl OverGraphWriterBackend {
                     &Props::new(),
                 )?;
             }
-            stats.created += 1;
         }
 
         Ok(())
@@ -1146,8 +1240,14 @@ impl WriterBackend for OverGraphWriterBackend {
     ///
     /// 顺序（P4 硬要求）：① `count_nodes(EpisodeNode)` fail-closed（Err → `Unavailable`）
     /// ② `prune.len() > 0.5 * total`（严格 >；`total==0 && prune>0` → 中止）→ `Aborted`
-    /// ③ `dry_run` → 只读计划 → `Planned` ④ 执行 → `Applied`（不 flush，裁定 d）。
-    fn apply_dream(&self, ops: &DreamApplyOps, dry_run: bool) -> DreamApplyOutcome {
+    /// ③ `dry_run` → 只读计划 → `Planned` ④ 写审计（失败 → `AuditFailed`，不改库）
+    /// ⑤ 执行 → `Applied`（不 flush，裁定 d）。
+    fn apply_dream(
+        &self,
+        ops: &DreamApplyOps,
+        dry_run: bool,
+        audit: Option<&dyn AuditBackend>,
+    ) -> DreamApplyOutcome {
         if !dry_run && !self.dream_apply_enabled {
             return DreamApplyOutcome::Disabled;
         }
@@ -1172,7 +1272,7 @@ impl WriterBackend for OverGraphWriterBackend {
         if dry_run {
             return self.plan_dream_apply(ops);
         }
-        self.apply_dream_locked(ops, total, &precomputed)
+        self.apply_dream_locked(ops, total, &precomputed, audit)
     }
 
     /// batch 末尾 flush（R9-1 P3）：`flush_after_batch=true` 时恰好一次；`false` 时零次。
@@ -1182,54 +1282,31 @@ impl WriterBackend for OverGraphWriterBackend {
         }
     }
 
-    /// 按命名空间 DETACH DELETE：`SessionNode{key=ns}` 的 `SESSION_MEMBER` 关联 Episode
-    /// 逐个 `DeleteNode{EpisodeNode}`，再 `DeleteNode{SessionNode}`；无 SessionNode → `Deleted{0}`。
+    /// 按命名空间 DETACH DELETE：删除 `namespace` 属性等于 `ns` 的 Episode，以及旧数据中经
+    /// `SessionNode{key=ns}` 的 `SESSION_MEMBER` 关联的 Episode；都没有 → `Deleted{0}`。
     fn delete_namespace(&self, namespace: &str) -> DeleteNamespaceOutcome {
-        match self.store.get_node(NodeLabel::SessionNode, namespace) {
-            Ok(None) => return DeleteNamespaceOutcome::Deleted { count: 0 },
-            Ok(Some(_)) => {}
-            Err(e) => {
-                return DeleteNamespaceOutcome::Unavailable {
-                    message: e.to_string(),
-                };
-            }
-        }
-        let edges = match self.store.edges(
-            &NodeRef {
-                label: NodeLabel::SessionNode,
-                key: namespace.to_string(),
-            },
-            Some(EdgeLabel::SessionMember),
-        ) {
-            Ok(edges) => edges,
-            Err(e) => {
-                return DeleteNamespaceOutcome::Unavailable {
-                    message: e.to_string(),
-                };
-            }
-        };
         let mut count = 0usize;
-        {
+        let result = {
+            // 扫描也在写门内：扫描期间不会有同命名空间的新写入漏删。
             let _guard = self.lock_write();
-            for edge in &edges {
-                if edge.to.label != NodeLabel::EpisodeNode {
-                    continue;
+            crate::namespace_episode_ids(&self.store, namespace).and_then(|ids| {
+                for id in &ids {
+                    self.store.delete_node(NodeLabel::EpisodeNode, id)?;
+                    self.bm25_remove(id);
+                    count += 1;
                 }
-                if let Err(e) = self.store.delete_node(NodeLabel::EpisodeNode, &edge.to.key) {
-                    return DeleteNamespaceOutcome::Unavailable {
-                        message: e.to_string(),
-                    };
-                }
-                self.bm25_remove(&edge.to.key);
-                count += 1;
-            }
-            if let Err(e) = self.store.delete_node(NodeLabel::SessionNode, namespace) {
-                return DeleteNamespaceOutcome::Unavailable {
-                    message: e.to_string(),
-                };
-            }
+                self.store.delete_node(NodeLabel::SessionNode, namespace)
+            })
+        };
+        if count > 0 {
+            self.notify_write();
         }
-        DeleteNamespaceOutcome::Deleted { count }
+        match result {
+            Ok(()) => DeleteNamespaceOutcome::Deleted { count },
+            Err(e) => DeleteNamespaceOutcome::Unavailable {
+                message: format!("{e} ({count} episodes already deleted)"),
+            },
+        }
     }
 
     /// 批量写关系三元组（逐项 3 次 `execute`，非单事务原子；对齐 Python 逐项 error）。
@@ -1238,6 +1315,7 @@ impl WriterBackend for OverGraphWriterBackend {
     /// - subject/relation/object 先 trim 再判空（空 → errors++ skip）；
     /// - `RELATES_TO` → `EdgeLabel::RelatesTo`，其余 → `EdgeLabel::Rel(edge_type)`（`as_str()` 拼
     ///   `REL_<p>`）；`relation` 落边 props；节点为 `OntologyEntity{name}`。
+    /// - 同一对实体、同类型边下，`relation` 不同的各存一条；完全相同的计入 `existing`。
     /// - error_details 最多 3 条、每条截断 80 字符。
     fn write_relations(&self, items: &[RelationItem]) -> RelationsOutcome {
         if let Err(e) = self.store.count_nodes(Some(NodeLabel::OntologyEntity)) {
@@ -1247,6 +1325,7 @@ impl WriterBackend for OverGraphWriterBackend {
         }
         let total = items.len();
         let mut created = 0usize;
+        let mut existing = 0usize;
         let mut errors = 0usize;
         let mut error_details: Vec<String> = Vec::new();
         for item in items {
@@ -1277,7 +1356,7 @@ impl WriterBackend for OverGraphWriterBackend {
                             .upsert_node(NodeLabel::OntologyEntity, obj, &obj_props, None)
                     })
                     .and_then(|_| {
-                        self.store.upsert_edge(
+                        self.store.upsert_edge_by_prop(
                             &NodeRef {
                                 label: NodeLabel::OntologyEntity,
                                 key: subj.to_string(),
@@ -1288,14 +1367,16 @@ impl WriterBackend for OverGraphWriterBackend {
                             },
                             &label,
                             &edge_props,
+                            "relation",
                         )
                     })
             };
             match result {
-                Ok(()) => {
+                Ok(true) => {
                     created += 1;
                     self.notify_write();
                 }
+                Ok(false) => existing += 1,
                 Err(e) => {
                     errors += 1;
                     push_error_detail(&mut error_details, &e.to_string());
@@ -1305,6 +1386,7 @@ impl WriterBackend for OverGraphWriterBackend {
         RelationsOutcome::Applied {
             total,
             created,
+            existing,
             errors,
             error_details,
         }

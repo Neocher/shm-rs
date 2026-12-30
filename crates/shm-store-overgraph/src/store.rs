@@ -413,6 +413,52 @@ impl OverGraphStore {
         Ok(())
     }
 
+    /// 写边，以 `(from, to, label, props[key_prop])` 判重：同一对节点、同类型下允许多条
+    /// `key_prop` 取值不同的边。返回是否新建（`false` = 已存在，未改动）。
+    pub fn upsert_edge_by_prop(
+        &self,
+        from: &NodeRef,
+        to: &NodeRef,
+        label: &EdgeLabel,
+        props: &Props,
+        key_prop: &str,
+    ) -> Result<bool, StoreError> {
+        let db = self.db()?;
+        let from_id = resolve_node_id(db, from)?;
+        let to_id = resolve_node_id(db, to)?;
+        let label_str = label.as_str();
+        // 绝大多数写入是新的 (from, to, label)：先走 O(1) 查找，命中才扫描邻边。
+        if db
+            .get_edge_by_triple(from_id, to_id, &label_str)
+            .map_err(to_store_error)?
+            .is_some()
+        {
+            let opts = NeighborOptions {
+                direction: Direction::Outgoing,
+                edge_label_filter: Some(vec![label_str.clone()]),
+                ..Default::default()
+            };
+            for entry in db.neighbors(from_id, &opts).map_err(to_store_error)? {
+                if entry.node_id != to_id {
+                    continue;
+                }
+                let edge = db.get_edge(entry.edge_id).map_err(to_store_error)?;
+                if edge.is_some_and(|e| {
+                    props_from_overgraph(&e.props).get(key_prop) == props.get(key_prop)
+                }) {
+                    return Ok(false);
+                }
+            }
+        }
+        let opts = overgraph::UpsertEdgeOptions {
+            props: props_to_overgraph(props),
+            ..Default::default()
+        };
+        db.upsert_edge(from_id, to_id, &label_str, opts)
+            .map_err(to_store_error)?;
+        Ok(true)
+    }
+
     /// 读出边（`Query::GetEdges` 的无锁 `&self` helper；R9-6 修正 1）。
     pub fn edges(
         &self,

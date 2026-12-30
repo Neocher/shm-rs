@@ -311,49 +311,39 @@ fn g2_trigger_runs_eight_steps_candidates_and_audit_block() {
         "CLUSTER 先于 PRUNE：3 节点 → 3 社区"
     );
 
-    // audit 块追加（修正 2）：新块 1 块、timestamp 来自注入 clock、prev genesis、ops=prune+merge。
+    // 只生成候选、没有改库 → 审计只记「候选已生成」，不得出现 ep-old 的 delete。
+    assert_eq!(
+        store
+            .get_nodes_by_label_paged(NodeLabel::EpisodeNode, 10)
+            .expect("read")
+            .len(),
+        3,
+        "生成候选不改库"
+    );
     let chain = AuditChainFile::new(&audit_path);
-    let trace = chain.trace("ep-old").expect("audit trace 可读");
-    assert!(trace.chain_verified, "新链必须 verify 通过");
-    assert_eq!(trace.total_blocks, 1);
+    let old = chain.trace("ep-old").expect("audit trace 可读");
+    assert!(old.chain_verified, "新链必须 verify 通过");
+    assert_eq!(old.total_blocks, 1);
+    assert!(old.operations.is_empty(), "未执行的删除不得记账");
+    let trace = chain.trace("dream_0_1").expect("audit trace 可读");
     assert_eq!(trace.operations.len(), 1);
-    assert_eq!(
-        trace.operations[0].op_type,
-        shm_governance::audit::OpType::Delete
-    );
-    assert_eq!(trace.operations[0].node_id, "ep-old");
-    assert_eq!(
-        trace.operations[0].old_value.as_deref(),
-        Some("old content")
-    );
-    assert_eq!(trace.operations[0].new_value, None);
-    assert_eq!(trace.operations[0].reason, "tau_decay");
+    let op = &trace.operations[0];
+    assert_eq!(op.op_type, shm_governance::audit::OpType::Create);
+    assert_eq!(op.new_value.as_deref(), Some("{\"prune\":1,\"merge\":0}"));
+    assert_eq!(op.reason, "dream_candidate: generated, not applied");
 
     let raw: Value = serde_json::from_str(&fs::read_to_string(&audit_path).unwrap()).unwrap();
     assert_eq!(raw[0]["timestamp"], "2026-12-29T00:03:00");
     assert_eq!(raw[0]["prev_hash"], "0".repeat(64));
-    // stats 公式：created=ctx.created(3 社区，CLUSTER 先于 PRUNE), updated=Update op 数(0),
-    // deleted=ctx.deleted(Prune 1 + Persist 1 = 2), before_size=ctx.nodes.len()(2),
-    // after_size=before_size.saturating_sub(deleted)=0。
-    assert_eq!(raw[0]["stats"]["created"], 3);
-    assert_eq!(raw[0]["stats"]["updated"], 0);
-    assert_eq!(raw[0]["stats"]["deleted"], 2);
-    assert_eq!(raw[0]["stats"]["before_size"], 2);
-    assert_eq!(raw[0]["stats"]["after_size"], 0);
+    for key in ["created", "updated", "deleted"] {
+        assert_eq!(raw[0]["stats"][key], 0, "{key}");
+    }
 
-    // GET /memories/audit/{node_id} 能 trace 到新块 ops（fixture 断言）。
-    let get_resp = handle(get_audit("ep-old"), &cfg, &ctx);
+    let get_resp = handle(get_audit("dream_0_1"), &cfg, &ctx);
     assert_eq!(get_resp.status, 200, "{}", get_resp.body);
     let gv: Value = serde_json::from_str(&get_resp.body).unwrap();
-    assert_eq!(gv["node_id"], "ep-old");
     assert_eq!(gv["chain_verified"], true);
-    assert_eq!(gv["total_blocks"], 1);
-    let ops = gv["operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 1);
-    assert_eq!(ops[0]["op_type"], "delete");
-    assert_eq!(ops[0]["node_id"], "ep-old");
-    assert_eq!(ops[0]["reason"], "tau_decay");
-    assert_eq!(ops[0]["new_value"], Value::Null);
+    assert_eq!(gv["operations"].as_array().unwrap().len(), 1);
 
     drop(ctx);
     let _ = fs::remove_dir_all(&dir);

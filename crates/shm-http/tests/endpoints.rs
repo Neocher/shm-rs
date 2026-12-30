@@ -381,17 +381,9 @@ fn metrics_content_type_and_seven_families() {
             "must not emit {forbidden}* families"
         );
     }
-    // 每个 family 都有零值样本（至少一条样本行，值 0）
-    for fam in FAMILIES {
-        let sample = body
-            .lines()
-            .find(|l| !l.starts_with('#') && l.starts_with(fam))
-            .unwrap_or_else(|| panic!("missing zero sample for {fam}\n{body}"));
-        assert!(
-            sample.ends_with(" 0"),
-            "zero-value sample expected for {fam}, got {sample:?}"
-        );
-    }
+    // 只有真实采集的 family 才有样本；没采集的不冒充 0。
+    let samples: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(samples, vec!["shm_dream_cycles_total 0"], "{body}");
 }
 
 // ── #6: /metrics 无 500 路径（R3 无采集 → 恒 200 + 确定性） ──────────────────

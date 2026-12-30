@@ -427,16 +427,30 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         session_ts,
         include_audit,
     };
+    // 尚未实现的参数不影响检索结果：照常返回，但明确告诉调用方它们没有生效。
+    let mut ignored = Vec::new();
+    if session_ts.is_some() {
+        ignored.push("\"session_ts\"");
+    }
+    if include_audit {
+        ignored.push("\"include_audit\"");
+    }
+    let ignored = if ignored.is_empty() {
+        String::new()
+    } else {
+        format!(",\"ignored_params\":[{}]", ignored.join(","))
+    };
     let result = ctx.retrieval.retrieve(&rreq);
     let results = serialize_retrieve_items(&result.results, ctx.store.as_ref(), ctx.now() as f64);
     HttpResponse::json(
         200,
         format!(
-            "{{\"results\":{},\"degraded\":{},\"strategy\":\"{}\",\"query\":\"{}\"}}",
+            "{{\"results\":{},\"degraded\":{},\"strategy\":\"{}\",\"query\":\"{}\"{}}}",
             results,
             result.degraded,
             json_escape(&result.strategy),
-            json_escape(query)
+            json_escape(query),
+            ignored
         ),
     )
 }
@@ -497,7 +511,7 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
 ///
 /// `golden/health.json` 的 `record_if_present: ["community_metrics.*"]`：R3 无 community
 /// 后端 → 三个 `community_metrics.*` 键按「有值才录」省略（P2=A，与 live 实况一致）。
-/// `graph_connected` / `faiss_loaded` 仍为占位 `true`（既有 12 契约类型/live 形状锁定，P3）；
+/// `graph_connected` / `faiss_loaded`：存储读得出统计即 `true`；`chain_verified` 未校验过为 `null`；
 /// 真实值接入归 R4–R7。`stats.version` / `stats.version_name` 取自 [`VERSION`] / [`VERSION_NAME`]。
 ///
 /// R6：四个 dream 键读共享快照 `ctx.dream`（scheduler 线程写）：`dream_scheduler_running`
@@ -522,7 +536,14 @@ fn health_body(ctx: &crate::AppContext, mem: Option<crate::procfs::MemInfo>) -> 
     };
     // R8W-1：真实后端经 `StoreBackend::health_stats` 提供统计；占位后端 `None` → 保留硬编码 0
     // （既有 in-memory `/health` 测试零回归）。
-    let stats = ctx.store.health_stats().unwrap_or_default();
+    let live = ctx.store.health_stats();
+    let connected = live.is_some();
+    let stats = live.unwrap_or_default();
+    // 审计链校验结果：本进程还没校验过 → null，不预报 true。
+    let chain_verified = match ctx.store.audit_backend().and_then(|a| a.last_verified()) {
+        Some(ok) => ok.to_string(),
+        None => "null".to_string(),
+    };
     // R9-11：memory 读成功 → {rss_mb,vms_mb,memory_status}；读失败 → 仅 {memory_status:"unknown"}。
     let memory = match mem {
         Some(m) => format!(
@@ -535,20 +556,23 @@ fn health_body(ctx: &crate::AppContext, mem: Option<crate::procfs::MemInfo>) -> 
     };
     format!(
         concat!(
-            "{{\"status\":\"ok\",\"graph_connected\":true,\"faiss_loaded\":true,",
+            "{{\"status\":\"ok\",\"graph_connected\":{},\"faiss_loaded\":{},",
             "\"dream_scheduler_running\":{},\"timestamp\":{},",
             "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":{},",
-            "\"vector_index_size\":{},\"faiss_index_size\":0,\"chain_verified\":true,",
+            "\"vector_index_size\":{},\"faiss_index_size\":0,\"chain_verified\":{},",
             "\"node_count\":{},\"hyperedge_count\":{},\"last_dream_time\":{},\"dream_run_count\":{},",
             "\"circuit_breaker\":{{\"state\":\"not_configured\"}},",
             "\"memory\":{},\"write_queue\":{{}}}}}}"
         ),
+        connected,
+        connected,
         snap.running,
         now,
         VERSION,
         VERSION_NAME,
         uptime,
         stats.vector_index_size,
+        chain_verified,
         stats.node_count,
         stats.hyperedge_count,
         last_dream_time,
@@ -559,12 +583,15 @@ fn health_body(ctx: &crate::AppContext, mem: Option<crate::procfs::MemInfo>) -> 
 
 /// GET /api/health（轻量探活，恒 200；恰好 3 键）。
 ///
-/// R3 无 graph/faiss 后端 → `graph_connected` / `faiss_loaded` 回退 `false`
-/// （忠实 Python「未初始化回退 False」，P3=False）。不因未初始化返 503。
-pub fn api_health(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+/// `graph_connected` / `faiss_loaded` 与 `/health` 同源：存储读得出统计即 `true`（向量索引在
+/// 同一个库里）。
+pub fn api_health(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let connected = ctx.store.health_stats().is_some();
     HttpResponse::json(
         200,
-        "{\"status\":\"ok\",\"graph_connected\":false,\"faiss_loaded\":false}",
+        format!(
+            "{{\"status\":\"ok\",\"graph_connected\":{connected},\"faiss_loaded\":{connected}}}"
+        ),
     )
 }
 
@@ -583,70 +610,62 @@ pub fn api_version(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse
 /// `/metrics` 的 `content-type`（逐字节对齐 Python `text/plain; charset=utf-8`）。
 const METRICS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
-/// `/metrics` 输出的 7 个 metric family（P5）：`(name, type, help, zero_sample)`。
-///
-/// 与 Python `observability/metrics.py` 的 7 个 `shm_*` 家族同名同 HELP/TYPE；不输出
-/// `process_*` / `python_*` 家族。R3 无累计器 → 全部零值占位（真实累计归 R4–R7）。
-const METRICS_FAMILIES: &[(&str, &str, &str, &str)] = &[
+/// `/metrics` 输出的 7 个 metric family：`(name, type, help)`，与 Python
+/// `observability/metrics.py` 同名同 HELP/TYPE。
+const METRICS_FAMILIES: &[(&str, &str, &str)] = &[
     (
         "shm_requests_total",
         "counter",
         "Total number of API requests",
-        "shm_requests_total 0",
     ),
     (
         "shm_request_latency_seconds",
         "histogram",
         "Request latency distribution",
-        "shm_request_latency_seconds_bucket{le=\"+Inf\"} 0\nshm_request_latency_seconds_sum 0\nshm_request_latency_seconds_count 0",
     ),
-    (
-        "shm_errors_total",
-        "counter",
-        "Total number of errors",
-        "shm_errors_total 0",
-    ),
+    ("shm_errors_total", "counter", "Total number of errors"),
     (
         "shm_circuit_breaker_state",
         "gauge",
         "Circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)",
-        "shm_circuit_breaker_state 0",
     ),
     (
         "shm_dream_cycles_total",
         "counter",
         "Total number of dream cycles",
-        "shm_dream_cycles_total 0",
     ),
     (
         "shm_dream_duration_seconds",
         "histogram",
         "Dream cycle duration distribution",
-        "shm_dream_duration_seconds_bucket{le=\"+Inf\"} 0\nshm_dream_duration_seconds_sum 0\nshm_dream_duration_seconds_count 0",
     ),
     (
         "shm_index_size",
         "gauge",
         "Number of vectors in FAISS index",
-        "shm_index_size 0",
     ),
 ];
 
-/// 渲染 Prometheus 文本（7 family，每个 `# HELP` + `# TYPE` + 零值样本，末尾换行）。
-pub fn render_metrics() -> String {
+/// 渲染 Prometheus 文本。只有 `shm_dream_cycles_total` 有真实计数；其余 family 没有采集，
+/// 只输出 HELP/TYPE、不输出样本（缺数据，而不是「值为 0」）。
+pub fn render_metrics(dream_cycles: u64) -> String {
     let mut out = String::new();
-    for (name, kind, help, sample) in METRICS_FAMILIES {
-        out.push_str(&format!("# HELP {name} {help}\n"));
-        out.push_str(&format!("# TYPE {name} {kind}\n"));
-        out.push_str(sample);
-        out.push('\n');
+    for (name, kind, help) in METRICS_FAMILIES {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        if *name == "shm_dream_cycles_total" {
+            out.push_str(&format!("{name} {dream_cycles}\n"));
+        }
     }
     out
 }
 
 /// GET /metrics（Prometheus 文本，`text/plain; charset=utf-8`）。
-pub fn metrics(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    HttpResponse::text(200, render_metrics(), METRICS_CONTENT_TYPE)
+pub fn metrics(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    HttpResponse::text(
+        200,
+        render_metrics(ctx.dream.snapshot().run_count),
+        METRICS_CONTENT_TYPE,
+    )
 }
 
 /// POST /episodes/{episode_id}/restore
@@ -784,14 +803,16 @@ pub fn batch_relations(req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespon
         RelationsOutcome::Applied {
             total,
             created,
+            existing,
             errors,
             error_details,
         } => HttpResponse::json(
             200,
             format!(
-                "{{\"total\":{},\"created\":{},\"errors\":{},\"error_details\":{}}}",
+                "{{\"total\":{},\"created\":{},\"existing\":{},\"errors\":{},\"error_details\":{}}}",
                 total,
                 created,
+                existing,
                 errors,
                 json_string_array(&error_details)
             ),
@@ -1363,7 +1384,8 @@ pub fn query(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
     }
     let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
     match validate_readonly_query(q) {
-        Ok(()) => HttpResponse::json(200, "{\"rows\":[],\"count\":0}"),
+        // 只有校验，没有执行引擎：如实报错，不冒充「查到 0 行」。
+        Ok(()) => unavailable("Query execution is not implemented in this server"),
         Err(QueryBlock::NotReadOnly) => not_readonly_blocked(),
         Err(QueryBlock::WriteKeyword(kw)) => HttpResponse::json(
             400,
@@ -1558,20 +1580,13 @@ pub fn dream_candidate_apply(
             .map(|c| (c.id.clone(), c.member_ids.clone()))
             .collect(),
     };
-    match ctx.writer.apply_dream(&ops, dry_run) {
-        crate::DreamApplyOutcome::Applied {
-            audit_ops,
-            audit_stats,
-        } => {
+    // 审计由 writer 在改库之前写入；写不进去就不执行。
+    let audit = ctx.store.audit_backend();
+    match ctx.writer.apply_dream(&ops, dry_run, audit.as_deref()) {
+        crate::DreamApplyOutcome::Applied => {
             if !ctx.candidates.apply(dream_id) {
-                // 并发重放：已被其他调用者抢先标记 applied → success:false（不重复审计）。
+                // 并发重放：已被其他调用者抢先标记 applied → success:false。
                 return failed();
-            }
-            // 审计 append 在写门之外（apply_dream 已释放写门）；失败 fail-open。
-            if let Some(audit) = ctx.store.audit_backend()
-                && let Err(e) = audit.append(&audit_ops, &audit_stats)
-            {
-                eprintln!("dream apply audit append failed (fail-open): {e}");
             }
             HttpResponse::json(
                 200,
@@ -1581,16 +1596,11 @@ pub fn dream_candidate_apply(
                 ),
             )
         }
-        crate::DreamApplyOutcome::Partial {
-            audit_ops,
-            audit_stats,
-        } => {
-            // 中途失败：已执行部分照样留审计；不标 applied，可重跑。
-            if let Some(audit) = ctx.store.audit_backend()
-                && let Err(e) = audit.append(&audit_ops, &audit_stats)
-            {
-                eprintln!("dream apply (partial) audit append failed (fail-open): {e}");
-            }
+        crate::DreamApplyOutcome::AuditFailed { message } => {
+            eprintln!("dream apply refused, audit append failed: {message}");
+            unavailable("Dream apply refused: audit log is not writable, nothing was changed")
+        }
+        crate::DreamApplyOutcome::Partial => {
             unavailable("Dream apply interrupted by store error; partial changes were audited")
         }
         crate::DreamApplyOutcome::Disabled => HttpResponse::json(

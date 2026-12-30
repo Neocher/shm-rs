@@ -18,7 +18,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, Store};
+use shm_store::{EdgeLabel, EdgeRef, NodeLabel, NodeRef, PropValue, Props, Store, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
 use crate::middleware::{Clock, SystemClock};
@@ -247,6 +247,30 @@ fn community_from_props(key: &str, props: &Props) -> CommunityNode {
     }
 }
 
+impl OverGraphStoreBackend {
+    /// 读实体在两种节点类型下的边（各取前 `RELATION_EDGE_LIMIT` 条）；节点不存在 → 空，
+    /// 其他存储错误 → `None`（503，不冒充「没有关系」）。
+    fn relation_edges(
+        &self,
+        id: &str,
+        read: impl Fn(&NodeRef) -> Result<Vec<EdgeRef>, StoreError>,
+    ) -> Option<Vec<EdgeRef>> {
+        let mut out = Vec::new();
+        for label in crate::RELATION_NODE_LABELS {
+            let node = NodeRef {
+                label,
+                key: id.to_string(),
+            };
+            match read(&node) {
+                Ok(edges) => out.extend(edges.into_iter().take(crate::RELATION_EDGE_LIMIT)),
+                Err(StoreError::NotFound(_)) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
 impl StoreBackend for OverGraphStoreBackend {
     /// 节点存在性：按 `EpisodeNode` 查（`node_exists` 当前无调用方；语义取真）。
     fn node_exists(&self, id: &str) -> bool {
@@ -254,24 +278,8 @@ impl StoreBackend for OverGraphStoreBackend {
     }
 
     fn get_entity_relations(&self, id: &str) -> Option<EntityRelations> {
-        let node = NodeRef {
-            label: NodeLabel::EntityNode,
-            key: id.to_string(),
-        };
-        let out_edges: Vec<_> = self
-            .store
-            .edges(&node, None)
-            .unwrap_or_default()
-            .into_iter()
-            .take(crate::RELATION_EDGE_LIMIT)
-            .collect();
-        let in_edges: Vec<_> = self
-            .store
-            .incoming_edges(&node, None)
-            .unwrap_or_default()
-            .into_iter()
-            .take(crate::RELATION_EDGE_LIMIT)
-            .collect();
+        let out_edges = self.relation_edges(id, |node| self.store.edges(node, None))?;
+        let in_edges = self.relation_edges(id, |node| self.store.incoming_edges(node, None))?;
         Some(crate::entity_relations_from_edges(&out_edges, &in_edges))
     }
 
@@ -280,57 +288,30 @@ impl StoreBackend for OverGraphStoreBackend {
         id: &str,
         predicates: Option<Vec<String>>,
     ) -> Option<Vec<RelNeighbor>> {
-        let node = NodeRef {
-            label: NodeLabel::EntityNode,
-            key: id.to_string(),
-        };
-        let edges: Vec<_> = self
-            .store
-            .edges(&node, None)
-            .unwrap_or_default()
-            .into_iter()
-            .take(crate::RELATION_EDGE_LIMIT)
-            .collect();
+        let edges = self.relation_edges(id, |node| self.store.edges(node, None))?;
         Some(crate::rel_neighbors_from_edges(
             &edges,
             predicates.as_deref(),
         ))
     }
 
-    /// 会话记忆：`(SessionNode{key=session_id})-[:SESSION_MEMBER]->(EpisodeNode)`（孔明修正 1）。
+    /// 会话记忆：`namespace` 属性等于 `session_id` 的 Episode，加上旧数据的 `SESSION_MEMBER` 关联。
     ///
-    /// 无边/无节点 → `Some(vec![])`（200 空）；store 错误/已关闭 → `None`（503）。
+    /// 没有 → `Some(vec![])`（200 空）；store 错误/已关闭 → `None`（503）。
     fn get_session_memories(&self, session_id: &str, limit: usize) -> Option<Vec<SessionMemory>> {
-        let edges = match self.store.edges(
-            &NodeRef {
-                label: NodeLabel::SessionNode,
-                key: session_id.to_string(),
-            },
-            Some(EdgeLabel::SessionMember),
-        ) {
-            Ok(edges) => edges,
-            // 会话节点不存在 → Python MATCH 无行 → []（200 空），不是 503。
-            Err(shm_store::StoreError::NotFound(_)) => return Some(Vec::new()),
-            Err(_) => return None,
-        };
+        let ids = crate::namespace_episode_ids(&self.store, session_id).ok()?;
         let mut out = Vec::new();
-        for edge in edges {
+        for key in ids {
             if out.len() >= limit {
                 break;
             }
-            match self.store.get_node(NodeLabel::EpisodeNode, &edge.to.key) {
-                Ok(Some((_, props))) => {
-                    out.push(SessionMemory {
-                        id: prop_str(&props, "id")
-                            .unwrap_or(edge.to.key.as_str())
-                            .to_string(),
-                        content: prop_str(&props, "content").unwrap_or("").to_string(),
-                        created_at: prop_f64(&props, "created_at").unwrap_or(0.0),
-                        source: prop_str(&props, "source").unwrap_or("").to_string(),
-                    });
-                }
-                Ok(None) => {}
-                Err(_) => return None,
+            if let Some((_, props)) = self.store.get_node(NodeLabel::EpisodeNode, &key).ok()? {
+                out.push(SessionMemory {
+                    id: prop_str(&props, "id").unwrap_or(&key).to_string(),
+                    content: prop_str(&props, "content").unwrap_or("").to_string(),
+                    created_at: prop_f64(&props, "created_at").unwrap_or(0.0),
+                    source: prop_str(&props, "source").unwrap_or("").to_string(),
+                });
             }
         }
         Some(out)

@@ -292,14 +292,14 @@ pub trait StoreBackend: Send + Sync {
 
     /// 读程序性模式（R7-2 `GET /procedural/patterns`）。
     ///
-    /// `None` = 后端不支持 → 200 `{"patterns":[],"total":0}`（对齐 Python 回退空表，D4）。
+    /// `None` = 后端不支持 → 503。
     fn get_procedural_patterns(&self, _min_confidence: f64) -> Option<Vec<ProceduralPattern>> {
         None
     }
 
     /// 读概念（R7-2 `GET /conceptual/concepts`；`level: None` = 不过滤层）。
     ///
-    /// `None` = 后端不支持 → 200 `{"concepts":[],"total":0}`（对齐 Python 回退 `[]`，D5）。
+    /// `None` = 后端不支持 → 503。
     fn get_concepts(&self, _level: Option<&str>) -> Option<Vec<Concept>> {
         None
     }
@@ -422,18 +422,25 @@ pub trait StoreBackend: Send + Sync {
 /// 参考实现：本任务不把真实 OverGraph 接进 `AppContext`（P3，留 R6/R7）。节点不存在 /
 /// 读失败 → 空映射（对齐 Python `except: pass` + 空侧车 → `200 {}`，不 404）。
 pub fn read_entity_relations<S: Store>(store: &mut S, entity_id: &str) -> EntityRelations {
-    let node = NodeRef {
-        label: NodeLabel::EntityNode,
-        key: entity_id.to_string(),
-    };
-    let out_edges = read_edges(
-        store,
-        &Query::GetEdges {
-            node: node.clone(),
-            label: None,
-        },
-    );
-    let in_edges = read_edges(store, &Query::IncomingEdges { node, label: None });
+    let mut out_edges = Vec::new();
+    let mut in_edges = Vec::new();
+    for label in RELATION_NODE_LABELS {
+        let node = NodeRef {
+            label,
+            key: entity_id.to_string(),
+        };
+        out_edges.extend(read_edges(
+            store,
+            &Query::GetEdges {
+                node: node.clone(),
+                label: None,
+            },
+        ));
+        in_edges.extend(read_edges(
+            store,
+            &Query::IncomingEdges { node, label: None },
+        ));
+    }
     entity_relations_from_edges(&out_edges, &in_edges)
 }
 
@@ -476,11 +483,14 @@ pub fn read_rel_neighbors<S: Store>(
     entity_id: &str,
     predicates: Option<&[String]>,
 ) -> Vec<RelNeighbor> {
-    let node = NodeRef {
-        label: NodeLabel::EntityNode,
-        key: entity_id.to_string(),
-    };
-    let edges = read_edges(store, &Query::GetEdges { node, label: None });
+    let mut edges = Vec::new();
+    for label in RELATION_NODE_LABELS {
+        let node = NodeRef {
+            label,
+            key: entity_id.to_string(),
+        };
+        edges.extend(read_edges(store, &Query::GetEdges { node, label: None }));
+    }
     rel_neighbors_from_edges(&edges, predicates)
 }
 
@@ -506,7 +516,49 @@ pub fn rel_neighbors_from_edges(
     out.sort_by(|a, b| {
         (a.dst_id.as_str(), a.predicate.as_str()).cmp(&(b.dst_id.as_str(), b.predicate.as_str()))
     });
+    // 同一关系可能同时存在于两种实体节点或多种边类型下，对外只报一次。
+    out.dedup();
     out
+}
+
+/// 实体关系所在的节点类型：`POST /batch/relations` 写 `OntologyEntity`，固化边在 `EntityNode`。
+pub const RELATION_NODE_LABELS: [NodeLabel; 2] = [NodeLabel::EntityNode, NodeLabel::OntologyEntity];
+
+/// 属于某命名空间的 Episode key（升序去重）：`namespace` 属性相等，或经旧数据的
+/// `SessionNode{key=ns}-[:SESSION_MEMBER]->` 关联。
+pub(crate) fn namespace_episode_ids(
+    store: &shm_store_overgraph::OverGraphStore,
+    namespace: &str,
+) -> Result<std::collections::BTreeSet<String>, shm_store::StoreError> {
+    const PAGE: usize = 500;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut after = None;
+    loop {
+        let (nodes, next) = store.get_nodes_by_label_page(NodeLabel::EpisodeNode, PAGE, after)?;
+        ids.extend(nodes.into_iter().filter_map(|(key, props)| {
+            matches!(props.get("namespace"), Some(PropValue::Str(s)) if s == namespace)
+                .then_some(key)
+        }));
+        if next.is_none() {
+            break;
+        }
+        after = next;
+    }
+    let session = NodeRef {
+        label: NodeLabel::SessionNode,
+        key: namespace.to_string(),
+    };
+    match store.edges(&session, Some(EdgeLabel::SessionMember)) {
+        Ok(edges) => ids.extend(
+            edges
+                .into_iter()
+                .filter(|e| e.to.label == NodeLabel::EpisodeNode)
+                .map(|e| e.to.key),
+        ),
+        Err(shm_store::StoreError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(ids)
 }
 
 /// 每向读边上限（对齐 Python `get_entity_relations` 出/入各 `LIMIT 200`、
@@ -522,16 +574,18 @@ fn read_edges<S: Store>(store: &mut S, query: &Query) -> Vec<EdgeRef> {
     }
 }
 
-/// 固化 REL 边 → `(predicate, confidence)`：只认 `EdgeLabel::Rel(_)` 且 `props["predicate"]`
-/// 非空字符串（对齐 Python `if not pred: continue`）；`confidence` 缺失/非数值 → 0.0。
+/// 关系边 → `(predicate, confidence)`：`REL_*` / `RELATES_TO` 边，谓词取 `predicate`（固化边）
+/// 或 `relation`（`POST /batch/relations`），都为空则跳过；`confidence` 缺失/非数值 → 0.0。
 fn rel_edge_pred_confidence(edge: &EdgeRef) -> Option<(String, f64)> {
-    if !matches!(&edge.label, EdgeLabel::Rel(_)) {
+    if !matches!(&edge.label, EdgeLabel::Rel(_) | EdgeLabel::RelatesTo) {
         return None;
     }
-    let pred = match edge.props.get("predicate") {
-        Some(PropValue::Str(s)) if !s.is_empty() => s.clone(),
-        _ => return None,
-    };
+    let pred = ["predicate", "relation"]
+        .iter()
+        .find_map(|key| match edge.props.get(*key) {
+            Some(PropValue::Str(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })?;
     let confidence = match edge.props.get("confidence") {
         Some(PropValue::Float(f)) => *f,
         Some(PropValue::Int(i)) => *i as f64,
@@ -797,6 +851,8 @@ pub enum RelationsOutcome {
     Applied {
         total: usize,
         created: usize,
+        /// 库里已有完全相同的关系，未重复写入。
+        existing: usize,
         errors: usize,
         error_details: Vec<String>,
     },
@@ -818,12 +874,10 @@ pub struct DreamApplyOps {
 /// R9-10：`WriterBackend::apply_dream` 结果（handler 据此映射响应 / 标 applied / 追加审计）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum DreamApplyOutcome {
-    /// 已执行；携带写门外 `AuditBackend::append` 所需材料（实际执行的 delete/update op +
-    /// `BlockStats`）。
-    Applied {
-        audit_ops: Vec<shm_governance::audit::AuditOperation>,
-        audit_stats: shm_governance::audit::BlockStats,
-    },
+    /// 已执行，审计块已先行写入。
+    Applied,
+    /// 审计写不进去 → 没有执行任何变更、不标 applied → 503。
+    AuditFailed { message: String },
     /// prune 将删除 >50% EpisodeNode → 中止（零落库、不标 applied）。
     Aborted { prune: usize, total: usize },
     /// 干跑计划（零写、不标 applied）；`blocked` 为会被 protected/quarantine 跳过的
@@ -838,11 +892,8 @@ pub enum DreamApplyOutcome {
         would_create_communities: usize,
         blocked: Vec<String>,
     },
-    /// 执行中途存储出错：已执行的 op 仍须写审计；不标 applied → 503（重跑幂等）。
-    Partial {
-        audit_ops: Vec<shm_governance::audit::AuditOperation>,
-        audit_stats: shm_governance::audit::BlockStats,
-    },
+    /// 执行中途存储出错：未执行的 op 已另记审计块；不标 applied → 503（重跑幂等）。
+    Partial,
     /// 真执行被配置关闭（`dream.apply_enabled=false`，默认）；干跑不受影响。
     Disabled,
     /// 存储不可用 / 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
@@ -913,7 +964,12 @@ pub trait WriterBackend: Send + Sync {
     fn flush_after_batch(&self) {}
 
     /// R9-10：梦境候选 apply 真落库（守卫 + prune/merge/community；默认 `Unavailable` → 503）。
-    fn apply_dream(&self, _ops: &DreamApplyOps, _dry_run: bool) -> DreamApplyOutcome {
+    fn apply_dream(
+        &self,
+        _ops: &DreamApplyOps,
+        _dry_run: bool,
+        _audit: Option<&dyn AuditBackend>,
+    ) -> DreamApplyOutcome {
         DreamApplyOutcome::Unavailable
     }
 }
@@ -1150,9 +1206,14 @@ impl WriterBackend for InMemoryWriterBackend {
     }
 
     /// 占位后端（P6）：无 DB → 不落库。`dry_run=true` 返回纯计数 `Planned`（X3：与真实后端
-    /// 干跑口径一致，零写、不标 applied）；否则 `Applied` 且审计材料全零（保既有
+    /// 干跑口径一致，零写、不标 applied）；否则 `Applied`（保既有
     /// `dream_candidates` #5/#6 零断言改动）。
-    fn apply_dream(&self, ops: &DreamApplyOps, dry_run: bool) -> DreamApplyOutcome {
+    fn apply_dream(
+        &self,
+        ops: &DreamApplyOps,
+        dry_run: bool,
+        _audit: Option<&dyn AuditBackend>,
+    ) -> DreamApplyOutcome {
         if dry_run {
             return DreamApplyOutcome::Planned {
                 would_prune: ops.prune.len(),
@@ -1161,16 +1222,7 @@ impl WriterBackend for InMemoryWriterBackend {
                 blocked: Vec::new(),
             };
         }
-        DreamApplyOutcome::Applied {
-            audit_ops: Vec::new(),
-            audit_stats: shm_governance::audit::BlockStats {
-                created: 0,
-                updated: 0,
-                deleted: 0,
-                before_size: 0,
-                after_size: 0,
-            },
-        }
+        DreamApplyOutcome::Applied
     }
 
     /// 占位后端：无真实 store → 不持久化，仅返回确定性 episode_id。
@@ -1211,6 +1263,7 @@ impl WriterBackend for InMemoryWriterBackend {
         RelationsOutcome::Applied {
             total,
             created,
+            existing: 0,
             errors,
             error_details: Vec::new(),
         }

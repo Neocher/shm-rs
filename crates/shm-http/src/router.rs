@@ -487,20 +487,45 @@ fn not_found() -> HttpResponse {
     HttpResponse::json(404, "{\"detail\":\"Not Found\"}")
 }
 
+/// 路径段百分号解码（路径里 `+` 是字面量）。非法 `%` 序列原样保留；解出来不是 UTF-8 则整段不解码。
+fn decode_segment(raw: &str) -> String {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 /// 重新匹配并取指定模板参数（`Implemented(fn(req, ctx))` 签名不带参数，故由 handler 侧取回）。
-fn capture_param<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+///
+/// 匹配在原始路径上做（`%2F` 不会改变分段），取出的值再做百分号解码。
+fn capture_param(req: &HttpRequest, name: &str) -> Option<String> {
     match_route(&req.method, &req.path).and_then(|(_, captured)| {
         captured
             .into_iter()
             .find(|(n, _)| *n == name)
-            .map(|(_, value)| value)
+            .map(|(_, value)| decode_segment(value))
     })
 }
 
 /// 带参 handler：`GET /sessions/{session_id}/memories`（R7-24）。
 fn session_memories(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "session_id") {
-        Some(id) => memory_reads::session_memories(id, req, ctx),
+        Some(id) => memory_reads::session_memories(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -508,7 +533,7 @@ fn session_memories(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /episodes/{episode_id}/restore`。
 fn episode_restore(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "episode_id") {
-        Some(id) => handlers::restore(id, ctx),
+        Some(id) => handlers::restore(&id, ctx),
         None => not_found(),
     }
 }
@@ -516,7 +541,7 @@ fn episode_restore(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /memories/audit/{node_id}`。
 fn audit_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "node_id") {
-        Some(id) => handlers::audit(id, ctx),
+        Some(id) => handlers::audit(&id, ctx),
         None => not_found(),
     }
 }
@@ -524,7 +549,7 @@ fn audit_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /memories/visual/{visual_id}`（R7-25）。
 fn visual_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "visual_id") {
-        Some(id) => handlers::visual_get(id, ctx),
+        Some(id) => handlers::visual_get(&id, ctx),
         None => not_found(),
     }
 }
@@ -532,7 +557,7 @@ fn visual_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /memories/visual/{visual_id}/heatmap`（R7-25）。
 fn visual_heatmap(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "visual_id") {
-        Some(id) => handlers::visual_heatmap(id, ctx),
+        Some(id) => handlers::visual_heatmap(&id, ctx),
         None => not_found(),
     }
 }
@@ -540,7 +565,7 @@ fn visual_heatmap(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /memories/episodes/{episode_id}`（R7-25）。
 fn episode_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "episode_id") {
-        Some(id) => handlers::episode_get(id, ctx),
+        Some(id) => handlers::episode_get(&id, ctx),
         None => not_found(),
     }
 }
@@ -548,7 +573,7 @@ fn episode_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /dream/candidates/{dream_id}`（R6-22）。
 fn dream_candidate_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "dream_id") {
-        Some(id) => handlers::dream_candidate_get(id, ctx),
+        Some(id) => handlers::dream_candidate_get(&id, ctx),
         None => not_found(),
     }
 }
@@ -556,7 +581,7 @@ fn dream_candidate_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /dream/candidates/{dream_id}/apply`（R6-22）。
 fn dream_candidate_apply(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "dream_id") {
-        Some(id) => handlers::dream_candidate_apply(req, id, ctx),
+        Some(id) => handlers::dream_candidate_apply(req, &id, ctx),
         None => not_found(),
     }
 }
@@ -564,7 +589,7 @@ fn dream_candidate_apply(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /dream/candidates/{dream_id}/discard`（R6-22）。
 fn dream_candidate_discard(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "dream_id") {
-        Some(id) => handlers::dream_candidate_discard(id, ctx),
+        Some(id) => handlers::dream_candidate_discard(&id, ctx),
         None => not_found(),
     }
 }
@@ -572,7 +597,7 @@ fn dream_candidate_discard(req: &HttpRequest, ctx: &AppContext) -> HttpResponse 
 /// 带参 handler：`GET /ontology/entity/{entity_id}/relations`（R5-03）。
 fn entity_relations(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "entity_id") {
-        Some(id) => handlers::entity_relations(id, ctx),
+        Some(id) => handlers::entity_relations(&id, ctx),
         None => not_found(),
     }
 }
@@ -580,7 +605,7 @@ fn entity_relations(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /ontology/entity/{entity_id}/relations/neighbors`（R5-03）。
 fn entity_relations_neighbors(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "entity_id") {
-        Some(id) => handlers::entity_relations_neighbors(id, req, ctx),
+        Some(id) => handlers::entity_relations_neighbors(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -588,7 +613,7 @@ fn entity_relations_neighbors(req: &HttpRequest, ctx: &AppContext) -> HttpRespon
 /// 带参 handler：`DELETE /memories/namespace/{namespace}`。
 fn namespace_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "namespace") {
-        Some(ns) => handlers::delete_namespace(ns, ctx),
+        Some(ns) => handlers::delete_namespace(&ns, ctx),
         None => not_found(),
     }
 }
@@ -596,7 +621,7 @@ fn namespace_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /sessions/{session_id}/working-memory`。
 fn working_memory_create(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "session_id") {
-        Some(sid) => handlers::write_working_memory(sid, req, ctx),
+        Some(sid) => handlers::write_working_memory(&sid, req, ctx),
         None => not_found(),
     }
 }
@@ -604,7 +629,7 @@ fn working_memory_create(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /sessions/{session_id}/working-memory`。
 fn working_memory_list(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "session_id") {
-        Some(sid) => handlers::read_working_memory(sid, req, ctx),
+        Some(sid) => handlers::read_working_memory(&sid, req, ctx),
         None => not_found(),
     }
 }
@@ -612,7 +637,7 @@ fn working_memory_list(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`DELETE /sessions/{session_id}/working-memory`。
 fn working_memory_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "session_id") {
-        Some(sid) => handlers::delete_working_memory(sid, req, ctx),
+        Some(sid) => handlers::delete_working_memory(&sid, req, ctx),
         None => not_found(),
     }
 }
@@ -620,7 +645,7 @@ fn working_memory_delete(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /communities/{community_id}`（R7-23）。
 fn community_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "community_id") {
-        Some(id) => handlers::community_get(id, req, ctx),
+        Some(id) => handlers::community_get(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -628,7 +653,7 @@ fn community_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /conflicts/{conflict_id}/resolve`（R7-23）。
 fn conflict_resolve(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "conflict_id") {
-        Some(id) => handlers::conflict_resolve(id, req, ctx),
+        Some(id) => handlers::conflict_resolve(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -636,7 +661,7 @@ fn conflict_resolve(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /hyperedges/{hyperedge_id}`（R7-23）。
 fn hyperedge_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "hyperedge_id") {
-        Some(id) => handlers::hyperedge_get(id, req, ctx),
+        Some(id) => handlers::hyperedge_get(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -644,7 +669,7 @@ fn hyperedge_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /nodes/{node_id}/hyperedges`（R7-23）。
 fn node_hyperedges(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "node_id") {
-        Some(id) => handlers::node_hyperedges(id, req, ctx),
+        Some(id) => handlers::node_hyperedges(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -652,7 +677,7 @@ fn node_hyperedges(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /hyperedges/by-node/{node_id}`（R7-23）。
 fn hyperedges_by_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "node_id") {
-        Some(id) => handlers::hyperedges_by_node(id, req, ctx),
+        Some(id) => handlers::hyperedges_by_node(&id, req, ctx),
         None => not_found(),
     }
 }
@@ -660,7 +685,7 @@ fn hyperedges_by_node(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`GET /ontology/types/{name}`（R7-23）。
 fn ontology_get_entity_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "name") {
-        Some(name) => handlers::ontology_get_entity_type(name, ctx),
+        Some(name) => handlers::ontology_get_entity_type(&name, ctx),
         None => not_found(),
     }
 }
@@ -668,7 +693,7 @@ fn ontology_get_entity_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse
 /// 带参 handler：`DELETE /ontology/types/{name}`（R7-23）。
 fn ontology_delete_entity_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "name") {
-        Some(name) => handlers::ontology_delete_entity_type(name, ctx),
+        Some(name) => handlers::ontology_delete_entity_type(&name, ctx),
         None => not_found(),
     }
 }
@@ -676,7 +701,7 @@ fn ontology_delete_entity_type(req: &HttpRequest, ctx: &AppContext) -> HttpRespo
 /// 带参 handler：`GET /ontology/edges/{name}`（R7-23）。
 fn ontology_get_edge_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "name") {
-        Some(name) => handlers::ontology_get_edge_type(name, ctx),
+        Some(name) => handlers::ontology_get_edge_type(&name, ctx),
         None => not_found(),
     }
 }
@@ -684,7 +709,7 @@ fn ontology_get_edge_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`DELETE /ontology/edges/{name}`（R7-23）。
 fn ontology_delete_edge_type(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "name") {
-        Some(name) => handlers::ontology_delete_edge_type(name, ctx),
+        Some(name) => handlers::ontology_delete_edge_type(&name, ctx),
         None => not_found(),
     }
 }
@@ -692,7 +717,7 @@ fn ontology_delete_edge_type(req: &HttpRequest, ctx: &AppContext) -> HttpRespons
 /// 带参 handler：`GET /ontology/entity/{entity_id}/attributes`（R7-23）。
 fn ontology_entity_attributes(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "entity_id") {
-        Some(id) => handlers::ontology_entity_attributes(id, req, ctx),
+        Some(id) => handlers::ontology_entity_attributes(&id, req, ctx),
         None => not_found(),
     }
 }

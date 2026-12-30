@@ -705,7 +705,7 @@ fn batch_relations_creates_nodes_and_relates_to_edge() {
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert_eq!(
         resp.body,
-        "{\"total\":1,\"created\":1,\"errors\":0,\"error_details\":[]}"
+        "{\"total\":1,\"created\":1,\"existing\":0,\"errors\":0,\"error_details\":[]}"
     );
 
     let alice = get_node_props(&store, NodeLabel::OntologyEntity, "Alice").expect("Alice node");

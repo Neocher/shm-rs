@@ -407,6 +407,11 @@ fn contract_success_field_sets_present() {
         let path = contract["path"].as_str().expect("path");
         let method = contract["method"].as_str().expect("method");
         let resp = invoke_contract(method, path, &cfg, &ctx);
+        if path == "/query" {
+            // 没有查询执行引擎：如实 503，不返回空结果冒充成功。
+            assert_eq!(resp.status, 503, "{}", resp.body);
+            continue;
+        }
         assert_eq!(
             resp.status, 200,
             "contract {path} 应返回 200，实际 {}",

@@ -136,7 +136,7 @@ pub fn index_rebuild(_req: &HttpRequest, _ctx: &AppContext) -> HttpResponse {
 /// `GET /procedural/patterns?min_confidence=<默认 0.3>`（Python `system.py:597-606`）。
 ///
 /// 非 float → 422；`0.0` 按 Python `min_confidence or config.min_confidence` 视作默认 0.3（P7）；
-/// 无 store → 200 空（对齐真值回退内存空表，D4）。
+/// 后端不支持 → 503。
 pub fn procedural_patterns(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     let min_confidence = match req.query_param("min_confidence") {
         None => DEFAULT_MIN_CONFIDENCE,
@@ -152,7 +152,7 @@ pub fn procedural_patterns(req: &HttpRequest, ctx: &AppContext) -> HttpResponse 
         },
     };
     match ctx.store.get_procedural_patterns(min_confidence) {
-        None => ok_json(json!({"patterns": [], "total": 0})),
+        None => unavailable("Procedural memory is not implemented in this server"),
         Some(patterns) => {
             let total = patterns.len();
             let items: Vec<Value> = patterns
@@ -172,11 +172,11 @@ pub fn procedural_patterns(req: &HttpRequest, ctx: &AppContext) -> HttpResponse 
 
 /// `GET /conceptual/concepts?abstraction_level=<可选>`（Python `system.py:610-618`）。
 ///
-/// `abstraction_level` 原样透传 StoreBackend；无 store → 200 空（对齐真值回退 `[]`，D5）。
+/// `abstraction_level` 原样透传 StoreBackend；后端不支持 → 503。
 pub fn conceptual_concepts(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     let level = req.query_param("abstraction_level");
     match ctx.store.get_concepts(level) {
-        None => ok_json(json!({"concepts": [], "total": 0})),
+        None => unavailable("Conceptual memory is not implemented in this server"),
         Some(concepts) => {
             let total = concepts.len();
             let items: Vec<Value> = concepts
@@ -196,11 +196,7 @@ pub fn conceptual_concepts(req: &HttpRequest, ctx: &AppContext) -> HttpResponse 
 
 /// `POST /conceptual/analyze`（Python `system.py:623-654`）。
 ///
-/// 无 store → 503（D2：Python 此处会 500 crash，Rust 返干净 503）；有 store 时无可达概念
-/// 检测引擎 → 200 `{concepts_found:0, concepts:[]}`（<2 社区或 ≥2 均同，D3，不伪造概念）。
-pub fn conceptual_analyze(_req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
-    match ctx.store.get_community_nodes() {
-        None => unavailable("GraphLite store not available"),
-        Some(_communities) => ok_json(json!({"concepts_found": 0, "concepts": []})),
-    }
+/// 没有概念检测引擎，什么都没分析 → 503，不返回「发现 0 个概念」。
+pub fn conceptual_analyze(_req: &HttpRequest, _ctx: &AppContext) -> HttpResponse {
+    unavailable("Conceptual analysis is not implemented in this server")
 }

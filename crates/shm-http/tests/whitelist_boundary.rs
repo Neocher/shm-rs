@@ -60,12 +60,13 @@ fn call_query(q: &str) -> (u16, String) {
     call(&json!({"query": q}))
 }
 
-const OK: &str = "{\"rows\":[],\"count\":0}";
+/// 过了白名单、但没有查询执行引擎。
+const PASSED: &str = "{\"detail\":\"Query execution is not implemented in this server\"}";
 
-fn assert_ok(q: &str) {
+fn assert_passes(q: &str) {
     let (status, body) = call_query(q);
-    assert_eq!(status, 200, "query={q:?} 应 200，实际 {status} {body}");
-    assert_eq!(body, OK, "query={q:?}");
+    assert_eq!(status, 503, "query={q:?} 应过白名单，实际 {status} {body}");
+    assert_eq!(body, PASSED, "query={q:?}");
 }
 
 fn assert_write_blocked(q: &str, kw: &str) {
@@ -80,8 +81,8 @@ fn assert_write_blocked(q: &str, kw: &str) {
 // ── 14–16. 基础契约 ─────────────────────────────────────────────────────────
 
 #[test]
-fn readonly_match_200() {
-    assert_ok("MATCH (n) RETURN n");
+fn readonly_match_passes() {
+    assert_passes("MATCH (n) RETURN n");
 }
 
 #[test]
@@ -108,34 +109,34 @@ fn lowercase_write_keyword_uppercase_echo() {
 
 #[test]
 fn string_literal_keyword_not_blocked() {
-    assert_ok("MATCH (n) RETURN \"DELETE\"");
+    assert_passes("MATCH (n) RETURN \"DELETE\"");
 }
 
 #[test]
 fn block_comment_keyword_not_blocked() {
     // 若未先剥离块注释，会把注释内 DELETE 误判为写查询（抓误杀）。
-    assert_ok("MATCH (n) /* DELETE */ RETURN n");
+    assert_passes("MATCH (n) /* DELETE */ RETURN n");
 }
 
 #[test]
 fn line_comment_keyword_not_blocked() {
     // `--[^\n]*` 应整行剥掉；未剥离即查关键字会误 400。
-    assert_ok("MATCH (n) -- DELETE\nRETURN n");
+    assert_passes("MATCH (n) -- DELETE\nRETURN n");
 }
 
 #[test]
 fn double_dash_inside_string_is_not_comment() {
-    assert_ok("MATCH (n) RETURN \"-- DELETE\"");
+    assert_passes("MATCH (n) RETURN \"-- DELETE\"");
 }
 
 #[test]
 fn unterminated_quote_not_blocked() {
-    assert_ok("MATCH \"unterminated");
+    assert_passes("MATCH \"unterminated");
 }
 
 #[test]
 fn newline_after_match_ok() {
-    assert_ok("MATCH (n)\nRETURN n");
+    assert_passes("MATCH (n)\nRETURN n");
 }
 
 #[test]
@@ -152,7 +153,7 @@ fn split_write_keyword_by_comment_blocked() {
 
 #[test]
 fn optional_match_multi_space_ok() {
-    assert_ok("OPTIONAL  MATCH (n)");
+    assert_passes("OPTIONAL  MATCH (n)");
 }
 
 #[test]
@@ -179,7 +180,7 @@ fn params_non_object_400() {
 #[test]
 fn params_object_or_missing_ignored() {
     let (s1, b1) = call(&json!({"query": "MATCH (n) RETURN n", "params": {}}));
-    assert_eq!((s1, b1.as_str()), (200, OK));
+    assert_eq!((s1, b1.as_str()), (503, PASSED));
     let (s2, b2) = call(&json!({"query": "MATCH (n) RETURN n"}));
-    assert_eq!((s2, b2.as_str()), (200, OK));
+    assert_eq!((s2, b2.as_str()), (503, PASSED));
 }

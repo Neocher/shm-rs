@@ -258,6 +258,8 @@ fn t14_placeholders_not_fabricated() {
         serde_json::json!({"state": "not_configured"})
     );
     assert_eq!(v["stats"]["write_queue"], serde_json::json!({}));
-    assert_eq!(v["graph_connected"].as_bool(), Some(true));
-    assert_eq!(v["faiss_loaded"].as_bool(), Some(true));
+    // 占位 store 没有统计、没有审计 → 不得报「已连接 / 已校验」。
+    assert_eq!(v["graph_connected"].as_bool(), Some(false));
+    assert_eq!(v["faiss_loaded"].as_bool(), Some(false));
+    assert!(v["stats"]["chain_verified"].is_null());
 }

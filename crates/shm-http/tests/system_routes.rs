@@ -339,11 +339,14 @@ fn index_rebuild_returns_503_without_store_or_encoder() {
 // ------------------------------------------------------------------ #8–#9 procedural patterns
 
 #[test]
-fn procedural_patterns_without_store_returns_empty_200() {
+fn procedural_patterns_unsupported_returns_503() {
     let ctx = default_ctx();
     let resp = get(&ctx, "/procedural/patterns");
-    assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(body(&resp), json!({"patterns": [], "total": 0}));
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(
+        detail(&resp),
+        "Procedural memory is not implemented in this server"
+    );
 }
 
 #[test]
@@ -418,11 +421,14 @@ fn procedural_patterns_validation_and_min_confidence_passthrough() {
 // ------------------------------------------------------------------ #10–#11 conceptual
 
 #[test]
-fn conceptual_concepts_without_store_returns_empty_200() {
+fn conceptual_concepts_unsupported_returns_503() {
     let ctx = default_ctx();
     let resp = get(&ctx, "/conceptual/concepts");
-    assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(body(&resp), json!({"concepts": [], "total": 0}));
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(
+        detail(&resp),
+        "Conceptual memory is not implemented in this server"
+    );
 }
 
 #[test]
@@ -468,15 +474,8 @@ fn conceptual_concepts_passes_level_and_serializes() {
 }
 
 #[test]
-fn conceptual_analyze_503_without_store_and_empty_200_with_store() {
-    // 无 store → 503
-    let ctx = default_ctx();
-    let resp = post(&ctx, "/conceptual/analyze");
-    assert_eq!(resp.status, 503, "{}", resp.body);
-    assert_eq!(detail(&resp), "GraphLite store not available");
-
-    // 有 store，1 个社区（<2）→ 200 空
-    let one = FakeStore {
+fn conceptual_analyze_is_503_even_with_communities() {
+    let store = FakeStore {
         communities: Some(vec![CommunityNode {
             id: "c-1".to_string(),
             name: "n".to_string(),
@@ -485,33 +484,14 @@ fn conceptual_analyze_503_without_store_and_empty_200_with_store() {
         }]),
         ..Default::default()
     };
-    let ctx = ctx_with(Box::new(one), None);
-    let resp = post(&ctx, "/conceptual/analyze");
-    assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(body(&resp), json!({"concepts_found": 0, "concepts": []}));
-
-    // 有 store，2 个社区（≥2）→ 仍 200 空（无概念引擎，不伪造）
-    let two = FakeStore {
-        communities: Some(vec![
-            CommunityNode {
-                id: "c-1".to_string(),
-                name: "n1".to_string(),
-                summary: "s1".to_string(),
-                keywords: vec![],
-            },
-            CommunityNode {
-                id: "c-2".to_string(),
-                name: "n2".to_string(),
-                summary: "s2".to_string(),
-                keywords: vec![],
-            },
-        ]),
-        ..Default::default()
-    };
-    let ctx = ctx_with(Box::new(two), None);
-    let resp = post(&ctx, "/conceptual/analyze");
-    assert_eq!(resp.status, 200, "{}", resp.body);
-    assert_eq!(body(&resp), json!({"concepts_found": 0, "concepts": []}));
+    for ctx in [default_ctx(), ctx_with(Box::new(store), None)] {
+        let resp = post(&ctx, "/conceptual/analyze");
+        assert_eq!(resp.status, 503, "{}", resp.body);
+        assert_eq!(
+            detail(&resp),
+            "Conceptual analysis is not implemented in this server"
+        );
+    }
 }
 
 // ------------------------------------------------------------------ #12–#13 dispatch gate

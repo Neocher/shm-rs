@@ -518,3 +518,75 @@ fn concurrent_appends_keep_chain_intact() {
     assert_eq!(trace.total_blocks, 40);
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ── 崩溃恢复：追加写到一半，journal 仍在 ─────────────────────────────────────
+
+/// 建 2 块的链，返回（路径, 追加第 2 块前的字节, 追加后的字节）。
+fn two_block_chain(name: &str) -> (PathBuf, Vec<u8>, Vec<u8>) {
+    let path = fresh_dir(name).join("audit_chain.json");
+    let chain = AuditChainFile::new(&path);
+    let op = |id: &str| GovOp {
+        op_type: GovOpType::Create,
+        node_id: id.to_string(),
+        old_value: None,
+        new_value: None,
+        reason: "r".to_string(),
+    };
+    chain.append(&[op("n1")], &empties()).unwrap();
+    let before = fs::read(&path).unwrap();
+    // 第 2 块带空 ops：截在 `"operations": []` 之后也必须认得出是半个块。
+    chain.append(&[], &empties()).unwrap();
+    let after = fs::read(&path).unwrap();
+    assert!(!journal_of(&path).exists(), "正常追加后不留 journal");
+    (path, before, after)
+}
+
+fn journal_of(path: &Path) -> PathBuf {
+    path.with_file_name("audit_chain.json.journal")
+}
+
+#[test]
+fn torn_append_is_rolled_back_at_every_cut_point() {
+    let (path, before, after) = two_block_chain("torn");
+    let pos = before.len() - 1; // 旧 `]` 的位置
+    for cut in pos..=after.len() {
+        fs::write(&path, &after[..cut]).unwrap();
+        fs::write(
+            journal_of(&path),
+            format!("{{\"pos\":{pos},\"empty\":false}}"),
+        )
+        .unwrap();
+        let chain = AuditChainFile::new(&path);
+        chain.recover().unwrap_or_else(|e| panic!("cut={cut}: {e}"));
+        let expect = if cut == after.len() { &after } else { &before };
+        assert_eq!(&fs::read(&path).unwrap(), expect, "cut={cut}");
+        assert!(!journal_of(&path).exists());
+    }
+    // 恢复后可继续追加，整链有效。
+    fs::write(&path, &after[..pos + 5]).unwrap();
+    fs::write(
+        journal_of(&path),
+        format!("{{\"pos\":{pos},\"empty\":false}}"),
+    )
+    .unwrap();
+    let chain = AuditChainFile::new(&path);
+    chain.append(&[], &empties()).expect("append after crash");
+    assert_eq!(chain.last_verified(), None);
+    let t = chain.trace("n1").unwrap();
+    assert!(t.chain_verified);
+    assert_eq!(t.total_blocks, 2);
+    assert_eq!(chain.last_verified(), Some(true));
+}
+
+#[test]
+fn corruption_without_journal_is_left_alone() {
+    let (path, _, after) = two_block_chain("nojournal");
+    // 截在块内 `"operations": []` 之后：不得误判成空链而续写。
+    let text = String::from_utf8(after.clone()).unwrap();
+    let cut = text.rfind("[]").unwrap() + 2;
+    fs::write(&path, &after[..cut]).unwrap();
+    let chain = AuditChainFile::new(&path);
+    chain.recover().unwrap();
+    assert!(chain.append(&[], &empties()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), &after[..cut]);
+}

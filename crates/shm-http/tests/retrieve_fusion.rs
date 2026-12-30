@@ -146,10 +146,18 @@ fn full_request_three_channel_fusion_scores() {
     assert_eq!(resp.status, 200);
     let v: Value = serde_json::from_str(&resp.body).unwrap();
 
-    // 顶层恰 golden 4 字段（total_found/latency_ms 不出现）。
+    // 顶层恰 golden 4 字段 + 本请求带了未实现参数才有的 ignored_params。
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
     keys.sort_unstable();
-    assert_eq!(keys, vec!["degraded", "query", "results", "strategy"]);
+    assert_eq!(
+        keys,
+        vec!["degraded", "ignored_params", "query", "results", "strategy"]
+    );
+    assert_eq!(
+        v["ignored_params"],
+        serde_json::json!(["session_ts", "include_audit"]),
+        "未实现的参数必须告知调用方"
+    );
     assert_eq!(v["degraded"], Value::Bool(false));
     assert_eq!(v["strategy"], Value::String("hybrid".to_string()));
     assert_eq!(v["query"], Value::String("hello".to_string()));
