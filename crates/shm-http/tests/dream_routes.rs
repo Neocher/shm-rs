@@ -164,11 +164,10 @@ fn pipeline_executes_all_eight_steps_in_dream_order() {
         "executed 必须是 DREAM_ORDER 全序 8 步"
     );
     assert_eq!(report.executed.len(), 8);
-    // 诚实边界（D8）：空节点集上 `cluster` 仍按 `<2 节点 → 单社区` 基线产出空社区 `c0`，
-    // Persist 步 stage 2 个节点（CommunityNode c0 + HyperedgeNode he_c0），0 条成员边。
-    assert_eq!(report.created, 1, "空集单社区 c0");
+    // 空节点集：没有社区，Persist 不写任何节点。
+    assert_eq!(report.created, 0);
     let staged = sink.lock().expect("sink");
-    assert_eq!(staged.len(), 2, "CommunityNode + HyperedgeNode");
+    assert!(staged.is_empty());
     assert!(
         staged
             .iter()
@@ -402,7 +401,7 @@ fn pipeline_error_aborts_without_counting() {
     assert_eq!(ctx.candidates.list(10).len(), 0, "失败不得落候选");
 }
 
-// ───────────────────────── #14 假源空 → 仍 Ok（run.report.created==1）────
+// ───────────────────────── #14 假源空 → 仍 Ok（run.report.created==0）────
 struct EmptyFakeSource;
 
 impl DreamDataSource for EmptyFakeSource {
@@ -412,10 +411,10 @@ impl DreamDataSource for EmptyFakeSource {
 }
 
 #[test]
-fn empty_fake_source_still_yields_ok_single_community() {
+fn empty_fake_source_yields_ok_without_communities() {
     let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
     let run = run_dream_pipeline(0.0, &EmptyFakeSource, &sink).expect("空源必须 Ok");
-    assert_eq!(run.report.created, 1, "空集仍按单社区 c0 基线");
+    assert_eq!(run.report.created, 0, "空集没有社区");
     assert_eq!(run.report.executed, DREAM_ORDER.to_vec());
 }
 
@@ -426,8 +425,8 @@ struct TwoOldNodesSource {
 
 impl DreamDataSource for TwoOldNodesSource {
     fn load_nodes(&self) -> Vec<MemberNode> {
-        // 2 节点、距 now 900s（tau = exp(-0.5) ≈ 0.6065，age<7200 → 受保护保留）。
-        let created_at = self.now - 900.0;
+        // 2 节点、距 now 15 天（tau = exp(-0.5) ≈ 0.6065；protected）。
+        let created_at = self.now - 15.0 * 86_400.0;
         vec![
             MemberNode {
                 id: "n1".to_string(),
@@ -436,6 +435,8 @@ impl DreamDataSource for TwoOldNodesSource {
                 tau_value: 1.0,
                 protected: true,
                 quarantine: false,
+                scope: String::new(),
+                embedding: None,
             },
             MemberNode {
                 id: "n2".to_string(),
@@ -444,6 +445,8 @@ impl DreamDataSource for TwoOldNodesSource {
                 tau_value: 1.0,
                 protected: true,
                 quarantine: false,
+                scope: String::new(),
+                embedding: None,
             },
         ]
     }
@@ -455,7 +458,7 @@ fn gather_applies_tau_decay_from_source_nodes() {
     let sink: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(Vec::new()));
     let run = run_dream_pipeline(now, &TwoOldNodesSource { now }, &sink).expect("8 步成功");
     assert_eq!(run.ctx.nodes.len(), 2, "受保护节点保留在终态 ctx");
-    let expected = (-900.0_f64 / 1800.0).exp();
+    let expected = (-0.5_f64).exp();
     for n in &run.ctx.nodes {
         assert!(
             n.tau_value < 1.0,
@@ -482,10 +485,12 @@ impl DreamDataSource for LowTauConnectionSource {
             MemberNode {
                 id: "a".to_string(),
                 content: "old".to_string(),
-                created_at: self.now - 100_000.0,
+                created_at: self.now - 10_000_000.0,
                 tau_value: 1.0,
                 protected: true,
                 quarantine: false,
+                scope: String::new(),
+                embedding: None,
             },
             MemberNode {
                 id: "b".to_string(),
@@ -494,6 +499,8 @@ impl DreamDataSource for LowTauConnectionSource {
                 tau_value: 1.0,
                 protected: true,
                 quarantine: false,
+                scope: String::new(),
+                embedding: None,
             },
         ]
     }
@@ -523,8 +530,8 @@ fn prune_applies_hebbian_tau_decay_to_connections() {
         w < 0.5 && w > 0.0,
         "低 τ 节点连接必须被 tau_decay_connections 衰减（weight={w}，原 0.5）"
     );
-    // 衰减因子 = tau_a / 0.1（tau_a = exp(-100000/1800) ≈ 0）。
-    let tau_a = (-100_000.0_f64 / 1800.0).exp();
+    // 衰减因子 = tau_a / 0.1（tau_a = exp(-10000000/2592000) ≈ 0.02）。
+    let tau_a = (-10_000_000.0_f64 / (30.0 * 86_400.0)).exp();
     assert!((w - 0.5 * tau_a / 0.1).abs() < 1e-12, "weight={w}");
 }
 
@@ -556,6 +563,6 @@ fn finalize_ok_saves_candidate_with_matching_dream_id() {
     let rec = ctx.candidates.get(id).expect("候选可 get");
     assert!(!rec.applied && !rec.discarded);
     assert_eq!(rec.trigger_mode, "explicit");
-    assert_eq!(rec.stats.get("created").copied(), Some(1));
+    assert_eq!(rec.stats.get("created").copied(), Some(0));
     assert_eq!(ctx.dream.snapshot().run_count, 1);
 }

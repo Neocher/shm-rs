@@ -303,13 +303,9 @@ fn g2_trigger_runs_eight_steps_candidates_and_audit_block() {
         "trigger Ok 必须写出候选文件"
     );
     let rec = ctx.candidates.get("dream_0_1").expect("候选可读");
-    assert_eq!(rec.prune_ops.len(), 1, "应剪枝 ep-old");
-    assert_eq!(rec.prune_ops[0].node_id, "ep-old");
-    // CLUSTER 在 PRUNE 之前（8 步序），社区由 3 个 GATHER 节点构成（无连接 → 3 社区）。
-    assert_eq!(
-        rec.community_count, 3,
-        "CLUSTER 先于 PRUNE：3 节点 → 3 社区"
-    );
+    // 真实数据源没有访问记录 → 不能只凭年龄提删除；没有向量 → 不聚类。
+    assert!(rec.prune_ops.is_empty(), "{:?}", rec.prune_ops);
+    assert_eq!(rec.community_count, 0);
 
     // 只生成候选、没有改库 → 审计只记「候选已生成」，不得出现 ep-old 的 delete。
     assert_eq!(
@@ -329,7 +325,7 @@ fn g2_trigger_runs_eight_steps_candidates_and_audit_block() {
     assert_eq!(trace.operations.len(), 1);
     let op = &trace.operations[0];
     assert_eq!(op.op_type, shm_governance::audit::OpType::Create);
-    assert_eq!(op.new_value.as_deref(), Some("{\"prune\":1,\"merge\":0}"));
+    assert_eq!(op.new_value.as_deref(), Some("{\"prune\":0,\"merge\":0}"));
     assert_eq!(op.reason, "dream_candidate: generated, not applied");
 
     let raw: Value = serde_json::from_str(&fs::read_to_string(&audit_path).unwrap()).unwrap();

@@ -1447,16 +1447,22 @@ struct ExpiredPlusFreshSource {
 }
 
 impl DreamDataSource for ExpiredPlusFreshSource {
+    fn has_access_signal(&self) -> bool {
+        true
+    }
+
     fn load_nodes(&self) -> Vec<MemberNode> {
         vec![
-            // e1：极老（age=100000 > 7200 → 不被 age 保护；τ≈0 < 0.1；degree=1 ≤ 1）→ PRUNE。
+            // e1：极老（约 116 天；τ≈0.02 < 0.1；degree=1 ≤ 1）→ PRUNE。
             MemberNode {
                 id: "e1".to_string(),
                 content: "old episode".to_string(),
-                created_at: self.now - 100_000.0,
+                created_at: self.now - 10_000_000.0,
                 tau_value: 1.0,
                 protected: false,
                 quarantine: false,
+                scope: String::new(),
+                embedding: Some(vec![1.0, 0.0]),
             },
             // e2：新鲜（age=0 < 7200 → 受保护保留）。
             MemberNode {
@@ -1466,6 +1472,8 @@ impl DreamDataSource for ExpiredPlusFreshSource {
                 tau_value: 1.0,
                 protected: false,
                 quarantine: false,
+                scope: String::new(),
+                embedding: Some(vec![1.0, 0.0]),
             },
         ]
     }
@@ -1488,19 +1496,23 @@ fn r1b_pipeline_candidate_pruned_member_in_community_applies_without_503() {
     let now = 10_000.0;
     let sink: Arc<Mutex<Vec<shm_store::Query>>> = Arc::new(Mutex::new(Vec::new()));
     let run = run_dream_pipeline(now, &ExpiredPlusFreshSource { now }, &sink).expect("8 步成功");
-    let rec = candidate_record("dream_pipe_r1b".to_string(), now, &run);
+    let mut rec = candidate_record("dream_pipe_r1b".to_string(), now, &run);
     assert!(
         rec.prune_ops.iter().any(|p| p.node_id == "e1"),
         "管线应把 τ 过期的 e1 标为 PRUNE: {:?}",
         rec.prune_ops
     );
     assert!(
-        rec.community_summaries
-            .iter()
-            .any(|c| c.member_ids.iter().any(|m| m == "e1")),
-        "社区须含 e1（Cluster 先于 Prune）: {:?}",
+        rec.community_summaries.is_empty(),
+        "已剪枝的成员不留在社区里: {:?}",
         rec.community_summaries
     );
+    // 旧候选文件里的社区仍可能引用将被剪枝的成员。
+    rec.community_summaries.push(shm_http::CommunitySummary {
+        id: "c0".to_string(),
+        member_count: 2,
+        member_ids: vec!["e1".to_string(), "e2".to_string()],
+    });
 
     let writer = writer_with(&store, None, None, None);
     let handle_store = writer.store();
@@ -2172,4 +2184,69 @@ fn store_closed_after_audit_records_everything_as_not_executed() {
     let blocks = spy.blocks.lock().unwrap();
     assert_eq!(blocks.len(), 2, "{blocks:?}");
     assert_eq!(blocks[1].len(), 3);
+}
+
+/// 请求体里的 `dry_run` 也必须生效：只预览，不改库；非布尔 → 422。
+#[test]
+fn dry_run_in_request_body_does_not_execute() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("dry_body");
+    seed_episode(&store, "t", "T", &[], None);
+    seed_episode(&store, "s", "S", &[], None);
+    let ctx = apply_fixture(&store, true, &[("s", "t")]);
+    let cfg = admin_cfg();
+    let send = |body: &str| handle(post("/dream/candidates/dream_x/apply", body), &cfg, &ctx);
+
+    assert_eq!(send(r#"{"dry_run":"yes"}"#).status, 422);
+    assert_eq!(send("{bad").status, 422);
+    let dry = send(r#"{"dry_run":true}"#);
+    assert_eq!(json(&dry.body)["would_merge"], 1, "{}", dry.body);
+    assert!(get_props(&store, "s").is_some(), "预览不得改库");
+    let real = send(r#"{"dry_run":false}"#);
+    assert_eq!(json(&real.body)["success"], true, "{}", real.body);
+    assert!(get_props(&store, "s").is_none());
+
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+/// 新一轮 apply 换掉上一轮 dream 的社区，其他来源的社区和超边不动。
+#[test]
+fn apply_replaces_previous_dream_communities_only() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("stale_comm");
+    seed_episode(&store, "e1", "one", &[], None);
+    seed_episode(&store, "e2", "two", &[], None);
+    let writer = writer_with(&store, None, None, None);
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    let (old, new) = ("c_00000000000000aa", "c_00000000000000bb");
+    candidates.save(make_record(
+        "d1",
+        &[],
+        &[],
+        &[(old, &["e1", "e2"]), ("legacy", &["e1"])],
+    ));
+    candidates.save(make_record("d2", &[], &[], &[(new, &["e1", "e2"])]));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        candidates,
+    );
+    let cfg = admin_cfg();
+    for id in ["d1", "d2"] {
+        assert_eq!(json(&apply(&ctx, &cfg, id).body)["success"], true);
+    }
+    let has = |label, key: &str| store.get_node(label, key).expect("get").is_some();
+    assert!(!has(NodeLabel::CommunityNode, old));
+    assert!(!has(NodeLabel::HyperedgeNode, &format!("he_{old}")));
+    assert!(has(NodeLabel::CommunityNode, new));
+    assert!(has(NodeLabel::CommunityNode, "legacy"));
+    assert!(has(NodeLabel::HyperedgeNode, "he_legacy"));
+
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
 }

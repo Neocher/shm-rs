@@ -1,8 +1,8 @@
 //! R6 — `/memories/dream/trigger` + `/dream/reset` 的 8 步同步执行助手。
 //!
 //! `DreamPipeline` 按 `DREAM_ORDER` 跑全 8 步（Gather/Cluster/Synthesize/Ontology/Prune/
-//! Resolve/Persist/Audit）；stage 全用确定性默认（连通分量 / 模板摘要 / no-op 本体 /
-//! char-ngram Jaccard / FNV-1a / `InMemoryTx`）。
+//! Resolve/Persist/Audit）；stage 全用确定性默认（向量平均连接聚类 / 模板摘要 / no-op 本体 /
+//! 包含才合并 / FNV-1a / `InMemoryTx`）。
 //!
 //! 诚实边界（见 design D8）：server 无 DB，`DreamDataSource` 默认 `EmptyDreamDataSource`
 //! （空节点集）；真实 DB / embedding / LLM 接线留 R6-22 与 R7。零 IO、零时钟（`now` 注入）。
@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use shm_engine::{
-    AuditStage, AuditStats, CharNgramJaccard, ClusterStage, ConnectedComponentsDetector, DreamCtx,
-    DreamError, DreamPipeline, DreamReport, DreamSink, DreamStage, DreamStep, Fnv1aHasher,
-    GatherStage, HebbianConfig, MemberNode, NoopOntologyEvolver, OntologyStage, OpType,
-    PersistStage, PruneStage, ResolveStage, SynthesizeStage, TauConfig, TemplateSynthesizer,
+    AuditStage, AuditStats, Containment, DreamCtx, DreamError, DreamPipeline, DreamReport,
+    DreamSink, DreamStage, DreamStep, Fnv1aHasher, GatherStage, HebbianConfig, MemberNode,
+    NoopOntologyEvolver, OntologyStage, OpType, PersistStage, PruneStage, ResolveStage,
+    SEMANTIC_CLUSTER_THRESHOLD, SemanticClusterStage, SynthesizeStage, TauConfig,
+    TemplateSynthesizer,
 };
 use shm_store::Query;
 
@@ -27,7 +28,12 @@ use crate::response::HttpResponse;
 /// dream 8 步的数据源：提供参与本轮 dream 的节点集与连接图。
 pub trait DreamDataSource: Send + Sync {
     fn load_nodes(&self) -> Vec<MemberNode>;
-    /// 节点连接图（供 CLUSTER 连通分量 / PRUNE Hebbian 使用；默认空，P2）。
+    /// 是否有访问记录可以证明某条记忆没人用。没有时不生成删除候选：
+    /// 只凭年龄会把仍然有效的旧事实删掉。
+    fn has_access_signal(&self) -> bool {
+        false
+    }
+    /// 节点连接图（供 PRUNE Hebbian 使用；默认空，P2）。
     fn load_connections(&self) -> BTreeMap<String, BTreeMap<String, f64>> {
         BTreeMap::new()
     }
@@ -43,14 +49,20 @@ impl DreamDataSource for EmptyDreamDataSource {
     }
 }
 
+/// dream 用的 τ 时间常数：30 天。检索用的 1800s 在几小时后就归零，分不出新旧。
+pub const DREAM_TAU_DECAY_SECONDS: f64 = 30.0 * 86_400.0;
+
 /// 构造 8 个确定性默认 stage（全序按 `DREAM_ORDER`）。
-fn default_stages(sink: &Arc<Mutex<Vec<Query>>>) -> BTreeMap<DreamStep, Box<dyn DreamStage>> {
+fn default_stages(
+    sink: &Arc<Mutex<Vec<Query>>>,
+    prune: bool,
+) -> BTreeMap<DreamStep, Box<dyn DreamStage>> {
     let mut stages: BTreeMap<DreamStep, Box<dyn DreamStage>> = BTreeMap::new();
     stages.insert(DreamStep::Gather, Box::new(GatherStage));
     stages.insert(
         DreamStep::Cluster,
-        Box::new(ClusterStage {
-            detector: Box::new(ConnectedComponentsDetector),
+        Box::new(SemanticClusterStage {
+            threshold: SEMANTIC_CLUSTER_THRESHOLD,
         }),
     );
     stages.insert(
@@ -69,13 +81,14 @@ fn default_stages(sink: &Arc<Mutex<Vec<Query>>>) -> BTreeMap<DreamStep, Box<dyn 
         DreamStep::Prune,
         Box::new(PruneStage {
             decay_threshold: 0.1,
-            prune_ratio: 0.5,
+            // 0.0 = 出现任何删除候选就整批放弃（见 `has_access_signal`）。
+            prune_ratio: if prune { 0.5 } else { 0.0 },
         }),
     );
     stages.insert(
         DreamStep::Resolve,
         Box::new(ResolveStage {
-            sim: Box::new(CharNgramJaccard::default()),
+            sim: Box::new(Containment),
         }),
     );
     stages.insert(
@@ -108,13 +121,16 @@ pub fn run_dream_pipeline(
     source: &dyn DreamDataSource,
     sink_storage: &Arc<Mutex<Vec<Query>>>,
 ) -> Result<DreamRun, DreamError> {
-    let pipeline = DreamPipeline::new(default_stages(sink_storage))?;
+    let pipeline = DreamPipeline::new(default_stages(sink_storage, source.has_access_signal()))?;
     let mut ctx = DreamCtx {
         nodes: source.load_nodes(),
         connections: source.load_connections(),
         communities: Vec::new(),
         now,
-        tau_cfg: TauConfig::default(),
+        tau_cfg: TauConfig {
+            tau_decay_seconds: DREAM_TAU_DECAY_SECONDS,
+            ..TauConfig::default()
+        },
         hebbian_cfg: HebbianConfig::default(),
         prune_ops: Vec::new(),
         merge_ops: Vec::new(),

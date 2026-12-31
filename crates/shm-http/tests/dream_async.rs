@@ -452,15 +452,15 @@ fn background_success_matches_inline_candidate_shape() {
     assert_eq!(list.len(), 1);
     let rec = ctx.candidates.get("dream_0_1").expect("候选可读");
     assert_eq!(rec.trigger_mode, "explicit");
-    assert_eq!(rec.stats.get("created").copied(), Some(1));
+    assert_eq!(rec.stats.get("created").copied(), Some(0));
     assert_eq!(
         rec.community_summaries.len(),
         rec.community_count,
         "候选摘要字段一致"
     );
-    // 空源 → 1 社区（既有口径），BTreeMap stats 键齐全。
+    // 空源 → 0 社区，BTreeMap stats 键齐全。
     let expected: BTreeMap<String, i64> = [
-        ("created".to_string(), 1i64),
+        ("created".to_string(), 0i64),
         ("updated".to_string(), 0),
         ("deleted".to_string(), 0),
     ]

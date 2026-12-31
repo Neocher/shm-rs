@@ -1620,10 +1620,24 @@ pub fn dream_candidate_apply(
     dream_id: &str,
     ctx: &crate::AppContext,
 ) -> HttpResponse {
-    let dry_run = match query_bool(req, "dry_run", false) {
+    // 查询参数和请求体都认，任一为 true 就只预览：漏看其中一处会把预览变成真执行。
+    let in_query = match query_bool(req, "dry_run", false) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let in_body = if req.body.iter().all(u8::is_ascii_whitespace) {
+        false
+    } else {
+        match parse_json(req) {
+            Ok(v) => match v.get("dry_run") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return unprocessable("dry_run must be a boolean"),
+            },
+            Err(resp) => return resp,
+        }
+    };
+    let dry_run = in_query || in_body;
     let failed = || {
         HttpResponse::json(
             200,

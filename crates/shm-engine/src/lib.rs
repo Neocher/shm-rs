@@ -30,12 +30,13 @@ pub use dream::{
 };
 pub use dream_steps::{
     AuditBlock, AuditOp, AuditStage, AuditStats, CharNgramJaccard, ClusterStage, Community,
-    CommunityDetector, ConnectedComponentsDetector, DreamCtx, DreamError, DreamPipeline,
-    DreamReport, DreamSink, DreamStage, FallbackDetector, Fnv1aHasher, GatherStage, Hasher,
-    MemberNode, NoopOntologyEvolver, OntologyEvolver, OntologyStage, OpType, PersistReport,
-    PersistStage, PruneResult, PruneStage, ResolveStage, Similarity, SynthesizeStage, Synthesizer,
+    CommunityDetector, ConnectedComponentsDetector, Containment, DreamCtx, DreamError,
+    DreamPipeline, DreamReport, DreamSink, DreamStage, FallbackDetector, Fnv1aHasher, GatherStage,
+    Hasher, MemberNode, NoopOntologyEvolver, OntologyEvolver, OntologyStage, OpType, PersistReport,
+    PersistStage, PruneResult, PruneStage, ResolveStage, SEMANTIC_CLUSTER_MAX_NODES,
+    SEMANTIC_CLUSTER_THRESHOLD, SemanticClusterStage, Similarity, SynthesizeStage, Synthesizer,
     TemplateSynthesizer, append_block, cluster, extract_keywords, gather, persist, prune, resolve,
-    serialize_ops, truncate_500,
+    semantic_cluster, serialize_ops, truncate_500,
 };
 pub use error::PipelineError;
 pub use hebbian::{

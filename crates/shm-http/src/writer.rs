@@ -620,18 +620,8 @@ impl OverGraphWriterBackend {
     /// 两条记忆能否合并：`namespace`（空串视同缺失）与 `visibility`（缺失视同 private）
     /// 都相同，否则合并会把内容带出原隔离域。
     fn same_scope(a: &Props, b: &Props) -> bool {
-        fn scope(p: &Props) -> (&str, &str) {
-            let get = |k: &str| match p.get(k) {
-                Some(PropValue::Str(s)) => s.as_str(),
-                _ => "",
-            };
-            let vis = get("visibility");
-            (
-                get("namespace"),
-                if vis.is_empty() { "private" } else { vis },
-            )
-        }
-        scope(a) == scope(b)
+        use crate::sidecar::dream_source::scope_key;
+        scope_key(a) == scope_key(b)
     }
 
     /// 合并后的 content；`None` = 不能无损合并（隔离域不同 / 超长）→ 整条跳过。
@@ -937,6 +927,10 @@ impl OverGraphWriterBackend {
             }
         }
 
+        if !communities.is_empty() {
+            self.remove_stale_dream_communities(communities)?;
+        }
+
         // ── community：1:1 对齐 `PersistStage::persist()`（空 members 只建节点不建边）──
         for (cid, members) in communities {
             let mut props = Props::new();
@@ -972,6 +966,40 @@ impl OverGraphWriterBackend {
             }
         }
 
+        Ok(())
+    }
+
+    /// 删掉以前 dream 写入、这一轮不再出现的社区（`c_<16 位 hex>` 及其 `he_` 超边），否则每次
+    /// apply 都会越积越多。社区是派生数据；其他来源的社区和超边 key 不是这个形状，不动。
+    fn remove_stale_dream_communities(
+        &self,
+        current: &[(String, Vec<String>)],
+    ) -> Result<(), StoreError> {
+        fn is_dream_id(cid: &str) -> bool {
+            cid.strip_prefix("c_")
+                .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+        let mut stale: Vec<String> = Vec::new();
+        let mut after = None;
+        loop {
+            let (rows, next) =
+                self.store
+                    .get_nodes_by_label_page(NodeLabel::HyperedgeNode, 1_000, after)?;
+            stale.extend(rows.iter().filter_map(|(key, _)| {
+                let cid = key.strip_prefix("he_")?;
+                (is_dream_id(cid) && !current.iter().any(|(c, _)| c == cid))
+                    .then(|| cid.to_string())
+            }));
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        for cid in stale {
+            self.store
+                .delete_node(NodeLabel::HyperedgeNode, &format!("he_{cid}"))?;
+            self.store.delete_node(NodeLabel::CommunityNode, &cid)?;
+        }
         Ok(())
     }
 

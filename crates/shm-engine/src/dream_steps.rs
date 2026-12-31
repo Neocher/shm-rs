@@ -56,6 +56,10 @@ pub struct MemberNode {
     pub tau_value: f64,
     pub protected: bool,
     pub quarantine: bool,
+    /// 隔离域（namespace + visibility）；不同域的节点不聚到一起、不合并。
+    pub scope: String,
+    /// 内容向量；`None` 的节点不参与语义聚类。
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// 社区（CLUSTER 产出）。
@@ -233,6 +237,100 @@ pub fn cluster(
     Ok(comms)
 }
 
+/// 语义聚类最多处理的节点数（取最新的；两两比较是 O(n²)）。
+pub const SEMANTIC_CLUSTER_MAX_NODES: usize = 5_000;
+
+/// 同组平均余弦相似度下限。生产数据实测：0.75 时组内最低相似度 0.65；
+/// 同阈值的连通分量会链式串到 0.44。
+pub const SEMANTIC_CLUSTER_THRESHOLD: f32 = 0.75;
+
+/// 按向量做平均连接聚类：相似度从高到低看每一对，两组之间的平均余弦 ≥ `threshold` 才并组。
+///
+/// 只返回 ≥2 个成员的组。成员按 id 升序，组 id 由成员决定，与输入顺序无关。
+pub fn semantic_cluster(nodes: &[MemberNode], threshold: f32) -> Vec<Community> {
+    let mut items: Vec<(&MemberNode, Vec<f32>)> = nodes
+        .iter()
+        .filter_map(|n| Some((n, unit_vector(n.embedding.as_deref()?)?)))
+        .collect();
+    items.sort_by(|(a, _), (b, _)| {
+        b.created_at
+            .total_cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    items.truncate(SEMANTIC_CLUSTER_MAX_NODES);
+    items.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+
+    let mut pairs: Vec<(f32, u32, u32)> = Vec::new();
+    for (i, (a, va)) in items.iter().enumerate() {
+        for (j, (b, vb)) in items.iter().enumerate().skip(i + 1) {
+            if a.scope != b.scope || va.len() != vb.len() {
+                continue;
+            }
+            let s = dot(va, vb);
+            if s >= threshold {
+                pairs.push((s, i as u32, j as u32));
+            }
+        }
+    }
+    pairs.sort_unstable_by(|x, y| {
+        y.0.total_cmp(&x.0)
+            .then_with(|| (x.1, x.2).cmp(&(y.1, y.2)))
+    });
+
+    // 单位向量之和的点积 / (|A|·|B|) 就是两组之间的平均余弦。
+    let mut group_of: Vec<usize> = (0..items.len()).collect();
+    let mut groups: Vec<Vec<usize>> = (0..items.len()).map(|i| vec![i]).collect();
+    let mut sums: Vec<Vec<f32>> = items.iter().map(|(_, v)| v.clone()).collect();
+    for (_, i, j) in pairs {
+        let (a, b) = (group_of[i as usize], group_of[j as usize]);
+        if a == b {
+            continue;
+        }
+        let mean = dot(&sums[a], &sums[b]) / (groups[a].len() * groups[b].len()) as f32;
+        if mean < threshold {
+            continue;
+        }
+        let moved = std::mem::take(&mut groups[b]);
+        for &m in &moved {
+            group_of[m] = a;
+        }
+        groups[a].extend(moved);
+        let other = std::mem::take(&mut sums[b]);
+        for (x, y) in sums[a].iter_mut().zip(other) {
+            *x += y;
+        }
+    }
+
+    let mut out: Vec<Community> = groups
+        .into_iter()
+        .filter(|g| g.len() > 1)
+        .map(|g| {
+            let mut members: Vec<String> = g.iter().map(|&i| items[i].0.id.clone()).collect();
+            members.sort();
+            Community {
+                id: community_id(&members),
+                members,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.members.cmp(&b.members));
+    out
+}
+
+/// 由成员决定的组 id：不同轮次的不同组不会撞 key。
+fn community_id(members: &[String]) -> String {
+    format!("c_{}", Fnv1aHasher.hash(members.join("\n").as_bytes()))
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn unit_vector(v: &[f32]) -> Option<Vec<f32>> {
+    let norm = dot(v, v).sqrt();
+    (norm.is_finite() && norm > 0.0).then(|| v.iter().map(|x| x / norm).collect())
+}
+
 // ───────────────────────── SYNTHESIZE（模板真实 + LLM 插槽） ─────────────────────────
 
 /// 词频关键词提取（top-20，计数降序 + 词升序确定性 tie-break）。
@@ -391,6 +489,42 @@ pub trait Similarity: Send + Sync {
     fn sim(&self, a: &str, b: &str) -> f64;
 }
 
+/// 一条完整包含另一条（含完全相同）才算重复：1.0，否则 0.0。
+///
+/// 只差版本号、端口或次数的记忆字面相似度很高，却是不同的事实，不能按相似度合并。
+pub struct Containment;
+
+impl Similarity for Containment {
+    fn sim(&self, a: &str, b: &str) -> f64 {
+        let dup = !a.trim().is_empty()
+            && !b.trim().is_empty()
+            && (contains_whole(a, b) || contains_whole(b, a));
+        f64::from(u8::from(dup))
+    }
+}
+
+/// `hay` 含 `needle`，且匹配处没有切断一个词、数字或版本号（「端口 80」不算含于「端口 8000」，
+/// 「v6.22」不算含于「v6.22.9」）。
+fn contains_whole(hay: &str, needle: &str) -> bool {
+    fn word(c: Option<char>) -> bool {
+        c.is_some_and(|c| c.is_ascii_alphanumeric())
+    }
+    /// 匹配边缘的字符是词字符时，外侧紧接词字符或「连接符 + 词字符」即为切断。
+    fn cut(edge: Option<char>, mut outside: impl Iterator<Item = char>) -> bool {
+        if !word(edge) {
+            return false;
+        }
+        match outside.next() {
+            Some('.' | '-' | '_' | ':' | '/') => word(outside.next()),
+            next => word(next),
+        }
+    }
+    hay.match_indices(needle).any(|(at, _)| {
+        !cut(needle.chars().next(), hay[..at].chars().rev())
+            && !cut(needle.chars().next_back(), hay[at + needle.len()..].chars())
+    })
+}
+
 /// 确定性 char-ngram Jaccard（默认 n=3）。
 pub struct CharNgramJaccard {
     pub n: usize,
@@ -440,7 +574,8 @@ impl Similarity for CharNgramJaccard {
     }
 }
 
-/// RESOLVE：同社区两两 `sim >= 0.8` → 合并，τ 高者胜；protected 永不参与。
+/// RESOLVE：两两 `sim >= 0.8` → 合并；一条完整包含另一条时长者胜，否则 τ 高者胜。
+/// protected 永不参与，隔离域不同不合并。
 /// 先按 id 升序（确定性，输入顺序无关）。
 ///
 /// 链式合并安全：节点一旦被并走就不再作为目标，故 `ops` **按序执行**时每条的目标都仍存在
@@ -460,13 +595,20 @@ pub fn resolve(members: &[MemberNode], sim: &dyn Similarity) -> (Vec<MemberNode>
             if merged.contains(&nodes[j].id) || nodes[j].protected {
                 continue;
             }
+            if nodes[i].scope != nodes[j].scope {
+                continue;
+            }
             let s = sim.sim(&nodes[i].content, &nodes[j].content);
             if s >= 0.8 {
-                let (winner, loser) = if nodes[i].tau_value >= nodes[j].tau_value {
-                    (i, j)
+                let (ci, cj) = (&nodes[i].content, &nodes[j].content);
+                let i_wins = if ci != cj && ci.contains(cj.as_str()) {
+                    true
+                } else if ci != cj && cj.contains(ci.as_str()) {
+                    false
                 } else {
-                    (j, i)
+                    nodes[i].tau_value >= nodes[j].tau_value
                 };
+                let (winner, loser) = if i_wins { (i, j) } else { (j, i) };
                 merged.insert(nodes[loser].id.clone());
                 ops.push(AuditOp {
                     op_type: OpType::Update,
@@ -740,6 +882,18 @@ impl DreamStage for ClusterStage {
     }
 }
 
+/// CLUSTER 步（语义版）：用节点自带的向量聚类，不看 `connections`。
+pub struct SemanticClusterStage {
+    pub threshold: f32,
+}
+
+impl DreamStage for SemanticClusterStage {
+    fn run(&self, ctx: &mut DreamCtx) -> Result<(), DreamError> {
+        ctx.communities = semantic_cluster(&ctx.nodes, self.threshold);
+        Ok(())
+    }
+}
+
 /// SYNTHESIZE 步。
 pub struct SynthesizeStage {
     pub synth: Box<dyn Synthesizer>,
@@ -791,15 +945,31 @@ impl DreamStage for PruneStage {
     }
 }
 
-/// RESOLVE 步。
+/// RESOLVE 步：只在同一社区内合并；之后社区只留仍存在的成员，剩不到 2 个的去掉。
 pub struct ResolveStage {
     pub sim: Box<dyn Similarity>,
 }
 
 impl DreamStage for ResolveStage {
     fn run(&self, ctx: &mut DreamCtx) -> Result<(), DreamError> {
-        let (remaining, ops) = resolve(&ctx.nodes, self.sim.as_ref());
-        ctx.nodes = remaining;
+        let by_id: BTreeMap<&str, &MemberNode> =
+            ctx.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut ops: Vec<AuditOp> = Vec::new();
+        for comm in &ctx.communities {
+            let members: Vec<MemberNode> = comm
+                .members
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()).map(|n| (*n).clone()))
+                .collect();
+            ops.extend(resolve(&members, self.sim.as_ref()).1);
+        }
+        let merged: BTreeSet<&str> = ops.iter().map(|op| op.node_id.as_str()).collect();
+        ctx.nodes.retain(|n| !merged.contains(n.id.as_str()));
+        let alive: BTreeSet<&str> = ctx.nodes.iter().map(|n| n.id.as_str()).collect();
+        for comm in &mut ctx.communities {
+            comm.members.retain(|m| alive.contains(m.as_str()));
+        }
+        ctx.communities.retain(|c| c.members.len() > 1);
         ctx.merge_ops = ops;
         Ok(())
     }

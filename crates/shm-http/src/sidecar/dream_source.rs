@@ -1,7 +1,7 @@
 //! dream 真实数据源 `OverGraphDreamDataSource`（TASK-20261229-03，孔明裁定 A）。
 //!
 //! `load_nodes` 从共享 `OverGraphStore`（`Clone` 共享 `DatabaseEngine` 句柄）**游标分页**
-//! 遍历 `EpisodeNode`（`get_nodes_by_label_page` + `next_cursor`，不是只取一页）：
+//! 遍历 `EpisodeNode`（`get_nodes_with_dense_page` + `next_cursor`，不是只取一页）：
 //! - 过滤 `archived`（truthy · Python `include_archived=False` 上游过滤）；
 //! - **透传** `protected` / `quarantine` 标志（`quarantine` 由 shm-engine `GatherStage`
 //!   滤除 —— 零重复，对齐 Python `_gather_step`）；
@@ -40,12 +40,12 @@ impl OverGraphDreamDataSource {
         // 读失败 → 停止翻页（dream 侧 fail-open：已读到的节点照用）。
         while let Ok((items, next)) =
             self.store
-                .get_nodes_by_label_page(NodeLabel::EpisodeNode, DREAM_PAGE_LIMIT, after)
+                .get_nodes_with_dense_page(NodeLabel::EpisodeNode, DREAM_PAGE_LIMIT, after)
         {
             if items.is_empty() {
                 break;
             }
-            for (key, props) in items {
+            for (key, props, embedding) in items {
                 scanned += 1;
                 if scanned > DREAM_SCAN_LIMIT {
                     return out;
@@ -60,6 +60,8 @@ impl OverGraphDreamDataSource {
                     tau_value: 0.0,
                     protected: prop_truthy(&props, "protected"),
                     quarantine: prop_truthy(&props, "quarantine"),
+                    scope: scope_key(&props),
+                    embedding,
                 });
             }
             match next {
@@ -75,6 +77,15 @@ impl DreamDataSource for OverGraphDreamDataSource {
     fn load_nodes(&self) -> Vec<MemberNode> {
         self.load_nodes_inner()
     }
+}
+
+/// 隔离域：`namespace`（空串视同缺失）+ `visibility`（缺失视同 private）。
+pub fn scope_key(props: &Props) -> String {
+    let vis = match prop_str(props, "visibility") {
+        Some(v) if !v.is_empty() => v,
+        _ => "private",
+    };
+    format!("{}\u{0}{vis}", prop_str(props, "namespace").unwrap_or(""))
 }
 
 fn prop_str<'a>(props: &'a Props, key: &str) -> Option<&'a str> {

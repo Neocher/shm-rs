@@ -160,21 +160,17 @@ fn candidate_detail_has_all_twelve_fields() {
     assert_eq!(v["trigger_mode"], "explicit");
     assert_eq!(v["applied"], false);
     assert_eq!(v["discarded"], false);
-    assert_eq!(v["community_count"], 1);
+    assert_eq!(v["community_count"], 0);
     assert_eq!(v["prune_count"], 0);
     assert_eq!(v["conflict_count"], 0);
     assert_eq!(
         v["stats"],
-        serde_json::json!({"created":1,"updated":0,"deleted":0}),
+        serde_json::json!({"created":0,"updated":0,"deleted":0}),
         "stats 形状 {{created, updated, deleted}}"
     );
     assert_eq!(v["created_at"].as_f64(), Some(7.0));
-    // 空节点集：单社区 c0、0 成员（D5：仅 id/member_count/member_ids）。
-    let comms = v["community_summaries"].as_array().expect("array");
-    assert_eq!(comms.len(), 1);
-    assert_eq!(comms[0]["id"], "c0");
-    assert_eq!(comms[0]["member_count"], 0);
-    assert_eq!(comms[0]["member_ids"], serde_json::json!([]));
+    // 空节点集：没有社区，不造空社区。
+    assert_eq!(v["community_summaries"], serde_json::json!([]));
     assert_eq!(v["prune_ops"], serde_json::json!([]));
     assert_eq!(v["merge_ops"], serde_json::json!([]));
 }
@@ -377,6 +373,6 @@ fn candidate_summary_has_seven_fields() {
     assert_eq!(keys, expected, "summary 7 字段漂移");
     assert_eq!(
         item["stats"],
-        serde_json::json!({"created":1,"updated":0,"deleted":0})
+        serde_json::json!({"created":0,"updated":0,"deleted":0})
     );
 }

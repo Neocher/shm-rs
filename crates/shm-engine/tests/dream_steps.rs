@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use shm_engine::dream::{DREAM_ORDER, DreamStep};
 use shm_engine::dream_steps::{
     AuditBlock, AuditOp, AuditStage, AuditStats, CharNgramJaccard, ClusterStage, Community,
-    CommunityDetector, ConnectedComponentsDetector, DreamCtx, DreamError, DreamPipeline, DreamSink,
-    DreamStage, FallbackDetector, Fnv1aHasher, GatherStage, Hasher, MemberNode,
-    NoopOntologyEvolver, OntologyStage, OpType, PersistStage, PruneStage, ResolveStage, Similarity,
-    SynthesizeStage, TemplateSynthesizer, append_block, cluster, persist, prune, resolve,
-    serialize_ops,
+    CommunityDetector, ConnectedComponentsDetector, Containment, DreamCtx, DreamError,
+    DreamPipeline, DreamSink, DreamStage, FallbackDetector, Fnv1aHasher, GatherStage, Hasher,
+    MemberNode, NoopOntologyEvolver, OntologyStage, OpType, PersistStage, PruneStage, ResolveStage,
+    SemanticClusterStage, Similarity, SynthesizeStage, TemplateSynthesizer, append_block, cluster,
+    persist, prune, resolve, semantic_cluster, serialize_ops,
 };
 use shm_engine::hebbian::HebbianConfig;
 use shm_engine::tau::TauConfig;
@@ -80,6 +80,8 @@ fn node(id: &str, content: &str, created_at: f64, tau: f64, protected: bool) -> 
         tau_value: tau,
         protected,
         quarantine: false,
+        scope: String::new(),
+        embedding: None,
     }
 }
 
@@ -616,4 +618,84 @@ fn resolve_never_targets_an_already_merged_node() {
         assert!(!gone.contains(&op.new_value), "目标已被并走: {ops:?}");
         assert!(gone.insert(op.node_id.clone()), "source 重复: {ops:?}");
     }
+}
+
+// ───────────────────────── 语义聚类 / 包含才合并 ─────────────────────────
+
+fn vnode(id: &str, content: &str, scope: &str, deg: f32) -> MemberNode {
+    let r = deg.to_radians();
+    MemberNode {
+        scope: scope.to_string(),
+        embedding: Some(vec![r.cos(), r.sin()]),
+        ..node(id, content, 0.0, 0.5, false)
+    }
+}
+
+/// 相邻各差 30°（cos≈0.87）但两端差 90°（cos=0）：连通分量会串成一组，平均连接不会。
+#[test]
+fn semantic_cluster_does_not_chain() {
+    let mut nodes: Vec<MemberNode> = [("a", 0.0), ("b", 30.0), ("c", 60.0), ("d", 90.0)]
+        .iter()
+        .map(|(id, deg)| vnode(id, "x", "", *deg))
+        .collect();
+    let comms = semantic_cluster(&nodes, 0.75);
+    assert!(comms.iter().all(|c| c.members.len() == 2), "{comms:?}");
+    nodes.reverse();
+    assert_eq!(semantic_cluster(&nodes, 0.75), comms, "与输入顺序无关");
+}
+
+#[test]
+fn semantic_cluster_skips_other_scopes_and_missing_vectors() {
+    let mut no_vec = vnode("c", "x", "", 0.0);
+    no_vec.embedding = None;
+    let nodes = [
+        vnode("a", "x", "", 0.0),
+        vnode("b", "x", "team", 0.0),
+        no_vec,
+        vnode("zero", "x", "", 0.0),
+    ];
+    let comms = semantic_cluster(&nodes, 0.75);
+    assert_eq!(comms.len(), 1);
+    assert_eq!(comms[0].members, vec!["a", "zero"]);
+}
+
+#[test]
+fn containment_keeps_facts_that_differ_only_in_numbers() {
+    let c = Containment;
+    assert_eq!(c.sim("端口 80", "端口 8000"), 0.0);
+    assert_eq!(c.sim("版本 v6.22", "版本 v6.22.9 已上线"), 0.0);
+    assert_eq!(
+        c.sim("会话结束，共 6 条消息", "会话结束，共 22 条消息"),
+        0.0
+    );
+    assert_eq!(c.sim("", "任何内容"), 0.0);
+    assert_eq!(c.sim("端口 80", "服务端口 80，已启动"), 1.0);
+    assert_eq!(c.sim("same", "same"), 1.0);
+}
+
+/// 长者胜（即使 τ 更低）；不同隔离域不合并；社区只留仍存在的成员。
+#[test]
+fn resolve_stage_merges_within_community_and_drops_merged_members() {
+    let mut long = vnode("long", "端口 80，已启动", "", 0.0);
+    long.tau_value = 0.1;
+    let mut ctx = default_ctx();
+    ctx.nodes = vec![
+        long,
+        vnode("short", "端口 80", "", 0.0),
+        vnode("other", "端口 80", "team", 0.0),
+        vnode("near", "端口 81", "", 0.0),
+    ];
+    SemanticClusterStage { threshold: 0.75 }
+        .run(&mut ctx)
+        .unwrap();
+    ResolveStage {
+        sim: Box::new(Containment),
+    }
+    .run(&mut ctx)
+    .unwrap();
+    assert_eq!(ctx.merge_ops.len(), 1, "{:?}", ctx.merge_ops);
+    assert_eq!(ctx.merge_ops[0].node_id, "short");
+    assert_eq!(ctx.merge_ops[0].new_value, "long");
+    assert_eq!(ctx.communities.len(), 1);
+    assert_eq!(ctx.communities[0].members, vec!["long", "near"]);
 }

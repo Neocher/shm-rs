@@ -325,6 +325,36 @@ impl OverGraphStore {
         ))
     }
 
+    /// 同 [`Self::get_nodes_by_label_page`]，另带每个节点的 `dense_vector`。
+    #[allow(clippy::type_complexity)]
+    pub fn get_nodes_with_dense_page(
+        &self,
+        label: NodeLabel,
+        page_limit: usize,
+        after: Option<u64>,
+    ) -> Result<(Vec<(String, Props, Option<Vec<f32>>)>, Option<u64>), StoreError> {
+        let page = self
+            .db()?
+            .get_nodes_by_labels_paged(
+                label.as_str(),
+                &PageRequest {
+                    limit: Some(page_limit.max(1)),
+                    after,
+                },
+            )
+            .map_err(to_store_error)?;
+        Ok((
+            page.items
+                .into_iter()
+                .map(|n| {
+                    let props = props_from_overgraph(&n.props);
+                    (n.key, props, n.dense_vector)
+                })
+                .collect(),
+            page.next_cursor,
+        ))
+    }
+
     /// 分页列出没有 `dense_vector` 的节点（一页可能返回空列表但仍有 `next_cursor`）。
     pub fn nodes_missing_dense_page(
         &self,
