@@ -15,14 +15,14 @@ use shm_http::{
     AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, EvidenceFile,
     FactExtractor, FactQueue, FactQueueConfig, FactQueueHandle, FactSink, FileDreamCandidateStore,
     HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend, OverGraphStoreBackend,
-    OverGraphWriterBackend, VectorBackfill, WriterOptions, build_bm25_index_for_config,
-    build_entity_index_for_config,
+    OverGraphWriterBackend, SidecarReranker, VectorBackfill, WriterOptions,
+    build_bm25_index_for_config, build_entity_index_for_config,
 };
 use shm_server::backfill::{self, spawn_backfill};
 use shm_server::config::{
     Config, bm25_config_from, ef_search_config_from, entity_config_from, flush_config_from,
     llm_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
-    resolve_data_dir,
+    rerank_enabled_from, resolve_data_dir,
 };
 use shm_server::flush::{FlushCounters, spawn_flush_scheduler_with_gate};
 use shm_server::scheduler::{self, PipelineDreamRunner, shutdown_after_serve, spawn_scheduler};
@@ -219,6 +219,7 @@ fn run() -> Result<(), String> {
         },
     );
     let mut shared_store = writer.store();
+    let rerank_client = embed.clone();
     let store_backend = OverGraphStoreBackend::with_audit(Arc::clone(&shared_store), audit);
     let retrieval = match (bm25.clone(), entity_index.clone()) {
         (Some(bm25_index), entity) => OverGraphRetrievalBackend::with_bm25_and_entity(
@@ -236,6 +237,14 @@ fn run() -> Result<(), String> {
             entity_cfg.top_k,
         ),
         (None, None) => OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed)),
+    };
+    let retrieval = if rerank_enabled_from(&config) {
+        retrieval.with_reranker(Box::new(SidecarReranker::new(
+            Arc::clone(&shared_store),
+            rerank_client,
+        )))
+    } else {
+        retrieval
     };
 
     // R9-12：启动预热（bind 前；只读 1 次 `vector_search_dense(q0, k=10)`；fail-open——

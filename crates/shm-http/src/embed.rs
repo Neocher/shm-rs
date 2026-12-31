@@ -152,7 +152,7 @@ impl HttpEmbed {
             return Ok(Vec::new());
         }
         let body = serde_json::json!({ "texts": texts }).to_string();
-        let (status, raw) = self.post_embed(&body)?;
+        let (status, raw) = self.post("/embed", &body)?;
         if status == 503 {
             return Err(EmbedError::Unavailable(format!(
                 "sidecar returned HTTP {status}"
@@ -207,8 +207,31 @@ impl HttpEmbed {
         Ok(out)
     }
 
-    /// 发一次 `POST /embed`，返回 (HTTP 状态码, body 字节)。
-    fn post_embed(&self, body: &str) -> Result<(u16, Vec<u8>), EmbedError> {
+    /// 给每条 `documents` 打与 `query` 的相关性分（`POST /rerank`），顺序与输入一致。
+    pub fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f64>, EmbedError> {
+        let body = serde_json::json!({ "query": query, "documents": documents }).to_string();
+        let (status, raw) = self.post("/rerank", &body)?;
+        if status != 200 {
+            return Err(EmbedError::Unavailable(format!(
+                "sidecar returned HTTP {status}"
+            )));
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| EmbedError::InvalidResponse(format!("body is not valid JSON: {e}")))?;
+        let scores: Option<Vec<f64>> = parsed
+            .get("scores")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().map(|n| n.as_f64()).collect());
+        match scores {
+            Some(s) if s.len() == documents.len() && s.iter().all(|x| x.is_finite()) => Ok(s),
+            _ => Err(EmbedError::InvalidResponse(
+                "`scores` missing, malformed or of wrong length".to_string(),
+            )),
+        }
+    }
+
+    /// 发一次 `POST {path}`，返回 (HTTP 状态码, body 字节)。
+    fn post(&self, path: &str, body: &str) -> Result<(u16, Vec<u8>), EmbedError> {
         let addr = self.resolve_addr()?;
         let mut stream = TcpStream::connect_timeout(&addr, self.connect_timeout)
             .map_err(|e| EmbedError::Unavailable(format!("connect {}: {e}", self.endpoint)))?;
@@ -220,7 +243,7 @@ impl HttpEmbed {
             .map_err(|e| EmbedError::Unavailable(format!("set write timeout: {e}")))?;
 
         let request = format!(
-            "POST /embed HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.endpoint,
             body.len(),
             body

@@ -777,6 +777,14 @@ pub fn flush_config_from(config: &Config) -> crate::flush::FlushSchedulerConfig 
 
 // ------------------------------------------------------------------ R9-7 retrieval.bm25_*
 
+/// `retrieval.rerank_enabled`（默认 `true`；sidecar 没有重排能力时自动保留融合顺序）。
+pub fn rerank_enabled_from(config: &Config) -> bool {
+    config
+        .get("retrieval", "rerank_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
 /// R9-7：从 `config` 的 `retrieval` 段读 BM25 配置三键（默认 `enabled=true` / `k1=1.2` /
 /// `b=0.75`），`top_k` 复用 `retrieval.fusion_bm25_topk`（默认 100，不新增键）。
 ///

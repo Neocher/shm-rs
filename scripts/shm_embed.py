@@ -4,6 +4,8 @@
 纯 stdlib `http.server`（单线程串行，模型非线程安全），只 bind loopback。
 
     POST /embed  {"texts": ["...", ...]} -> 200 {"vectors": [[f32 x 512], ...]}
+    POST /rerank {"query": "...", "documents": ["...", ...]} -> 200 {"scores": [f, ...]}
+                 （需 `--reranker <模型>`；未启用或加载失败 → 503，不影响 /embed）
     GET  /health -> 200 {"status":"ok","model":...,"dimension":512,"loaded":true}
                  -> 503 {"status":"error","loaded":false}（编码器未加载）
 
@@ -38,6 +40,7 @@ DEFAULT_BATCH_LIMIT = 64
 DEFAULT_MAX_BODY = 1024 * 1024
 DEFAULT_MAX_TEXT_CHARS = 8192
 DEFAULT_PYTHON_REPO = "/home/user/self-evolving-hypergraph-memory"
+POST_PATHS = ("/embed", "/rerank")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -68,6 +71,7 @@ class EmbedConfig:
         batch_limit: int = DEFAULT_BATCH_LIMIT,
         max_body: int = DEFAULT_MAX_BODY,
         max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+        reranker: str = "",
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -77,6 +81,7 @@ class EmbedConfig:
         self.batch_limit = int(batch_limit)
         self.max_body = int(max_body)
         self.max_text_chars = int(max_text_chars)
+        self.reranker = reranker
 
 
 def build_encoder(cfg: EmbedConfig) -> Any:
@@ -97,6 +102,20 @@ def build_encoder(cfg: EmbedConfig) -> Any:
     return encoder
 
 
+def build_reranker(cfg: EmbedConfig) -> Any:
+    """加载 CrossEncoder（懒加载，只读本地缓存）；返回对象需提供 `.predict(pairs)`。"""
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    import torch  # noqa: PLC0415
+    from sentence_transformers import CrossEncoder  # noqa: PLC0415
+
+    kwargs = {"torch_dtype": torch.float16} if cfg.device.startswith("cuda") else {}
+    model = CrossEncoder(
+        cfg.reranker, device=cfg.device, max_length=512, model_kwargs=kwargs
+    )
+    model.predict([("warmup", "warmup")], show_progress_bar=False)
+    return model
+
+
 class EmbedApp:
     """sidecar 状态：编码器 + 配置 + 加载状态。"""
 
@@ -105,10 +124,12 @@ class EmbedApp:
         cfg: EmbedConfig,
         encoder: Any = None,
         load_error: Optional[str] = None,
+        reranker: Any = None,
     ) -> None:
         self.cfg = cfg
         self.encoder = encoder
         self.load_error = load_error
+        self.reranker = reranker
 
     @property
     def loaded(self) -> bool:
@@ -116,12 +137,15 @@ class EmbedApp:
 
     def health_payload(self) -> dict:
         if self.loaded:
-            return {
+            payload = {
                 "status": "ok",
                 "model": self.cfg.model,
                 "dimension": DIMENSION,
                 "loaded": True,
             }
+            if self.cfg.reranker:
+                payload["reranker_loaded"] = self.reranker is not None
+            return payload
         return {"status": "error", "loaded": False, "detail": self.load_error or "encoder not loaded"}
 
     def embed(self, texts: Sequence[str]) -> list:
@@ -130,6 +154,21 @@ class EmbedApp:
             raise SidecarUnavailable(self.load_error or "encoder not loaded")
         raw = self.encoder.embed_batch(list(texts))
         return normalize_and_validate_vectors(raw)
+
+
+    def rerank(self, query: str, documents: Sequence[str]) -> list:
+        """逐条给 (query, document) 打相关性分；顺序与 documents 一致。"""
+        if self.reranker is None:
+            raise SidecarUnavailable("reranker not loaded")
+        if not documents:
+            return []
+        raw = self.reranker.predict(
+            [(query, d) for d in documents], show_progress_bar=False
+        )
+        scores = [float(s) for s in raw]
+        if len(scores) != len(documents) or not all(math.isfinite(s) for s in scores):
+            raise ValueError("reranker produced invalid scores")
+        return scores
 
 
 class SidecarUnavailable(Exception):
@@ -195,13 +234,13 @@ class EmbedHandler(BaseHTTPRequestHandler):
             code = 200 if self.app.loaded else 503
             self._send_json(code, payload)
             return
-        if self.path == "/embed":
+        if self.path in POST_PATHS:
             self._send_detail(405, "method not allowed", {"Allow": "POST"})
             return
         self._send_detail(404, "not found")
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/embed":
+        if self.path not in POST_PATHS:
             self._send_detail(404, "not found")
             return
         cfg = self.app.cfg
@@ -227,6 +266,9 @@ class EmbedHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._send_detail(400, "request body must be a JSON object")
+            return
+        if self.path == "/rerank":
+            self._rerank(payload)
             return
         texts = payload.get("texts")
         if "texts" not in payload:
@@ -256,8 +298,34 @@ class EmbedHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, {"vectors": vectors})
 
+    def _rerank(self, payload: dict) -> None:
+        cfg = self.app.cfg
+        query, docs = payload.get("query"), payload.get("documents")
+        if not isinstance(query, str):
+            self._send_detail(400, "query must be a string")
+            return
+        if not isinstance(docs, list) or any(not isinstance(d, str) for d in docs):
+            self._send_detail(400, "documents must be a list of strings")
+            return
+        if len(docs) > cfg.batch_limit:
+            self._send_detail(413, f"batch exceeds limit {cfg.batch_limit}")
+            return
+        if any(len(t) > cfg.max_text_chars for t in [query, *docs]):
+            self._send_detail(413, f"text exceeds limit {cfg.max_text_chars} chars")
+            return
+        try:
+            scores = self.app.rerank(query, docs)
+        except SidecarUnavailable as exc:
+            self._send_detail(503, str(exc))
+            return
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            self._send_detail(500, "reranker failed")
+            return
+        self._send_json(200, {"scores": scores})
+
     def _method_not_allowed_or_404(self) -> None:
-        if self.path == "/embed":
+        if self.path in POST_PATHS:
             self._send_detail(405, "method not allowed", {"Allow": "POST"})
         elif self.path == "/health":
             self._send_detail(405, "method not allowed", {"Allow": "GET"})
@@ -286,7 +354,11 @@ def make_server(host: str, port: int, app: EmbedApp) -> HTTPServer:
     return server
 
 
-def make_app(cfg: EmbedConfig, encoder_factory: Optional[Callable[[EmbedConfig], Any]] = None) -> EmbedApp:
+def make_app(
+    cfg: EmbedConfig,
+    encoder_factory: Optional[Callable[[EmbedConfig], Any]] = None,
+    reranker_factory: Optional[Callable[[EmbedConfig], Any]] = None,
+) -> EmbedApp:
     """加载 encoder；Tier2 失败走 fail-closed（app 处于未加载态 → 503）。"""
     factory = encoder_factory or build_encoder
     try:
@@ -294,7 +366,13 @@ def make_app(cfg: EmbedConfig, encoder_factory: Optional[Callable[[EmbedConfig],
     except Exception as exc:  # noqa: BLE001 — 加载失败由 sidecar 显式 503 暴露
         traceback.print_exc(file=sys.stderr)
         return EmbedApp(cfg, None, f"encoder load failed: {exc}")
-    return EmbedApp(cfg, encoder)
+    reranker = None
+    if cfg.reranker:
+        try:
+            reranker = (reranker_factory or build_reranker)(cfg)
+        except Exception:  # noqa: BLE001 — 重排是可选能力，失败不影响 /embed
+            traceback.print_exc(file=sys.stderr)
+    return EmbedApp(cfg, encoder, reranker=reranker)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -307,6 +385,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-limit", type=int, default=DEFAULT_BATCH_LIMIT)
     p.add_argument("--max-body", type=int, default=DEFAULT_MAX_BODY)
     p.add_argument("--max-text-chars", type=int, default=DEFAULT_MAX_TEXT_CHARS)
+    p.add_argument("--reranker", default="", help="重排模型（空 = 不启用 /rerank）")
     return p
 
 
@@ -320,6 +399,7 @@ def config_from_args(args: argparse.Namespace) -> EmbedConfig:
         batch_limit=args.batch_limit,
         max_body=args.max_body,
         max_text_chars=args.max_text_chars,
+        reranker=args.reranker,
     )
 
 

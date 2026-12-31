@@ -74,6 +74,10 @@ pub fn expand_controlled(
             expanded.extend(got);
         }
     }
+    // 没有扩展命中就原样返回：再排一次会让同分条目按 node_id 重排，打乱 rerank 的顺序。
+    if expanded.is_empty() {
+        return seeds.to_vec();
+    }
     // 合并：种子 + 扩展，同 node_id 保留最高分，扩展命中 OR 入 EXPANSION 位。
     let mut merged: BTreeMap<String, (f64, u8)> = BTreeMap::new();
     for s in seeds {

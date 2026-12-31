@@ -94,6 +94,67 @@ class _Client:
             return exc.code, payload
 
 
+class FakeReranker:
+    def __init__(self, scores) -> None:
+        self.scores = scores
+        self.seen: List[Any] = []
+
+    def predict(self, pairs, show_progress_bar=True):
+        self.seen.append(list(pairs))
+        if self.scores is None:
+            raise RuntimeError("cuda out of memory")
+        return self.scores
+
+
+class ShmRerankTest(unittest.TestCase):
+    def _call(self, reranker, payload):
+        cfg = mod.EmbedConfig(batch_limit=3, max_text_chars=64, reranker="fake")
+        server = _httpserver(mod.EmbedApp(cfg, FakeEncoder(), reranker=reranker))
+        try:
+            client = _Client(server)
+            code, body = client.post_json("/rerank", payload)
+            # 重排无论成败，/embed 都要照常可用
+            self.assertEqual(client.post_json("/embed", {"texts": ["a"]})[0], 200)
+            return code, body
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_scores_keep_document_order(self) -> None:
+        rr = FakeReranker([0.1, 0.9])
+        code, body = self._call(rr, {"query": "q", "documents": ["a", "b"]})
+        self.assertEqual((code, body), (200, {"scores": [0.1, 0.9]}))
+        self.assertEqual(rr.seen, [[("q", "a"), ("q", "b")]])
+
+    def test_not_loaded_is_503(self) -> None:
+        self.assertEqual(self._call(None, {"query": "q", "documents": ["a"]})[0], 503)
+
+    def test_failures_are_500(self) -> None:
+        for scores in (None, [0.1], [0.1, float("nan")]):
+            code, _ = self._call(
+                FakeReranker(scores), {"query": "q", "documents": ["a", "b"]}
+            )
+            self.assertEqual(code, 500)
+
+    def test_bad_input(self) -> None:
+        rr = FakeReranker([1.0])
+        self.assertEqual(self._call(rr, {"documents": ["a"]})[0], 400)
+        self.assertEqual(self._call(rr, {"query": "q", "documents": "a"})[0], 400)
+        self.assertEqual(self._call(rr, {"query": "q", "documents": ["a"] * 4})[0], 413)
+        self.assertEqual(self._call(rr, {"query": "q", "documents": ["a" * 65]})[0], 413)
+        self.assertEqual(rr.seen, [])
+
+    def test_load_failure_keeps_embed(self) -> None:
+        def boom(_cfg):
+            raise RuntimeError("no model")
+
+        app = mod.make_app(
+            mod.EmbedConfig(reranker="x"), lambda _c: FakeEncoder(), boom
+        )
+        self.assertTrue(app.loaded)
+        self.assertFalse(app.health_payload()["reranker_loaded"])
+
+
 class ShmEmbedProtocolTest(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = mod.EmbedConfig(batch_limit=3, max_body=2048, max_text_chars=64)

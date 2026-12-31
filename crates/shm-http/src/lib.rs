@@ -39,6 +39,7 @@ pub mod middleware;
 pub mod ontology;
 pub mod procfs;
 pub mod request;
+pub mod rerank;
 pub mod response;
 pub mod retrieval_overgraph;
 pub mod router;
@@ -97,6 +98,7 @@ pub use middleware::{
 };
 pub use ontology::{AttributeDef, EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, OntologyRegistry};
 pub use request::HttpRequest;
+pub use rerank::SidecarReranker;
 pub use response::HttpResponse;
 pub use retrieval_overgraph::{
     OverGraphRetrievalBackend, OverGraphVectorCandidateSource, SystemBudgetClock,

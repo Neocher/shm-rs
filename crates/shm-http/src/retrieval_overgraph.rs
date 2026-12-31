@@ -446,6 +446,12 @@ impl OverGraphRetrievalBackend {
         )
     }
 
+    /// 启用重排（默认不重排）。
+    pub fn with_reranker(mut self, reranker: Box<dyn shm_retrieval::Reranker>) -> Self {
+        self.fusion = self.fusion.with_reranker(reranker);
+        self
+    }
+
     fn with_clock_and_indexes(
         store: Arc<OverGraphStore>,
         embed: Box<dyn Embed>,
