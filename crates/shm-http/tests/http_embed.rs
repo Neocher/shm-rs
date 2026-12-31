@@ -425,3 +425,14 @@ fn fixed_embedder_contract_unchanged() {
     let err = fixed.embed("q0").expect_err("unknown key");
     assert_eq!(err, EmbedError::UnknownKey("q0".to_string()));
 }
+
+/// 超长文本按字符截断后再发（sidecar 对超过 8192 字符的单条返回 413）。
+#[test]
+fn overlong_text_is_truncated_by_chars() {
+    let (endpoint, rx) = spawn_ok_mock(vectors_body(1, 512, 1.0));
+    let text = "记".repeat(shm_http::embed::MAX_TEXT_CHARS + 5);
+    HttpEmbed::new(endpoint).embed(&text).expect("embed ok");
+    let req = rx.recv_timeout(Duration::from_secs(2)).expect("request");
+    let sent = req.json()["texts"][0].as_str().unwrap().chars().count();
+    assert_eq!(sent, 8192);
+}

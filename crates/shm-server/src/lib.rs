@@ -4,6 +4,7 @@
 //! R3-12：`http` 模块（最小 HTTP/1.1 parse/write + `DEV_MODE`/`SHM_AUTH_TOKENS` 注入）+ 67 路由表分发
 //! （组合 `shm_http::handle`：BodySize → Auth → RateLimit → Router）。`/health` 真实内容与 flush DB 归 13。
 
+pub mod backfill;
 pub mod config;
 pub mod flush;
 pub mod http;

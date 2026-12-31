@@ -202,7 +202,7 @@ fn oversized_content_length_413_without_reading_body() {
     let (mut client, server) = socket_pair();
     client
         .write_all(
-            b"POST /memories/episodes HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n",
+            b"POST /memories/episodes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n",
         )
         .expect("write headers only (no body)");
     let start = Instant::now();
@@ -336,7 +336,7 @@ fn full_chain_over_port_zero_loopback() {
     let (addr, flag, join) = spawn_server(cfg);
 
     // 1) 无 token 打占位路由 → 401 + Connection: close
-    let resp = roundtrip(addr, "GET /communities HTTP/1.1\r\nHost: x\r\n\r\n");
+    let resp = roundtrip(addr, "GET /communities HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(
         resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
         "{resp:?}"
@@ -348,7 +348,7 @@ fn full_chain_over_port_zero_loopback() {
     );
 
     // 2) /health 无 token（skip_paths）→ 200
-    let resp = roundtrip(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    let resp = roundtrip(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp:?}");
     assert!(resp.contains("\"status\":\"ok\""), "{resp:?}");
     let (head, body) = resp.split_once("\r\n\r\n").expect("split");
@@ -361,7 +361,7 @@ fn full_chain_over_port_zero_loopback() {
     // 3) admin token + 已实现路由（R7-25 起无占位：episodes/{id} → 默认 store 503，证明 token 过 auth 进 Router）
     let resp = roundtrip(
         addr,
-        "GET /memories/episodes/ep_x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n",
+        "GET /memories/episodes/ep_x HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\n\r\n",
     );
     assert!(
         resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
@@ -375,7 +375,7 @@ fn full_chain_over_port_zero_loopback() {
     // 4) readonly token + POST 写 → 403 insufficient_scope
     let resp = roundtrip(
         addr,
-        "POST /memories/episodes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ro\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /memories/episodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ro\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{resp:?}");
     assert!(resp.contains("insufficient_scope"), "{resp:?}");
@@ -383,7 +383,7 @@ fn full_chain_over_port_zero_loopback() {
     // 5) admin token + POST 写（带 body）→ 200
     let body = "{\"content\":\"hi\"}";
     let raw = format!(
-        "POST /memories/episodes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /memories/episodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let resp = roundtrip(addr, &raw);
@@ -399,7 +399,7 @@ fn full_chain_over_port_zero_loopback() {
     let start = Instant::now();
     let resp = roundtrip(
         addr,
-        "POST /memories/episodes HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n",
+        "POST /memories/episodes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n",
     );
     assert!(
         resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
@@ -411,7 +411,7 @@ fn full_chain_over_port_zero_loopback() {
     );
 
     // 8) 服务仍存活：再来一条正常请求 → 200
-    let resp = roundtrip(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    let resp = roundtrip(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp:?}");
 
     flag.store(true, Ordering::SeqCst);
@@ -425,7 +425,7 @@ fn full_chain_over_port_zero_loopback() {
 fn parse_request_extracts_query_and_strips_path() {
     let (mut client, server) = socket_pair();
     client
-        .write_all(b"GET /sessions/s1/working-memory?limit=1&q=a%20b+c HTTP/1.1\r\nHost: x\r\n\r\n")
+        .write_all(b"GET /sessions/s1/working-memory?limit=1&q=a%20b+c HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .expect("write request");
     let req = parse_request(&server, MAX_BODY).expect("parse_request");
     assert_eq!(req.method, "GET");
@@ -452,7 +452,7 @@ fn query_flows_end_to_end_to_working_memory_handler() {
     for content in ["q1", "q2"] {
         let body = format!("{{\"content\":\"{content}\"}}");
         let raw = format!(
-            "POST /sessions/qs/working-memory HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /sessions/qs/working-memory HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let resp = roundtrip(addr, &raw);
@@ -460,7 +460,7 @@ fn query_flows_end_to_end_to_working_memory_handler() {
     }
     let resp = roundtrip(
         addr,
-        "GET /sessions/qs/working-memory?limit=1 HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /sessions/qs/working-memory?limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp:?}");
     assert!(resp.contains("\"total\":2"), "{resp:?}");
@@ -512,7 +512,7 @@ fn r7_query_params_flow_end_to_end() {
         ),
     ];
     for (line, want) in cases {
-        let raw = format!("{line}\r\nHost: x\r\n\r\n");
+        let raw = format!("{line}\r\nHost: localhost\r\n\r\n");
         let resp = roundtrip(addr, &raw);
         assert!(resp.starts_with(want), "{line}: want {want}, got {resp:?}");
     }

@@ -181,6 +181,80 @@ pub fn body_size_error(req: &HttpRequest, limit: &BodySizeLimit) -> Option<HttpR
     }
 }
 
+/// 浏览器跨站请求防护。命令行、SDK、MCP 客户端不发 `Origin`，不受影响。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginPolicy {
+    /// 允许的 `Origin`；含 `"*"` → 不校验 `Origin`。
+    pub allowed: Vec<String>,
+    /// 只监听回环地址时为真：`Host` 也必须是本机名或 `allowed` 里的主机，防 DNS 重绑定
+    /// （恶意域名解析到 127.0.0.1 后，浏览器会把请求当作同源）。
+    pub loopback_only: bool,
+}
+
+impl Default for OriginPolicy {
+    fn default() -> Self {
+        Self {
+            allowed: vec![
+                "http://127.0.0.1:8000".to_string(),
+                "http://localhost:8000".to_string(),
+            ],
+            loopback_only: true,
+        }
+    }
+}
+
+/// 监听地址是否只对本机开放。
+pub fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `host[:port]` → `host`（IPv6 保留方括号）。
+fn host_name(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => host,
+        _ => authority,
+    }
+}
+
+/// `Origin` / `Host` 校验：`Some` 短路 403，`None` 放行。缺头放行（非浏览器客户端）。
+pub fn origin_error(req: &HttpRequest, policy: &OriginPolicy) -> Option<HttpResponse> {
+    let deny = |detail: &str| {
+        Some(HttpResponse::json(
+            403,
+            format!("{{\"error\":\"forbidden_origin\",\"detail\":\"{detail}\"}}"),
+        ))
+    };
+    let host = req.get_header("host").unwrap_or("").trim();
+    if policy.loopback_only && !host.is_empty() {
+        let name = host_name(host);
+        let listed = policy.allowed.iter().any(|o| {
+            o.split_once("://")
+                .is_some_and(|(_, a)| host_name(a.trim_end_matches('/')).eq_ignore_ascii_case(name))
+        });
+        if !is_loopback_host(name) && !listed {
+            return deny("Host not allowed");
+        }
+    }
+    let origin = req.get_header("origin").map(str::trim)?;
+    let listed = policy
+        .allowed
+        .iter()
+        .any(|o| o == "*" || o.trim_end_matches('/').eq_ignore_ascii_case(origin));
+    // 同源只在 `Host` 已核实为本机时才可信。
+    let same_origin = policy.loopback_only
+        && !host.is_empty()
+        && origin.eq_ignore_ascii_case(&format!("http://{host}"));
+    if listed || same_origin {
+        None
+    } else {
+        deny("Origin not allowed")
+    }
+}
+
 /// 认证校验：`Some` 短路 401/403，`None` 放行。
 /// `dev_mode` / `skip_paths` 命中 → 放行（调用方据此决定是否也跳过限流）。
 pub fn auth_error(req: &HttpRequest, cfg: &AuthConfig) -> Option<HttpResponse> {

@@ -325,6 +325,69 @@ impl OverGraphStore {
         ))
     }
 
+    /// 分页列出没有 `dense_vector` 的节点（一页可能返回空列表但仍有 `next_cursor`）。
+    pub fn nodes_missing_dense_page(
+        &self,
+        label: NodeLabel,
+        page_limit: usize,
+        after: Option<u64>,
+    ) -> Result<NodePage, StoreError> {
+        let page = self
+            .db()?
+            .get_nodes_by_labels_paged(
+                label.as_str(),
+                &PageRequest {
+                    limit: Some(page_limit.max(1)),
+                    after,
+                },
+            )
+            .map_err(to_store_error)?;
+        Ok((
+            page.items
+                .into_iter()
+                .filter(|n| n.dense_vector.is_none())
+                .map(|n| (n.key.clone(), props_from_overgraph(&n.props)))
+                .collect(),
+            page.next_cursor,
+        ))
+    }
+
+    /// 给无向量节点补 `dense_vector`，其余字段原样保留。
+    ///
+    /// 节点不存在、已有向量，或文本属性 `prop` 不再等于 `expected` → `Ok(false)`，不写。
+    /// 读与写之间的互斥由调用方的写门保证。
+    pub fn fill_missing_dense(
+        &self,
+        label: NodeLabel,
+        key: &str,
+        prop: &str,
+        expected: &str,
+        dense: &[f32],
+    ) -> Result<bool, StoreError> {
+        validate_dense_vector(dense).map_err(|e| StoreError::Other(e.to_string()))?;
+        let db = self.db()?;
+        let Some(node) = db
+            .get_node_by_key(label.as_str(), key)
+            .map_err(to_store_error)?
+        else {
+            return Ok(false);
+        };
+        let unchanged =
+            matches!(node.props.get(prop), Some(overgraph::PropValue::String(s)) if s == expected);
+        if node.dense_vector.is_some() || !unchanged {
+            return Ok(false);
+        }
+        let opts = overgraph::UpsertNodeOptions {
+            props: node.props,
+            weight: node.weight,
+            dense_vector: Some(dense.to_vec()),
+            sparse_vector: node.sparse_vector,
+        };
+        db.upsert_node(node.labels, key, opts)
+            .map_err(to_store_error)?;
+        Ok(true)
+    }
+
     /// 读单节点（`Query::GetNode` 的无锁 `&self` helper；R9-6 修正 1）。
     ///
     /// 返回 `(key, props)`（`key` 取引擎记录）；不存在 → `Ok(None)`；已关闭/读错 → `Err`。

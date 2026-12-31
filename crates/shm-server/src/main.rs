@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,9 +15,10 @@ use shm_http::{
     AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, EvidenceFile,
     FactExtractor, FactQueue, FactQueueConfig, FactQueueHandle, FactSink, FileDreamCandidateStore,
     HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend, OverGraphStoreBackend,
-    OverGraphWriterBackend, WriterOptions, build_bm25_index_for_config,
+    OverGraphWriterBackend, VectorBackfill, WriterOptions, build_bm25_index_for_config,
     build_entity_index_for_config,
 };
+use shm_server::backfill::{self, spawn_backfill};
 use shm_server::config::{
     Config, bm25_config_from, ef_search_config_from, entity_config_from, flush_config_from,
     llm_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
@@ -192,6 +194,15 @@ fn run() -> Result<(), String> {
         eprintln!("shm-server llm: fact queue disabled (llm.enabled=false)");
         None
     };
+    // 初值 true：启动后先扫一遍，补上历史遗留的无向量记忆。
+    let vector_pending = Arc::new(AtomicBool::new(true));
+    let backfill_job = VectorBackfill {
+        store: store.clone(),
+        embed: Arc::new(embed.clone()),
+        write_gate: Some(Arc::clone(&write_gate)),
+        pending: Arc::clone(&vector_pending),
+        on_write: Some(Arc::clone(&on_write)),
+    };
     let writer = OverGraphWriterBackend::with_options(
         store,
         WriterOptions {
@@ -203,6 +214,7 @@ fn run() -> Result<(), String> {
             entities: entity_index.clone(),
             fact_queue: fact_queue.clone(),
             dream_apply_enabled: scheduler::dream_apply_enabled_from(&config),
+            vector_pending: Some(vector_pending),
             ..WriterOptions::default()
         },
     );
@@ -290,6 +302,7 @@ fn run() -> Result<(), String> {
         Arc::clone(&now_fn),
         Some(write_gate),
     );
+    let backfill_handle = spawn_backfill(backfill_job, backfill::INTERVAL, backfill::MAX_INTERVAL);
     let scheduler_handle = spawn_scheduler(
         shared.clone(),
         dream_cfg,
@@ -306,6 +319,10 @@ fn run() -> Result<(), String> {
     // 等 env 覆盖后统一经 `api()` 校验：1..=64 越界回退 4；request_queue 0=auto）。
     http_cfg.workers = api.workers;
     http_cfg.request_queue = api.request_queue;
+    http_cfg.origin = shm_http::OriginPolicy {
+        loopback_only: shm_http::middleware::is_loopback_host(&api.host),
+        allowed: api.cors_origins,
+    };
     let ctx = shm_server::http::build_context_with_sidecars(
         &http_cfg,
         Box::new(store_backend),
@@ -328,6 +345,8 @@ fn run() -> Result<(), String> {
     if let Some(handle) = &fact_queue {
         handle.shutdown();
     }
+    // 补录线程持 store 克隆，也必须先于 close 退出。
+    backfill_handle.stop_and_join();
     shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
         // R9-6：store 为 `Arc<OverGraphStore>`；全部后台线程与 `AppContext` 已 drop，
         // Arc 唯一引用 → `get_mut` 取原实例承担 `flush()/close()`（不靠克隆句柄 close，

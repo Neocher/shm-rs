@@ -176,6 +176,50 @@ fn parse_write_input(body: &Value, now: f64) -> Option<WriteInput> {
     })
 }
 
+/// 拒绝疑似凭证内容时的 `error` 文案（与 `shm-engine::response` 一致）。
+const CREDENTIAL_REJECTED: &str = "Content rejected: credential-like pattern detected";
+
+/// 任一字段含疑似凭证 → `true`，日志只记规则名、不记内容。
+fn has_credentials<'a>(fields: impl IntoIterator<Item = &'a str>) -> bool {
+    for field in fields {
+        let rules = shm_engine::scan_credentials(field);
+        if !rules.is_empty() {
+            eprintln!(
+                "write rejected: credential-like content ({})",
+                rules.join(",")
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// 写入统一入口：先扫凭证再进管线。命中 → `RejectedCredential`，不落库、不送 embed/LLM。
+fn run_write(ctx: &crate::AppContext, input: &WriteInput) -> WriteResult {
+    let fields = [
+        Some(input.content.as_str()),
+        Some(input.source.as_str()),
+        input.namespace.as_deref(),
+        input.metadata.as_deref(),
+    ];
+    if has_credentials(fields.into_iter().flatten()) {
+        return WriteResult {
+            outcome: PipelineOutcome::RejectedCredential,
+            episode_id: String::new(),
+            tau_initial: 0.0,
+        };
+    }
+    ctx.writer.run_pipeline(input)
+}
+
+/// 响应里回显的字段；被拒的内容不回显，免得密钥再进调用方日志。
+fn echo(outcome: &PipelineOutcome, s: &str) -> String {
+    match outcome {
+        PipelineOutcome::RejectedCredential => String::new(),
+        _ => truncate(s, 200),
+    }
+}
+
 /// 截断到 `n` 字符（Python 端 content 截断 200 的占位复刻）。
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
@@ -189,7 +233,7 @@ fn write_status_error(outcome: &PipelineOutcome) -> (WriteStatus, Option<String>
         PipelineOutcome::RpeFiltered => (WriteStatus::RpeFiltered, None),
         PipelineOutcome::RejectedCredential => (
             WriteStatus::RejectedCredential,
-            Some("Content rejected: credential-like pattern detected".to_string()),
+            Some(CREDENTIAL_REJECTED.to_string()),
         ),
         _ => (WriteStatus::Error, None),
     }
@@ -217,11 +261,14 @@ fn write_response(result: &WriteResult, input: &WriteInput) -> WriteResponse {
     let (status, error) = write_status_error(&result.outcome);
     WriteResponse {
         episode_id: result.episode_id.clone(),
-        content: truncate(&input.content, 200),
+        content: echo(&result.outcome, &input.content),
         tau_initial: result.tau_initial,
         tau_decay_seconds: default_tau_decay_seconds(),
         created_at: input.created_at,
-        source: input.source.clone(),
+        source: match result.outcome {
+            PipelineOutcome::RejectedCredential => String::new(),
+            _ => input.source.clone(),
+        },
         status,
         error,
     }
@@ -245,7 +292,7 @@ pub fn write_episodes(req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespons
         Some(i) => i,
         None => return unprocessable("content field required"),
     };
-    let result = ctx.writer.run_pipeline(&input);
+    let result = run_write(ctx, &input);
     write_outcome(&result, &input)
 }
 
@@ -259,7 +306,7 @@ pub fn write_sensory(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
         Some(i) => i,
         None => return unprocessable("content field required"),
     };
-    let result = ctx.writer.run_pipeline(&input);
+    let result = run_write(ctx, &input);
     if let Some(resp) = blocked_or_unavailable(&result.outcome) {
         return resp;
     }
@@ -267,8 +314,8 @@ pub fn write_sensory(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
     let body = format!(
         "{{\"episode_id\":\"{}\",\"content\":\"{}\",\"source\":\"{}\",\"status\":\"{}\",\"error\":{}}}",
         json_escape(&result.episode_id),
-        json_escape(&truncate(&input.content, 200)),
-        json_escape(&input.source),
+        json_escape(&echo(&result.outcome, &input.content)),
+        json_escape(&echo(&result.outcome, &input.source)),
         status.as_str(),
         error
             .as_ref()
@@ -317,7 +364,7 @@ pub fn write_batch(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
                 continue;
             }
         };
-        let result = ctx.writer.run_pipeline(&input);
+        let result = run_write(ctx, &input);
         match &result.outcome {
             PipelineOutcome::BlockedByDefense { reason } => {
                 errors.push(batch_error(
@@ -799,24 +846,34 @@ pub fn batch_relations(req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespon
             edge_type,
         });
     }
+    let sent = items.len();
+    items.retain(|r| !has_credentials([r.subject.as_str(), &r.relation, &r.object]));
+    let rejected = sent - items.len();
     match ctx.writer.write_relations(&items) {
         RelationsOutcome::Applied {
             total,
             created,
             existing,
             errors,
-            error_details,
-        } => HttpResponse::json(
-            200,
-            format!(
-                "{{\"total\":{},\"created\":{},\"existing\":{},\"errors\":{},\"error_details\":{}}}",
-                total,
-                created,
-                existing,
-                errors,
-                json_string_array(&error_details)
-            ),
-        ),
+            mut error_details,
+        } => {
+            // 被拒的三元组计入 errors，其余照常写入。
+            if rejected > 0 {
+                error_details.insert(0, CREDENTIAL_REJECTED.to_string());
+                error_details.truncate(3);
+            }
+            HttpResponse::json(
+                200,
+                format!(
+                    "{{\"total\":{},\"created\":{},\"existing\":{},\"errors\":{},\"error_details\":{}}}",
+                    total + rejected,
+                    created,
+                    existing,
+                    errors + rejected,
+                    json_string_array(&error_details)
+                ),
+            )
+        }
         RelationsOutcome::Unavailable { message } => unavailable(&message),
     }
 }
@@ -1027,6 +1084,27 @@ pub fn write_multimodal(req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespo
     // 裁定 6：declared 缺省 direct；agent + direct → inferred（复用 -14 的 resolve_source_type）。
     let source_type = resolve_source_type(declared_source_type(&body), &source);
 
+    // 先扫凭证再落媒体文件，被拒的请求不留任何文件。
+    let metadata = body
+        .get("metadata")
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string());
+    let namespace = body.get("namespace").and_then(|v| v.as_str());
+    let fields = [
+        Some(raw_text),
+        Some(source.as_str()),
+        namespace,
+        metadata.as_deref(),
+    ];
+    if has_credentials(fields.into_iter().flatten()) {
+        return HttpResponse::json(
+            200,
+            format!(
+                "{{\"episode_id\":\"\",\"visual_node_id\":null,\"text\":null,\"media_paths\":[],\"unembedded_paths\":[],\"transcription\":null,\"created_at\":{now},\"error\":\"{CREDENTIAL_REJECTED}\"}}"
+            ),
+        );
+    }
+
     let items = collect_media(&body);
     if !items.is_empty() && !ctx.writer.media_store_available() {
         return unavailable("media store not configured");
@@ -1058,19 +1136,13 @@ pub fn write_multimodal(req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespo
         text: merged_text.clone(),
         source,
         source_type,
-        namespace: body
-            .get("namespace")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        namespace: namespace.map(str::to_string),
         visibility: body
             .get("visibility")
             .and_then(|v| v.as_str())
             .unwrap_or("private")
             .to_string(),
-        metadata: body
-            .get("metadata")
-            .filter(|v| !v.is_null())
-            .map(|v| v.to_string()),
+        metadata,
         created_at: now,
     });
     if let Some(err) = &result.error {

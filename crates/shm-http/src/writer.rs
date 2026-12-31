@@ -9,15 +9,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shm_engine::{
     DefenseChecker, DefensePrecheckStep, DefenseVerdict, EntityCandidate, ExtractFactsStep,
-    NoopStep, PipelineError, PipelineOutcome, PipelineStep, RpeGateStep, SsmClassifier,
-    SsmGateStep, StepOutcome, TauConfig, TauRegisterStep, WriteContext, WritePipeline,
-    WriteRequest, WriteStepId, extract_entity_candidates,
+    NoopStep, PipelineOutcome, PipelineStep, RpeGateStep, SsmClassifier, SsmGateStep, TauConfig,
+    TauRegisterStep, WritePipeline, WriteRequest, WriteStepId, extract_entity_candidates,
 };
 use shm_model::Entity;
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
@@ -94,33 +93,6 @@ impl DefenseChecker for AllowAll {
     }
 }
 
-/// 包一层真实 `TauRegisterStep` 并把管线的 `tau_initial` 抄给 [`WriteResult`]。
-struct TauCaptureStep {
-    inner: TauRegisterStep,
-    out: Arc<Mutex<f64>>,
-}
-
-impl TauCaptureStep {
-    fn new(out: Arc<Mutex<f64>>) -> Self {
-        Self {
-            inner: TauRegisterStep::new(),
-            out,
-        }
-    }
-}
-
-impl PipelineStep for TauCaptureStep {
-    fn id(&self) -> WriteStepId {
-        self.inner.id()
-    }
-
-    fn run(&self, ctx: &mut WriteContext) -> Result<StepOutcome, PipelineError> {
-        let outcome = self.inner.run(ctx)?;
-        *self.out.lock().unwrap() = ctx.tau_initial;
-        Ok(outcome)
-    }
-}
-
 /// 每进程唯一 id 基（R8W-5）：`{:x}-{pid}`，`LazyLock` 进程内只算一次，
 /// 同进程多个 writer 实例共享同一 base（同进程内 id 序列仍确定）。
 static PROCESS_ID_BASE: LazyLock<String> = LazyLock::new(|| {
@@ -171,6 +143,8 @@ pub struct WriterOptions {
     pub fact_queue: Option<FactQueueHandle>,
     /// 是否允许 `apply_dream` 真执行（删除/合并不可逆；默认 `false`，只允许干跑）。
     pub dream_apply_enabled: bool,
+    /// 写出无向量节点后置位，通知 [`crate::VectorBackfill`] 补录（`None` → 不通知）。
+    pub vector_pending: Option<Arc<AtomicBool>>,
 }
 
 impl Default for WriterOptions {
@@ -189,6 +163,7 @@ impl Default for WriterOptions {
             entities: None,
             fact_queue: None,
             dream_apply_enabled: false,
+            vector_pending: None,
         }
     }
 }
@@ -197,7 +172,6 @@ impl Default for WriterOptions {
 pub struct OverGraphWriterBackend {
     store: Arc<OverGraphStore>,
     pipeline: WritePipeline,
-    tau_initial: Arc<Mutex<f64>>,
     seq: AtomicU64,
     media_dir: Option<PathBuf>,
     media_seq: AtomicU64,
@@ -214,6 +188,7 @@ pub struct OverGraphWriterBackend {
     fact_queue: Option<FactQueueHandle>,
     /// 是否允许 `apply_dream` 真执行。
     dream_apply_enabled: bool,
+    vector_pending: Option<Arc<AtomicBool>>,
     /// R9-9：按 source 的进程内窗口缓冲（`(created_at, episode_id)`，插入序 ≈ 升序；
     /// 每次判定前剪枝 `< now-3600` 并截到最新 20 条；D-window 漂移）。
     recent: Mutex<BTreeMap<String, Vec<(f64, String)>>>,
@@ -229,12 +204,11 @@ impl OverGraphWriterBackend {
 
     /// 按给定组件装配（测试注入 SSM 拒 / 防御 block 等）。
     pub fn with_options(store: OverGraphStore, opts: WriterOptions) -> Self {
-        let tau = Arc::new(Mutex::new(0.0));
         // 顺序 == 权威 PIPELINE_ORDER（TauRegister → SsmGate → RpeGate → DefensePrecheck →
         // OntologyValidate → WriteQueue → ConflictRevoke → ExtractFacts → Disambiguate →
         // VersionChain → AsyncEmbedding → HyperedgeCreate）。
         let steps: Vec<Box<dyn PipelineStep>> = vec![
-            Box::new(TauCaptureStep::new(Arc::clone(&tau))),
+            Box::new(TauRegisterStep::new()),
             Box::new(SsmGateStep::new(opts.classifier)),
             Box::new(RpeGateStep::with_enabled(opts.rpe_enabled)),
             Box::new(DefensePrecheckStep::new(opts.defense)),
@@ -252,7 +226,6 @@ impl OverGraphWriterBackend {
         Self {
             store: Arc::new(store),
             pipeline,
-            tau_initial: tau,
             seq: AtomicU64::new(0),
             media_dir: opts.media_dir,
             media_seq: AtomicU64::new(0),
@@ -266,6 +239,7 @@ impl OverGraphWriterBackend {
             entities: opts.entities,
             fact_queue: opts.fact_queue,
             dream_apply_enabled: opts.dream_apply_enabled,
+            vector_pending: opts.vector_pending,
             recent: Mutex::new(BTreeMap::new()),
             hedge_seq: AtomicU64::new(0),
         }
@@ -341,24 +315,37 @@ impl OverGraphWriterBackend {
 
     /// 内容 → 向量（未注入 embed 或任一 `EmbedError` → `None`，软降级写无向量节点）。
     fn embed_content(&self, content: &str) -> Option<Vec<f32>> {
-        self.embed.as_ref().and_then(|e| e.embed(content).ok())
+        self.embed.as_ref().and_then(|e| {
+            e.embed(content)
+                .map_err(|err| eprintln!("writer: embed failed: {err}"))
+                .ok()
+        })
     }
 
     /// `UpsertNode{EpisodeNode}`，带 dense 降级：`dense_vector: Some(v)` 被引擎拒（D8 非 dense 库）
     /// → retry 一次 `None` 落库；`None` 也 Err 才冒泡（P1）。
+    ///
+    /// 最终没带向量落库 → 置 `vector_pending`（在落库之后，补录扫描才看得到它）。
     fn upsert_episode_node(
-        store: &OverGraphStore,
+        &self,
         key: String,
         props: Props,
         dense: Option<Vec<f32>>,
     ) -> Result<(), StoreError> {
-        let had_dense = dense.is_some();
-        let first = store.upsert_node(NodeLabel::EpisodeNode, &key, &props, dense.as_deref());
-        match first {
-            Ok(()) => Ok(()),
-            Err(_) if had_dense => store.upsert_node(NodeLabel::EpisodeNode, &key, &props, None),
-            Err(e) => Err(e),
+        let upsert = |dense: Option<&[f32]>| {
+            self.store
+                .upsert_node(NodeLabel::EpisodeNode, &key, &props, dense)
+        };
+        if let Some(v) = &dense
+            && upsert(Some(v)).is_ok()
+        {
+            return Ok(());
         }
+        upsert(None)?;
+        if let Some(flag) = &self.vector_pending {
+            flag.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// `Created` 落库：`UpsertNode{EpisodeNode}`（props 含 namespace/visibility/
@@ -405,7 +392,7 @@ impl OverGraphWriterBackend {
         let dense = self.embed_content(&input.content);
         {
             let _guard = self.lock_write();
-            Self::upsert_episode_node(&self.store, episode_id.to_string(), props, dense)?;
+            self.upsert_episode_node(episode_id.to_string(), props, dense)?;
             self.bm25_add(episode_id, &input.content);
             // R9-9：写门内、EpisodeNode upsert 之后：实体（EntityNode+MENTIONS）→ 超边窗口
             // 判定（HyperedgeNode+HYPEREDGE_MEMBER）。fail-open（失败只 eprintln，不改 outcome）。
@@ -1031,11 +1018,10 @@ impl WriterBackend for OverGraphWriterBackend {
             source: input.source.clone(),
             force_promote: input.force_promote,
         };
-        let (mut outcome, entities) = match self.pipeline.run_ctx(&req) {
-            Ok((o, ctx)) => (o, ctx.entities),
-            Err(e) => (PipelineOutcome::Error(e.to_string()), Vec::new()),
+        let (mut outcome, tau_initial, entities) = match self.pipeline.run_ctx(&req) {
+            Ok((o, ctx)) => (o, ctx.tau_initial, ctx.entities),
+            Err(e) => (PipelineOutcome::Error(e.to_string()), 0.0, Vec::new()),
         };
-        let tau_initial = *self.tau_initial.lock().unwrap();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let episode_id = format!("ep:{}:{}:{}", input.source, self.id_base, seq);
         if outcome == PipelineOutcome::Created
@@ -1119,7 +1105,7 @@ impl WriterBackend for OverGraphWriterBackend {
 
         {
             let _guard = self.lock_write();
-            if let Err(e) = Self::upsert_episode_node(&self.store, new_id.clone(), props, dense) {
+            if let Err(e) = self.upsert_episode_node(new_id.clone(), props, dense) {
                 return PromoteOutcome::Unavailable {
                     message: e.to_string(),
                 };
@@ -1223,9 +1209,7 @@ impl WriterBackend for OverGraphWriterBackend {
         props.insert("archived".to_string(), PropValue::Str("false".to_string()));
         {
             let _guard = self.lock_write();
-            if let Err(e) =
-                Self::upsert_episode_node(&self.store, episode_id.to_string(), props, Some(dense))
-            {
+            if let Err(e) = self.upsert_episode_node(episode_id.to_string(), props, Some(dense)) {
                 return RestoreOutcome::Unavailable {
                     message: e.to_string(),
                 };

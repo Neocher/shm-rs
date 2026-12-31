@@ -52,7 +52,10 @@ fn parses_full_defaults_yaml_244_lines() {
     assert_eq!(api.host, "127.0.0.1");
     assert_eq!(api.port, 8000);
     assert_eq!(api.log_level, "INFO");
-    assert_eq!(api.cors_origins, vec!["*".to_string()]);
+    assert_eq!(
+        api.cors_origins,
+        vec!["http://127.0.0.1:8000", "http://localhost:8000"]
+    );
     // R9-6 P2：api.workers 默认 4；request_queue 默认 0（auto）。
     assert_eq!(api.workers, 4);
     assert_eq!(api.request_queue, 0);

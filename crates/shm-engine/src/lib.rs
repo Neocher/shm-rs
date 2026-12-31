@@ -5,6 +5,7 @@
 //! 步骤算法（SSM/RPE/defense/ontology/抽取/消歧/版本链/embedding/超边）留 M3 后续子任务。
 
 pub mod conflict;
+pub mod credential;
 pub mod defense;
 pub mod dream;
 pub mod dream_steps;
@@ -21,6 +22,7 @@ pub use conflict::{
     ConflictOutcome, ConflictRevokeStep, Record, Strategy, check, resolve_additive, resolve_lww,
     resolve_merge,
 };
+pub use credential::scan_credentials;
 pub use defense::{DefenseBlock, DefenseChecker, DefensePrecheckStep, DefenseVerdict};
 pub use dream::{
     DREAM_ORDER, DreamSchedulerConfig, DreamStep, SchedulerState, TriggerMode, check_and_trigger,

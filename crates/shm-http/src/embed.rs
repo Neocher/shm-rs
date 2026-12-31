@@ -20,6 +20,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// sidecar 单条文本上限（字符；`scripts/shm_embed.py::DEFAULT_MAX_TEXT_CHARS`）。
+pub const MAX_TEXT_CHARS: usize = 8192;
+
 /// sidecar 默认 endpoint（`scripts/shm_embed.py` 监听地址）。
 pub const DEFAULT_EMBED_ENDPOINT: &str = "127.0.0.1:18091";
 /// `bge-m3` 向量维度（与冻结 `Query::VectorSearch` / `FlatVectorIndex` 对齐）。
@@ -246,7 +249,9 @@ impl HttpEmbed {
 
 impl Embed for HttpEmbed {
     fn embed(&self, key: &str) -> Result<Vec<f32>, EmbedError> {
-        let mut out = self.embed_batch(&[key.to_string()])?;
+        // 超长文本只用开头部分算向量，否则 sidecar 返回 413，整条记忆就没有向量。
+        let text: String = key.chars().take(MAX_TEXT_CHARS).collect();
+        let mut out = self.embed_batch(&[text])?;
         out.pop()
             .ok_or_else(|| EmbedError::InvalidResponse("empty vectors for single text".to_string()))
     }

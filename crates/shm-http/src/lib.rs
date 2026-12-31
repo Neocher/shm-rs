@@ -24,6 +24,7 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod backfill;
 pub mod bm25;
 pub mod dream_candidate;
 pub mod dream_persist;
@@ -85,12 +86,14 @@ pub use vector_search::{
     load_fixed_embedder, load_flat_index,
 };
 
+pub use backfill::{BackfillReport, VectorBackfill};
 pub use memory_reads::{
     conceptual_analyze, conceptual_concepts, evidence_stats, index_rebuild, procedural_patterns,
     session_memories,
 };
 pub use middleware::{
-    AuthConfig, BodySizeLimit, Clock, FixedClock, RateLimitConfig, RateLimiter, TokenInfo,
+    AuthConfig, BodySizeLimit, Clock, FixedClock, OriginPolicy, RateLimitConfig, RateLimiter,
+    TokenInfo,
 };
 pub use ontology::{AttributeDef, EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, OntologyRegistry};
 pub use request::HttpRequest;
@@ -1317,6 +1320,8 @@ pub struct HttpConfig {
     pub workers: usize,
     /// R9-6 P2：有界连接队列容量（`0` = auto `workers * 256`；正数 = 固定容量）。
     pub request_queue: usize,
+    /// 浏览器跨站请求防护（始终生效，与 `dev_mode` 无关）。
+    pub origin: OriginPolicy,
 }
 
 impl Default for HttpConfig {
@@ -1340,17 +1345,22 @@ impl Default for HttpConfig {
             body_size: BodySizeLimit::default(),
             workers: DEFAULT_HTTP_WORKERS,
             request_queue: 0,
+            origin: OriginPolicy::default(),
         }
     }
 }
 
-/// 纯函数入口：BodySize → Auth → RateLimit → Router。
+/// 纯函数入口：BodySize → Origin → Auth → RateLimit → Router。
 pub fn handle(req: HttpRequest, cfg: &HttpConfig, ctx: &AppContext) -> HttpResponse {
     // 1. BodySize（始终执行；413 先于 401）
     if let Some(resp) = middleware::body_size_error(&req, &cfg.body_size) {
         return resp;
     }
-    // 2. Auth + RateLimit（dev_mode / skip_paths → 跳过两者；401 先于 429）
+    // 2. Origin/Host（dev_mode 与 skip_paths 都不豁免）
+    if let Some(resp) = middleware::origin_error(&req, &cfg.origin) {
+        return resp;
+    }
+    // 3. Auth + RateLimit（dev_mode / skip_paths → 跳过两者；401 先于 429）
     if !middleware::skip_auth(&req, &cfg.auth) {
         if let Some(resp) = middleware::auth_error(&req, &cfg.auth) {
             return resp;
@@ -1359,7 +1369,7 @@ pub fn handle(req: HttpRequest, cfg: &HttpConfig, ctx: &AppContext) -> HttpRespo
             return resp;
         }
     }
-    // 3. Router
+    // 4. Router
     router::dispatch(&req, ctx)
 }
 
