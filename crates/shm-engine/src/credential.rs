@@ -3,6 +3,7 @@
 //! 与 Python 有意不同：
 //! - 多识别 `sk-proj-…` / `sk-ant-…`、`github_pat_…`、`ASIA…`、`AIza…`，以及 JSON 形式的
 //!   `"api_key":"…"`；
+//! - 多识别 `APP_SECRET：…`、`password=…`、`token: …`、`密码是 …` 这类赋值；
 //! - 除私钥头外都要求值里含数字：`api_key=YOUR_API_KEY_PLACEHOLDER` 之类的占位符、变量名不拦。
 
 /// 规则名 + 「从位置 `i` 起是否命中」。
@@ -11,8 +12,9 @@ type Rule = (&'static str, fn(&[u8], usize) -> bool);
 /// 返回命中的规则名（去重，按固定顺序）；空 = 未发现。只返回规则名，不返回原文，可以进日志。
 pub fn scan_credentials(text: &str) -> Vec<&'static str> {
     let b = text.as_bytes();
-    let rules: [Rule; 8] = [
+    let rules: [Rule; 9] = [
         ("api_key", key_assignment),
+        ("secret_assignment", secret_assignment),
         ("sk_token", sk_token),
         ("bearer_token", bearer),
         ("private_key", private_key),
@@ -85,6 +87,53 @@ fn key_assignment(b: &[u8], i: usize) -> bool {
     }
     let value = run(b, skip_quote(b, skip_ws(b, j + 1)), word_dash);
     value.len() >= 16 && has_digit(value)
+}
+
+/// 赋值号：`:` `=` `：` `＝` `是` `为`；返回其后的位置。
+fn skip_assign(b: &[u8], i: usize) -> Option<usize> {
+    [":", "=", "：", "＝", "是", "为"]
+        .iter()
+        .find(|s| b[i.min(b.len())..].starts_with(s.as_bytes()))
+        .map(|s| i + s.len())
+}
+
+/// `APP_SECRET：…` / `password=…` / `token: …` / `密码是 …`。
+///
+/// 值须同时含字母和数字：`max_token=4096`、`password=os.environ[…]` 之类不拦。
+/// 口令可短（≥8 位）且可带符号；secret / token 要求 ≥16 位。
+fn secret_assignment(b: &[u8], i: usize) -> bool {
+    const NAMES: [(&str, bool); 8] = [
+        ("password", true),
+        ("passwd", true),
+        ("密码", true),
+        ("口令", true),
+        ("secret", false),
+        ("token", false),
+        ("密钥", false),
+        ("凭证", false),
+    ];
+    let Some((name, is_password)) = NAMES.iter().find(|(n, _)| starts_ci(b, i, n.as_bytes()))
+    else {
+        return false;
+    };
+    let Some(j) = skip_assign(b, skip_ws(b, skip_quote(b, i + name.len()))) else {
+        return false;
+    };
+    let j = skip_quote(b, skip_ws(b, j));
+    let (value, min) = if *is_password {
+        // `~/x`、`/etc/x`、`$VAR` 是引用位置，不是口令本身。
+        if matches!(b.get(j), Some(b'~' | b'/' | b'$' | b'.')) {
+            return false;
+        }
+        (run(b, j, password_char), 8)
+    } else {
+        (run(b, j, word_dash), 16)
+    };
+    value.len() >= min && has_digit(value) && value.iter().any(u8::is_ascii_alphabetic)
+}
+
+fn password_char(c: u8) -> bool {
+    c.is_ascii_graphic() && !b"\"'`,;()[]{}<>\\".contains(&c)
 }
 
 /// `sk-…`：够长、含数字，且像随机串（大小写混用，或有 ≥16 位不间断的字母数字）。
@@ -184,6 +233,17 @@ mod tests {
                 "api_key",
                 format!("{{\\\"api-key\\\":\\\"{}\\\"}}", body(16)),
             ),
+            (
+                "secret_assignment",
+                format!("FEISHU_APP_ID / FEISHU_APP_SECRET：cli_{}/x", body(16)),
+            ),
+            (
+                "secret_assignment",
+                format!("{{\"app_secret\": \"{}\"}}", body(32)),
+            ),
+            ("secret_assignment", format!("password={}", body(8))),
+            ("secret_assignment", format!("登录密码是 {}!@", body(8))),
+            ("secret_assignment", format!("x.md?token={}", body(24))),
             ("sk_token", format!("密钥sk-{}", body(20))),
             ("sk_token", format!("sk-proj-{}", body(40))),
             ("sk_token", format!("sk-or-v1-{}", body(40).to_lowercase())),
@@ -217,6 +277,12 @@ mod tests {
             "sk-xxxxxxxxxxxxxxxxxxxxxxxx",
             "sk-learn-based-pipeline-v2-final",
             "task-20261228a1b2c3d4e5f6a7b8",
+            "max_token=4096, token: 20261231160000000",
+            "password=os.environ['DB_PASSWORD_1']",
+            "password: ~/.config/app1/secret2.txt",
+            "APP_SECRET=${FEISHU_APP_SECRET_V2_FROM_ENV}",
+            "密码：见 vault2024 里的条目",
+            "密钥是放在 .env 里的，凭证为空时返回 503",
             "Bearer token 要放在 Authorization 头里",
             "Bearer SHM_AUTH_TOKENS_PLACEHOLDER",
             "-----BEGIN PUBLIC KEY-----",
@@ -231,10 +297,10 @@ mod tests {
     #[test]
     fn never_panics_on_truncated_input() {
         let text = format!(
-            "api_key=\"{}\" sk- bearer -----BEGIN RSA PRIVATE KEY----- ghp_ xoxb- AKIA AIza github_pat_",
+            "api_key=\"{0}\" 密码是 {0} app_secret：{0} token= sk- bearer -----BEGIN RSA PRIVATE KEY----- ghp_ xoxb- AKIA AIza github_pat_",
             body(16)
         );
-        for i in 0..=text.len() {
+        for i in (0..=text.len()).filter(|i| text.is_char_boundary(*i)) {
             scan_credentials(&text[..i]);
             scan_credentials(&text[i..]);
         }
