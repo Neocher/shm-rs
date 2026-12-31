@@ -4,6 +4,7 @@
 //! - 多识别 `sk-proj-…` / `sk-ant-…`、`github_pat_…`、`ASIA…`、`AIza…`，以及 JSON 形式的
 //!   `"api_key":"…"`；
 //! - 多识别 `APP_SECRET：…`、`password=…`、`token: …`、`密码是 …` 这类赋值；
+//! - 多识别单独的 `key: …`（如 `exa key:…`）；
 //! - 除私钥头外都要求值里含数字：`api_key=YOUR_API_KEY_PLACEHOLDER` 之类的占位符、变量名不拦。
 
 /// 规则名 + 「从位置 `i` 起是否命中」。
@@ -12,9 +13,10 @@ type Rule = (&'static str, fn(&[u8], usize) -> bool);
 /// 返回命中的规则名（去重，按固定顺序）；空 = 未发现。只返回规则名，不返回原文，可以进日志。
 pub fn scan_credentials(text: &str) -> Vec<&'static str> {
     let b = text.as_bytes();
-    let rules: [Rule; 9] = [
+    let rules: [Rule; 10] = [
         ("api_key", key_assignment),
         ("secret_assignment", secret_assignment),
+        ("named_key", named_key),
         ("sk_token", sk_token),
         ("bearer_token", bearer),
         ("private_key", private_key),
@@ -132,6 +134,21 @@ fn secret_assignment(b: &[u8], i: usize) -> bool {
     value.len() >= min && has_digit(value) && value.iter().any(u8::is_ascii_alphabetic)
 }
 
+/// 单独的 `key: …`（`exa key:…`）。「key」也常指缓存键、字段名，所以值要 ≥20 位且像随机串
+/// （含字母和至少 4 个数字）。
+fn named_key(b: &[u8], i: usize) -> bool {
+    if !starts_ci(b, i, b"key") || (i > 0 && word_dash(b[i - 1])) {
+        return false;
+    }
+    let Some(j) = skip_assign(b, skip_ws(b, skip_quote(b, i + 3))) else {
+        return false;
+    };
+    let value = run(b, skip_quote(b, skip_ws(b, j)), word_dash);
+    value.len() >= 20
+        && value.iter().filter(|c| c.is_ascii_digit()).count() >= 4
+        && value.iter().any(u8::is_ascii_alphabetic)
+}
+
 fn password_char(c: u8) -> bool {
     c.is_ascii_graphic() && !b"\"'`,;()[]{}<>\\".contains(&c)
 }
@@ -244,6 +261,8 @@ mod tests {
             ("secret_assignment", format!("password={}", body(8))),
             ("secret_assignment", format!("登录密码是 {}!@", body(8))),
             ("secret_assignment", format!("x.md?token={}", body(24))),
+            ("named_key", format!("exa       key:{0}-a1b2-{0}", body(8))),
+            ("named_key", format!("搜索 Key 是 {}", body(24))),
             ("sk_token", format!("密钥sk-{}", body(20))),
             ("sk_token", format!("sk-proj-{}", body(40))),
             ("sk_token", format!("sk-or-v1-{}", body(40).to_lowercase())),
@@ -277,6 +296,8 @@ mod tests {
             "sk-xxxxxxxxxxxxxxxxxxxxxxxx",
             "sk-learn-based-pipeline-v2-final",
             "task-20261228a1b2c3d4e5f6a7b8",
+            "cache key: shm-memory-retrieve-v2",
+            "key: value, primary key = 20261231160000000000",
             "max_token=4096, token: 20261231160000000",
             "password=os.environ['DB_PASSWORD_1']",
             "password: ~/.config/app1/secret2.txt",
