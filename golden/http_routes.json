@@ -325,6 +325,11 @@
     "summary": "Layer1 → Layer2 提升"
   },
   {
+    "method": "POST",
+    "path": "/memories/supersede",
+    "summary": "标记旧记忆已被新记忆取代（Rust 新增）"
+  },
+  {
     "method": "GET",
     "path": "/api/health",
     "summary": "轻量探活（免认证）"

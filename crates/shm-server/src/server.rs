@@ -1,7 +1,7 @@
 //! 最小监听闭环：`std::net::TcpListener`（零 HTTP-server 依赖）。
 //!
 //! R3-12：连入连接走 `parse_request → shm_http::handle → write_response`（中间件链复用
-//! `shm_http::handle`：BodySize → Auth → RateLimit → 67 路由表）；解析错误回 400/413/501 后关连接。
+//! `shm_http::handle`：BodySize → Auth → RateLimit → 68 路由表）；解析错误回 400/413/501 后关连接。
 //! 响应恒 `Connection: close`。`/health` 真实内容与 flush DB 归 13。
 //!
 //! R9-6（TASK-20261229-13）：并发化——accept 线程（阻塞 `libc::poll` + 200ms 超时 + shutdown 双检，

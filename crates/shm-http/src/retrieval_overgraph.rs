@@ -489,14 +489,36 @@ fn vector_result(hits: Vec<Candidate>) -> VectorResult {
 
 impl RetrievalBackend for OverGraphRetrievalBackend {
     fn retrieve(&self, req: &RetrieveRequest) -> RetrieveResult {
+        // 多取一倍：过时条目让位后仍能凑满 `top_k`。
+        let wider = RetrieveRequest {
+            top_k: req.top_k.saturating_mul(2),
+            ..req.clone()
+        };
         let source = ScopedSource {
             inner: &self.source,
             scope: req.scope(),
             // rerank 看头部 RERANK_INPUT_K 条，至少凑满它。
-            want: req.top_k.max(RERANK_INPUT_K),
+            want: wider.top_k.max(RERANK_INPUT_K),
             degraded: AtomicBool::new(false),
         };
-        self.fusion.retrieve_from(req, &source)
+        let mut result = self.fusion.retrieve_from(&wider, &source);
+        match crate::supersede::newest_first(
+            &self.source.store,
+            &source.scope,
+            req.top_k,
+            &result.results,
+        ) {
+            Ok((results, outdated)) => {
+                result.results = results;
+                result.outdated = outdated;
+            }
+            Err(e) => {
+                eprintln!("retrieve: supersession lookup failed: {e}");
+                result.results.truncate(req.top_k);
+                result.degraded = true;
+            }
+        }
+        result
     }
 
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError> {

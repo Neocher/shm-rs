@@ -29,7 +29,7 @@ use crate::sidecar::audit::AuditBackend;
 use crate::{
     DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
     MultimodalInput, MultimodalResult, PromoteOutcome, RelationItem, RelationsOutcome,
-    RestoreOutcome, WriteInput, WriteResult, WriterBackend,
+    RestoreOutcome, SupersedeOutcome, WriteInput, WriteResult, WriterBackend, supersede,
 };
 
 /// `error_details` 上限（对齐 Python：最多 3 条）。
@@ -630,6 +630,13 @@ impl OverGraphWriterBackend {
         if !Self::same_scope(target, source) {
             return None;
         }
+        // 过时记忆不与现行记忆混在一起；删掉取代过别人的 source 会让旧记忆失去指向。
+        if supersede::superseded_by(target).is_some()
+            || supersede::superseded_by(source).is_some()
+            || !supersede::supersedes(source).is_empty()
+        {
+            return None;
+        }
         let t = Self::episode_content(target);
         let s = Self::episode_content(source);
         if !t.is_empty() && t.contains(&s) {
@@ -637,6 +644,87 @@ impl OverGraphWriterBackend {
         }
         let merged = format!("{t} | merged: {s}");
         (merged.chars().count() <= MERGE_CONTENT_MAX).then_some(merged)
+    }
+
+    /// 标记 / 撤销取代关系（调用方已持写门）。只改标记属性，内容和向量不动。
+    fn supersede_locked(
+        &self,
+        old: &str,
+        new: Option<&str>,
+        now: f64,
+    ) -> Result<SupersedeOutcome, StoreError> {
+        let not_found = |id: &str| Ok(SupersedeOutcome::NotFound { id: id.to_string() });
+        let refused = |reason: String| Ok(SupersedeOutcome::Refused { reason });
+        let patch = |id: &str, changes: &[(&str, PropValue)]| {
+            let changes = changes
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+            self.store
+                .patch_node_props(NodeLabel::EpisodeNode, id, &changes)
+        };
+        let Some(old_props) = self.read_episode_props(old)? else {
+            return not_found(old);
+        };
+        // 指向已删除的记忆 → 视同没有标记。
+        let current = match supersede::superseded_by(&old_props) {
+            Some(id) => self.read_episode_props(id)?.map(|p| (id, p)),
+            None => None,
+        };
+
+        let Some(new) = new else {
+            if let Some((id, props)) = current {
+                let mut ids = supersede::supersedes(&props);
+                ids.retain(|i| i != old);
+                patch(
+                    id,
+                    &[(supersede::SUPERSEDES, supersede::supersedes_prop(&ids))],
+                )?;
+            }
+            patch(
+                old,
+                &[
+                    (supersede::SUPERSEDED_BY, PropValue::Null),
+                    (supersede::SUPERSEDED_AT, PropValue::Null),
+                ],
+            )?;
+            return Ok(SupersedeOutcome::Done);
+        };
+
+        if old == new {
+            return refused("a memory cannot supersede itself".to_string());
+        }
+        let Some(new_props) = self.read_episode_props(new)? else {
+            return not_found(new);
+        };
+        if !Self::same_scope(&old_props, &new_props) {
+            return refused("memories differ in namespace or visibility".to_string());
+        }
+        match current {
+            Some((id, _)) if id == new => return Ok(SupersedeOutcome::Done),
+            Some((id, _)) => return refused(format!("already superseded by {id}")),
+            None => {}
+        }
+        if supersede::chain(&self.store, new, &new_props, |_| true)?
+            .iter()
+            .any(|id| id == old)
+        {
+            return refused(format!("{new} is already superseded by {old}"));
+        }
+        let mut ids = supersede::supersedes(&new_props);
+        ids.push(old.to_string());
+        patch(
+            new,
+            &[(supersede::SUPERSEDES, supersede::supersedes_prop(&ids))],
+        )?;
+        patch(
+            old,
+            &[
+                (supersede::SUPERSEDED_BY, PropValue::Str(new.to_string())),
+                (supersede::SUPERSEDED_AT, PropValue::Float(now)),
+            ],
+        )?;
+        Ok(SupersedeOutcome::Done)
     }
 
     /// 节点全部 props 的 JSON 快照（审计 `old_value`：删除/改写后可据此人工恢复）。
@@ -1070,11 +1158,36 @@ impl WriterBackend for OverGraphWriterBackend {
             };
             let _ = queue.enqueue(job);
         }
+        // 新记忆已落库才标记旧的；单条标记失败不影响写入，结果随响应返回。
+        let superseded = if outcome == PipelineOutcome::Created {
+            let mark = |old: &String| {
+                let result = self.supersede(old, Some(&episode_id), input.created_at);
+                (old.clone(), result)
+            };
+            input.supersedes.iter().map(mark).collect()
+        } else {
+            Vec::new()
+        };
         WriteResult {
             outcome,
             episode_id,
             tau_initial,
+            superseded,
         }
+    }
+
+    fn supersede(&self, old: &str, new: Option<&str>, now: f64) -> SupersedeOutcome {
+        let result = {
+            let _guard = self.lock_write();
+            self.supersede_locked(old, new, now)
+        };
+        let outcome = result.unwrap_or_else(|e| SupersedeOutcome::Unavailable {
+            message: e.to_string(),
+        });
+        if outcome == SupersedeOutcome::Done {
+            self.notify_write();
+        }
+        outcome
     }
 
     /// Layer1 → Layer2 提升（真实写）：`GetNode{EpisodeNode}` 取记录 →
@@ -1130,6 +1243,13 @@ impl WriterBackend for OverGraphWriterBackend {
             PropValue::Float(TauConfig::default().tau_decay_seconds),
         );
         props.insert("created_at".to_string(), PropValue::Float(created_at));
+        // 过时记忆的提升副本同样过时。
+        if let Some(by) = supersede::superseded_by(&src) {
+            props.insert(
+                supersede::SUPERSEDED_BY.to_string(),
+                PropValue::Str(by.to_string()),
+            );
+        }
 
         {
             let _guard = self.lock_write();
@@ -1192,6 +1312,7 @@ impl WriterBackend for OverGraphWriterBackend {
             visibility: input.visibility.clone(),
             metadata: input.metadata.clone(),
             created_at: input.created_at,
+            supersedes: Vec::new(),
         };
         let entities = extract_entity_candidates(&input.text);
         match self.persist_episode(&episode_id, &wi, 1.0, &entities) {

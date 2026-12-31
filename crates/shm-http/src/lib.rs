@@ -45,6 +45,7 @@ pub mod retrieval_overgraph;
 pub mod router;
 pub mod sidecar;
 pub mod store_backend;
+mod supersede;
 pub mod vector_search;
 pub mod version;
 pub mod whitelist;
@@ -742,6 +743,8 @@ pub struct WriteInput {
     pub metadata: Option<String>,
     /// 请求时间（`ctx.now()` 秒）。
     pub created_at: f64,
+    /// 本条取代的旧记忆 node_id（旧记忆保留，只作标记）。
+    pub supersedes: Vec<String>,
 }
 
 /// 写管线结果（handler 据此组装完整响应，不再硬编码 tau/ep_id）。
@@ -750,6 +753,21 @@ pub struct WriteResult {
     pub outcome: PipelineOutcome,
     pub episode_id: String,
     pub tau_initial: f64,
+    /// `WriteInput::supersedes` 逐条的处理结果。
+    pub superseded: Vec<(String, SupersedeOutcome)>,
+}
+
+/// 标记取代关系的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupersedeOutcome {
+    /// 已标记（或本来就是这个状态）。
+    Done,
+    /// 节点不存在。
+    NotFound { id: String },
+    /// 两条记忆不能建立取代关系。
+    Refused { reason: String },
+    /// store 错误 / backend 不支持。
+    Unavailable { message: String },
 }
 
 /// promote 端点结果（`POST /memories/promote`；P1/P2 以 golden 为准）。
@@ -923,6 +941,13 @@ pub trait WriterBackend: Send + Sync {
         }
     }
 
+    /// 标记 `old` 已被 `new` 取代；`new=None` 撤销标记（默认不支持 → 503）。
+    fn supersede(&self, _old: &str, _new: Option<&str>, _now: f64) -> SupersedeOutcome {
+        SupersedeOutcome::Unavailable {
+            message: "supersede not supported".to_string(),
+        }
+    }
+
     /// 媒体落盘目录是否已配置（默认否 → 携带媒体时 fail-closed 503）。
     fn media_store_available(&self) -> bool {
         false
@@ -989,6 +1014,8 @@ pub struct RetrieveResult {
     pub results: Vec<FusedItem>,
     pub degraded: bool,
     pub strategy: String,
+    /// `results` 中已过时的条目：node_id → 取代它的最新 node_id。
+    pub outdated: std::collections::BTreeMap<String, String>,
 }
 
 /// vector search 结果。
@@ -1020,6 +1047,7 @@ impl RetrievalBackend for InMemoryRetrievalBackend {
             results: Vec::new(),
             degraded: false,
             strategy: req.strategy.as_str().to_string(),
+            outdated: Default::default(),
         }
     }
 
@@ -1145,6 +1173,7 @@ impl FusionRetrievalBackend {
             // P2：上游向量通道不可用（sidecar down / store 错）也是软降级信号。
             degraded: resp.degraded || source.vector_unavailable(),
             strategy: resp.strategy_used.as_str().to_string(),
+            outdated: Default::default(),
         }
     }
 }
@@ -1203,6 +1232,7 @@ impl WriterBackend for InMemoryWriterBackend {
             outcome,
             episode_id: format!("ep:{}:{}", input.source, seq),
             tau_initial: (input.content.len() as f64 / 1000.0).min(1.0),
+            superseded: Vec::new(),
         }
     }
 

@@ -279,6 +279,7 @@ fn write_input(content: &str, ts: f64) -> WriteInput {
         visibility: "private".to_string(),
         metadata: None,
         created_at: ts,
+        supersedes: Vec::new(),
     }
 }
 

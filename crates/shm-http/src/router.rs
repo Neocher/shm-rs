@@ -1,7 +1,7 @@
-//! 67 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
+//! 68 路由表（表驱动）+ 路径模板匹配（literal + 单段 `{param}`），无 router 依赖。
 //!
 //! `ROUTES` 与 `golden/http_routes.json` 逐条一致（`tests/router_table.rs` 断言集合相等）。
-//! 67 条全部 `Implemented` 接 handler（R7-23 +28 条：`/ontology/*` 16、`/communities` 2、
+//! 68 条全部 `Implemented` 接 handler（R7-23 +28 条：`/ontology/*` 16、`/communities` 2、
 //! `/hyperedges` 5、`/conflicts` 5；R7-24 +6 条系统/记忆读路由；R7-25 +4 条
 //! visual/episodes 读路由）；表外未知路由 → `404 {"detail":"Not Found"}`。
 
@@ -11,7 +11,7 @@ use crate::memory_reads;
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 
-/// 路由终点：已实现 handler（R7-25 起 67 条全部实现，无占位）。
+/// 路由终点：已实现 handler（R7-25 起 68 条全部实现，无占位）。
 pub enum RouteTarget {
     /// `fn(&HttpRequest, &AppContext) -> HttpResponse`，与既有 `dispatch` 分发签名一致。
     Implemented(fn(&HttpRequest, &AppContext) -> HttpResponse),
@@ -29,7 +29,7 @@ pub struct Route {
     pub target: RouteTarget,
 }
 
-/// 67 条契约路由（逐条来自 `golden/http_routes.json`）。
+/// 68 条契约路由（逐条来自 `golden/http_routes.json`）。
 pub const ROUTES: &[Route] = &[
     Route {
         method: "GET",
@@ -420,6 +420,12 @@ pub const ROUTES: &[Route] = &[
         template: "/memories/promote",
         params: &[],
         target: RouteTarget::Implemented(handlers::promote),
+    },
+    Route {
+        method: "POST",
+        template: "/memories/supersede",
+        params: &[],
+        target: RouteTarget::Implemented(handlers::supersede),
     },
     Route {
         method: "GET",

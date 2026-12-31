@@ -487,6 +487,7 @@ fn b5_search_vector_and_retrieve_shapes_unchanged() {
                 results: self.items(),
                 degraded: false,
                 strategy: "fusion".to_string(),
+                outdated: Default::default(),
             }
         }
         fn search_vector(&self, _q: &str, _limit: usize) -> Result<VectorResult, SearchError> {

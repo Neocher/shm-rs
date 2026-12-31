@@ -1,7 +1,7 @@
 //! SHM-RS R3 `shm-server`：监听 + 配置加载的最小闭环。
 //!
 //! R3-11：配置加载（手写 YAML 子集 + `SHM_<SECTION>__<KEY>` env 覆盖）+ 监听起/退 + signal 退出。
-//! R3-12：`http` 模块（最小 HTTP/1.1 parse/write + `DEV_MODE`/`SHM_AUTH_TOKENS` 注入）+ 67 路由表分发
+//! R3-12：`http` 模块（最小 HTTP/1.1 parse/write + `DEV_MODE`/`SHM_AUTH_TOKENS` 注入）+ 68 路由表分发
 //! （组合 `shm_http::handle`：BodySize → Auth → RateLimit → Router）。`/health` 真实内容与 flush DB 归 13。
 
 pub mod backfill;

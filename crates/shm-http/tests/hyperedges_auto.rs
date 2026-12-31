@@ -73,6 +73,7 @@ fn input(content: &str, source: &str, created_at: f64) -> WriteInput {
         visibility: "private".to_string(),
         metadata: None,
         created_at,
+        supersedes: Vec::new(),
     }
 }
 

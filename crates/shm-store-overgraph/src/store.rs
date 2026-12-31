@@ -418,6 +418,35 @@ impl OverGraphStore {
         Ok(true)
     }
 
+    /// 合并写入部分属性（`Null` = 删除该属性），其余属性、向量、权重原样保留；节点不存在 → `Ok(false)`。
+    /// 读与写之间的互斥由调用方的写门保证。
+    pub fn patch_node_props(
+        &self,
+        label: NodeLabel,
+        key: &str,
+        changes: &Props,
+    ) -> Result<bool, StoreError> {
+        let db = self.db()?;
+        let Some(node) = db
+            .get_node_by_key(label.as_str(), key)
+            .map_err(to_store_error)?
+        else {
+            return Ok(false);
+        };
+        let mut props = node.props;
+        props.retain(|k, _| !changes.contains_key(k));
+        props.extend(props_to_overgraph(changes));
+        let opts = overgraph::UpsertNodeOptions {
+            props,
+            weight: node.weight,
+            dense_vector: node.dense_vector,
+            sparse_vector: node.sparse_vector,
+        };
+        db.upsert_node(node.labels, key, opts)
+            .map_err(to_store_error)?;
+        Ok(true)
+    }
+
     /// 读单节点（`Query::GetNode` 的无锁 `&self` helper；R9-6 修正 1）。
     ///
     /// 返回 `(key, props)`（`key` 取引擎记录）；不存在 → `Ok(None)`；已关闭/读错 → `Err`。
