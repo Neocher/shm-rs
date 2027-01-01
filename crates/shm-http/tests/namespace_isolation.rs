@@ -161,6 +161,11 @@ fn retrieve_respects_namespace_visibility_and_archived() {
     let hits = b.search_vector_in("needle", 10, &scope).expect("search");
     assert_eq!(hits.results.len(), 1);
     assert_eq!(hits.results[0].node_id, "b");
+    // 不带 namespace 的向量搜索同样不返回归档的记忆。
+    let hits = b.search_vector("needle", 10).expect("search");
+    let mut found: Vec<_> = hits.results.into_iter().map(|r| r.node_id).collect();
+    found.sort();
+    assert_eq!(found, all);
     f.close(b);
 }
 

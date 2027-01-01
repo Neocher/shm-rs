@@ -1882,6 +1882,8 @@ fn identical_memories_pointing_at_each_other_keep_one_visible() {
         seed_episode(&store, id, "same", &[], None);
     }
     let ctx = apply_fixture(&store, true, &[("a", "b"), ("b", "c"), ("c", "a")]);
+    let dry = apply_dry(&ctx, &admin_cfg(), "dream_x");
+    assert_eq!(json(&dry.body)["would_merge"], 2, "{}", dry.body);
     let resp = apply(&ctx, &admin_cfg(), "dream_x");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
     assert_archived(&store, "a", "b", "same");

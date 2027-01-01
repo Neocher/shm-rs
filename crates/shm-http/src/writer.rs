@@ -745,50 +745,25 @@ impl OverGraphWriterBackend {
     /// R9-10：干跑计划（只读，不写、不 embed）：`would_*` = 实际会执行的条数；
     /// `blocked` = 会被 protected/quarantine 跳过的 node_id（去重排序）。
     fn plan_dream_apply(&self, ops: &DreamApplyOps) -> DreamApplyOutcome {
-        let mut blocked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut would_prune = 0usize;
-        for id in &ops.prune {
-            let props = match self.store.get_node(NodeLabel::EpisodeNode, id) {
-                Ok(Some((_, p))) => p,
-                Ok(None) => continue,
+        // 与真执行走同一份计划，预览的条数才对得上。
+        let Ok(changes) = self.plan_dream_changes(ops, &mut Vec::new()) else {
+            return DreamApplyOutcome::Unavailable;
+        };
+        let would_prune = changes
+            .iter()
+            .filter(|c| matches!(c, DreamChange::Prune { .. }))
+            .count();
+        let would_merge = changes.len() - would_prune;
+
+        let mut blocked = std::collections::BTreeSet::new();
+        let merges = ops.merge.iter().filter(|(s, t)| s != t);
+        for id in ops.prune.iter().chain(merges.flat_map(|(s, t)| [s, t])) {
+            match self.store.get_node(NodeLabel::EpisodeNode, id) {
+                Ok(Some((_, p))) if Self::is_protected_or_quarantined(&p) => {
+                    blocked.insert(id.clone());
+                }
+                Ok(_) => {}
                 Err(_) => return DreamApplyOutcome::Unavailable,
-            };
-            if Self::is_protected_or_quarantined(&props) {
-                blocked.insert(id.clone());
-                continue;
-            }
-            would_prune += 1;
-        }
-        let mut would_merge = 0usize;
-        for (source, target) in &ops.merge {
-            if source == target {
-                continue;
-            }
-            let source_props = match self.store.get_node(NodeLabel::EpisodeNode, source) {
-                Ok(Some((_, p))) => p,
-                Ok(None) => continue,
-                Err(_) => return DreamApplyOutcome::Unavailable,
-            };
-            if Self::is_protected_or_quarantined(&source_props) {
-                blocked.insert(source.clone());
-                continue;
-            }
-            let target_props = match self.store.get_node(NodeLabel::EpisodeNode, target) {
-                Ok(Some((_, p))) => Some(p),
-                Ok(None) => None,
-                Err(_) => return DreamApplyOutcome::Unavailable,
-            };
-            if let Some(tp) = &target_props
-                && Self::is_protected_or_quarantined(tp)
-            {
-                blocked.insert(target.clone());
-                continue;
-            }
-            // target 缺失 / 不是完整重复 → 实执行会整条跳过，不计入 would_merge。
-            if let Some(tp) = &target_props
-                && Self::is_duplicate_of(tp, &source_props)
-            {
-                would_merge += 1;
             }
         }
         DreamApplyOutcome::Planned {
@@ -995,10 +970,8 @@ impl OverGraphWriterBackend {
                 }
             }
             let mut props = Props::new();
-            props.insert(
-                "members".to_string(),
-                PropValue::Str(c.member_ids.join(",")),
-            );
+            let members: Vec<&str> = present.iter().map(|id| id.as_str()).collect();
+            props.insert("members".to_string(), PropValue::Str(members.join(",")));
             props.insert("created_at".to_string(), PropValue::Float(created_at));
             // 缺了成员就不写摘要：里面可能还留着已删记忆的内容。
             if let Some(t) = &c.text

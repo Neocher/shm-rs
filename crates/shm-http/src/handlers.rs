@@ -571,7 +571,7 @@ pub fn search_vector(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
             _ => return unprocessable("limit must be an integer between 1 and 200"),
         },
     };
-    // 非空 namespace → 只返回该命名空间 + shared；缺省/空串 → 不限（既有行为）。
+    // 非空 namespace → 只返回该命名空间 + shared；缺省/空串 → 不限。归档的都不返回。
     let namespace = match body.get("namespace") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,

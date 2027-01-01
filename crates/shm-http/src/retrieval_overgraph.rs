@@ -522,7 +522,7 @@ impl RetrievalBackend for OverGraphRetrievalBackend {
     }
 
     fn search_vector(&self, query: &str, limit: usize) -> Result<VectorResult, SearchError> {
-        self.search_vector_in(query, limit, &RetrieveScope::new(None, true, true))
+        self.search_vector_in(query, limit, &RetrieveScope::new(None, true, false))
     }
 
     fn search_vector_in(
