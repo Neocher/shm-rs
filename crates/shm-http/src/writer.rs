@@ -45,13 +45,12 @@ const HYPEREDGE_TEMPORAL_SECS: f64 = 300.0;
 /// R9-9 每 source 窗口缓冲上限（对齐 Python `LIMIT 20`）。
 const HYPEREDGE_RECENT_CAP: usize = 20;
 
-/// R9-10：merge 后 content 字符数上限（按 char 计）。超限 → 整条 merge 跳过、两条记忆都保留
-/// （与 Python `_MERGE_CONTENT_MAX` 有意不同：Python 截断后仍删 source，会丢内容）。
-const MERGE_CONTENT_MAX: usize = 2000;
 /// R9-10：apply 审计 op 的 reason（prune 删除）。
 const APPLY_REASON_PRUNE: &str = "dream_apply: prune";
-/// R9-10：apply 审计 op 的 reason（merge 合并）。
+/// R9-10：apply 审计 op 的 reason（merge：重复的一条归档）。
 const APPLY_REASON_MERGE: &str = "dream_apply: merge";
+/// 归档的重复记忆指向保留下来的那条；`POST /episodes/{id}/restore` 时清掉。
+const MERGED_INTO: &str = "merged_into";
 /// 审计 `reason`：前一个块已记账、但因存储出错而没有执行的 op。
 const APPLY_REASON_NOT_EXECUTED: &str = "dream_apply: not executed (store error)";
 
@@ -60,12 +59,10 @@ enum DreamChange {
     Prune {
         id: String,
     },
+    /// `source` 归档并记下 `target`；`target` 不动。
     Merge {
         source: String,
         target: String,
-        props: Props,
-        merged: String,
-        dense: Vec<f32>,
     },
 }
 
@@ -142,7 +139,7 @@ pub struct WriterOptions {
     /// `run_pipeline` 在 `persist_episode` 成功（`Created`）且
     /// `content.chars().count() >= MIN_CONTENT_CHARS` 后仅 `try_send`（非阻塞；满则丢弃）。
     pub fact_queue: Option<FactQueueHandle>,
-    /// 是否允许 `apply_dream` 真执行（删除/合并不可逆；默认 `false`，只允许干跑）。
+    /// 是否允许 `apply_dream` 删除记忆（不可逆；默认 `false`）。只归档重复记忆的不受限。
     pub dream_apply_enabled: bool,
     /// 写出无向量节点后置位，通知 [`crate::VectorBackfill`] 补录（`None` → 不通知）。
     pub vector_pending: Option<Arc<AtomicBool>>,
@@ -187,7 +184,7 @@ pub struct OverGraphWriterBackend {
     entities: Option<Arc<RwLock<EntityIndex>>>,
     /// R9-13：LLM 事实抽取异步队列句柄（`None` → 不入队）。
     fact_queue: Option<FactQueueHandle>,
-    /// 是否允许 `apply_dream` 真执行。
+    /// 是否允许 `apply_dream` 删除记忆。
     dream_apply_enabled: bool,
     vector_pending: Option<Arc<AtomicBool>>,
     /// R9-9：按 source 的进程内窗口缓冲（`(created_at, episode_id)`，插入序 ≈ 升序；
@@ -625,26 +622,25 @@ impl OverGraphWriterBackend {
         scope_key(a) == scope_key(b)
     }
 
-    /// 合并后的 content；`None` = 不能无损合并（隔离域不同 / 超长）→ 整条跳过。
-    /// target 已含 source 全文时不重复追加（中途失败后重跑也因此幂等）。
-    fn merged_content(target: &Props, source: &Props) -> Option<String> {
-        if !Self::same_scope(target, source) {
-            return None;
+    /// `source` 能否作为 `target` 的重复归档：同隔离域，且 `target` 已完整包含 `source` 全文。
+    /// 内容不全含的一律不动（旧候选文件里可能有按相似度配的对）。
+    fn is_duplicate_of(target: &Props, source: &Props) -> bool {
+        use crate::sidecar::dream_source::prop_truthy;
+        if !Self::same_scope(target, source)
+            || prop_truthy(target, "archived")
+            || prop_truthy(source, "archived")
+        {
+            return false;
         }
-        // 过时记忆不与现行记忆混在一起；删掉取代过别人的 source 会让旧记忆失去指向。
+        // 过时记忆不与现行记忆混在一起；归档取代过别人的 source 会让旧记忆失去指向。
         if supersede::superseded_by(target).is_some()
             || supersede::superseded_by(source).is_some()
             || !supersede::supersedes(source).is_empty()
         {
-            return None;
+            return false;
         }
-        let t = Self::episode_content(target);
         let s = Self::episode_content(source);
-        if !t.is_empty() && t.contains(&s) {
-            return Some(t);
-        }
-        let merged = format!("{t} | merged: {s}");
-        (merged.chars().count() <= MERGE_CONTENT_MAX).then_some(merged)
+        !s.trim().is_empty() && shm_engine::contains_whole(&Self::episode_content(target), &s)
     }
 
     /// 标记 / 撤销取代关系（调用方已持写门）。只改标记属性，内容和向量不动。
@@ -788,9 +784,9 @@ impl OverGraphWriterBackend {
                 blocked.insert(target.clone());
                 continue;
             }
-            // target 缺失 / 不能无损合并 → 实执行会整条跳过，不计入 would_merge。
+            // target 缺失 / 不是完整重复 → 实执行会整条跳过，不计入 would_merge。
             if let Some(tp) = &target_props
-                && Self::merged_content(tp, &source_props).is_some()
+                && Self::is_duplicate_of(tp, &source_props)
             {
                 would_merge += 1;
             }
@@ -807,17 +803,14 @@ impl OverGraphWriterBackend {
     ///
     /// 审计写不进去 → `AuditFailed`，一条数据都不动。执行中途存储出错时，再补一个块列出
     /// 未执行的 op（`APPLY_REASON_NOT_EXECUTED`），使审计与库的实际状态一致。
-    ///
-    /// R4：`precomputed` 是写门外预计算的 merge 重嵌向量（键 = `merged` 内容）。
     fn apply_dream_locked(
         &self,
         ops: &DreamApplyOps,
         total: usize,
-        precomputed: &HashMap<String, Option<Vec<f32>>>,
         audit: Option<&dyn AuditBackend>,
     ) -> DreamApplyOutcome {
         let mut audit_ops = Vec::new();
-        let changes = match self.plan_dream_changes(ops, precomputed, &mut audit_ops) {
+        let changes = match self.plan_dream_changes(ops, &mut audit_ops) {
             Ok(changes) => changes,
             Err(e) => {
                 eprintln!("dream apply planning failed: {e}");
@@ -833,7 +826,7 @@ impl OverGraphWriterBackend {
             updated: merges as u64,
             deleted: (changes.len() - merges) as u64,
             before_size: total as u64,
-            after_size: total.saturating_sub(changes.len()) as u64,
+            after_size: total.saturating_sub(changes.len() - merges) as u64,
         };
         if let Some(audit) = audit
             && let Err(e) = audit.append(&audit_ops, &stats)
@@ -880,14 +873,12 @@ impl OverGraphWriterBackend {
         }
     }
 
-    /// 只读：算出 prune/merge 的实际变更，`audit_ops` 按执行顺序记账（prune 1 条、merge 2 条）。
+    /// 只读：算出 prune/merge 的实际变更，`audit_ops` 按执行顺序记账（prune、merge 各 1 条）。
     ///
-    /// `overlay` 是「前面的变更执行后」的节点状态（`None` = 已删），使链式合并 a→b→c 看到的
-    /// 内容与真执行一致。
+    /// `overlay` 是「前面的变更执行后」的节点状态（`None` = 已删），使后面的判定与真执行一致。
     fn plan_dream_changes(
         &self,
         ops: &DreamApplyOps,
-        precomputed: &HashMap<String, Option<Vec<f32>>>,
         audit_ops: &mut Vec<shm_governance::audit::AuditOperation>,
     ) -> Result<Vec<DreamChange>, StoreError> {
         use shm_governance::audit::{AuditOperation, OpType};
@@ -929,7 +920,7 @@ impl OverGraphWriterBackend {
             let Some(source_props) = read(&overlay, source)? else {
                 continue;
             };
-            // target 缺失 → 保留 source（删掉就没有任何副本了）。
+            // target 缺失 → 保留 source（归档就没有可见的副本了）。
             let Some(target_props) = read(&overlay, target)? else {
                 continue;
             };
@@ -938,43 +929,22 @@ impl OverGraphWriterBackend {
             {
                 continue;
             }
-            // 隔离域不同 / 合并后超长 → 跳过（不截断、不删 source）。
-            let Some(merged) = Self::merged_content(&target_props, &source_props) else {
+            if !Self::is_duplicate_of(&target_props, &source_props) {
                 continue;
-            };
-            // B0：必须重嵌向量；拿不到就跳过，绝不写 None 抹掉 target 既有向量。
-            // R4：优先用写门外预计算的向量，链式合并或并发变化才回落门内调用。
-            let dense = match precomputed.get(&merged) {
-                Some(d) => d.clone(),
-                None => self.embed_content(&merged),
-            };
-            let Some(dense) = dense else {
-                continue;
-            };
+            }
             audit_ops.push(AuditOperation {
                 op_type: OpType::Update,
-                node_id: target.clone(),
-                old_value: Some(Self::props_snapshot(&target_props)),
-                new_value: Some(merged.clone()),
-                reason: APPLY_REASON_MERGE.to_string(),
-            });
-            audit_ops.push(AuditOperation {
-                op_type: OpType::Delete,
                 node_id: source.clone(),
                 old_value: Some(Self::props_snapshot(&source_props)),
-                new_value: Some(target.clone()),
+                new_value: Some(format!("archived, duplicate of {target}")),
                 reason: APPLY_REASON_MERGE.to_string(),
             });
-            let mut props = target_props;
-            props.insert("content".to_string(), PropValue::Str(merged.clone()));
-            overlay.insert(target.clone(), Some(props.clone()));
-            overlay.insert(source.clone(), None);
+            let mut archived = source_props;
+            archived.insert("archived".to_string(), PropValue::Bool(true));
+            overlay.insert(source.clone(), Some(archived));
             changes.push(DreamChange::Merge {
                 source: source.clone(),
                 target: target.clone(),
-                props,
-                merged,
-                dense,
             });
         }
         Ok(changes)
@@ -994,23 +964,13 @@ impl OverGraphWriterBackend {
                     self.bm25_remove(&id);
                     *done += 1;
                 }
-                DreamChange::Merge {
-                    source,
-                    target,
-                    props,
-                    merged,
-                    dense,
-                } => {
-                    self.store.upsert_node(
-                        NodeLabel::EpisodeNode,
-                        &target,
-                        &props,
-                        Some(&dense),
-                    )?;
-                    self.bm25_add(&target, &merged);
-                    *done += 1;
-                    self.store.delete_node(NodeLabel::EpisodeNode, &source)?;
-                    self.bm25_remove(&source);
+                DreamChange::Merge { source, target } => {
+                    let marks = Props::from([
+                        ("archived".to_string(), PropValue::Bool(true)),
+                        (MERGED_INTO.to_string(), PropValue::Str(target)),
+                    ]);
+                    self.store
+                        .patch_node_props(NodeLabel::EpisodeNode, &source, &marks)?;
                     *done += 1;
                 }
             }
@@ -1024,10 +984,13 @@ impl OverGraphWriterBackend {
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
         for c in communities {
-            // 成员可能已被本次 prune/merge 删掉，或生成候选之后才被删。
+            // 成员可能已被本次 prune 删掉、merge 归档，或生成候选之后才被删。
             let mut present = Vec::new();
             for id in &c.member_ids {
-                if self.store.get_node(NodeLabel::EpisodeNode, id)?.is_some() {
+                if self
+                    .read_episode_props(id)?
+                    .is_some_and(|p| !crate::sidecar::dream_source::prop_truthy(&p, "archived"))
+                {
                     present.push(id);
                 }
             }
@@ -1103,41 +1066,6 @@ impl OverGraphWriterBackend {
             self.store.delete_node(NodeLabel::CommunityNode, &cid)?;
         }
         Ok(())
-    }
-
-    /// R4：写门外预计算 merge 重嵌向量（键 = `merged` 内容 → `Option<dense>`）。
-    ///
-    /// 只对「source/target 均存在且均未受保护」的 merge 调 `embed_content`（与写门内判定同口径）；
-    /// 读失败/缺失一律跳过，由写门内重新读取并决定 skip / delete-only / Unavailable。
-    fn precompute_merge_embeds(&self, ops: &DreamApplyOps) -> HashMap<String, Option<Vec<f32>>> {
-        let mut out: HashMap<String, Option<Vec<f32>>> = HashMap::new();
-        for (source, target) in &ops.merge {
-            if source == target {
-                continue;
-            }
-            let Ok(Some((_, source_props))) = self.store.get_node(NodeLabel::EpisodeNode, source)
-            else {
-                continue;
-            };
-            if Self::is_protected_or_quarantined(&source_props) {
-                continue;
-            }
-            let Ok(Some((_, target_props))) = self.store.get_node(NodeLabel::EpisodeNode, target)
-            else {
-                continue;
-            };
-            if Self::is_protected_or_quarantined(&target_props) {
-                continue;
-            }
-            let Some(merged) = Self::merged_content(&target_props, &source_props) else {
-                continue;
-            };
-            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(merged) {
-                let dense = self.embed_content(e.key());
-                e.insert(dense);
-            }
-        }
-        out
     }
 }
 
@@ -1370,6 +1298,7 @@ impl WriterBackend for OverGraphWriterBackend {
             };
         };
         props.insert("archived".to_string(), PropValue::Str("false".to_string()));
+        props.remove(MERGED_INTO);
         {
             let _guard = self.lock_write();
             if let Err(e) = self.upsert_episode_node(episode_id.to_string(), props, Some(dense)) {
@@ -1395,15 +1324,10 @@ impl WriterBackend for OverGraphWriterBackend {
         dry_run: bool,
         audit: Option<&dyn AuditBackend>,
     ) -> DreamApplyOutcome {
-        if !dry_run && !self.dream_apply_enabled {
+        // 合并只归档、可恢复；删除不可逆，须显式打开。
+        if !dry_run && !ops.prune.is_empty() && !self.dream_apply_enabled {
             return DreamApplyOutcome::Disabled;
         }
-        // R4：merge 的 `embed_content` 在写门外预计算（写门内不包 embed；键 = merged 内容）。
-        let precomputed = if dry_run {
-            HashMap::new()
-        } else {
-            self.precompute_merge_embeds(ops)
-        };
         let _guard = self.lock_write();
         let total = match self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
             Ok(n) => n,
@@ -1419,7 +1343,7 @@ impl WriterBackend for OverGraphWriterBackend {
         if dry_run {
             return self.plan_dream_apply(ops);
         }
-        self.apply_dream_locked(ops, total, &precomputed, audit)
+        self.apply_dream_locked(ops, total, audit)
     }
 
     /// batch 末尾 flush（R9-1 P3）：`flush_after_batch=true` 时恰好一次；`false` 时零次。

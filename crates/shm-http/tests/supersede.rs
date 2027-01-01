@@ -241,6 +241,13 @@ fn dream_merge_leaves_superseded_memories_alone() {
     };
     let outcome = fx.ctx.writer.apply_dream(&ops, false, None);
     assert_eq!(outcome, DreamApplyOutcome::Applied);
-    assert!(fx.content(&old).is_some() && fx.content(&new).is_some());
+    for id in [&old, &new] {
+        let (_, props) = fx
+            .store
+            .get_node(NodeLabel::EpisodeNode, id)
+            .unwrap()
+            .unwrap();
+        assert!(!props.contains_key("merged_into"), "{props:?}");
+    }
     assert!(fx.find(json!({})).contains(&stale(&old, &new)));
 }

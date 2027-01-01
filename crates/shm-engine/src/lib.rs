@@ -35,8 +35,8 @@ pub use dream_steps::{
     Hasher, MemberNode, NoopOntologyEvolver, OntologyEvolver, OntologyStage, OpType, PersistReport,
     PersistStage, PruneResult, PruneStage, ResolveStage, SEMANTIC_CLUSTER_MAX_NODES,
     SEMANTIC_CLUSTER_THRESHOLD, SemanticClusterStage, Similarity, SynthesizeStage, Synthesizer,
-    TemplateSynthesizer, append_block, cluster, extract_keywords, gather, persist, prune, resolve,
-    semantic_cluster, serialize_ops, truncate_500,
+    TemplateSynthesizer, append_block, cluster, contains_whole, extract_keywords, gather, persist,
+    prune, resolve, semantic_cluster, serialize_ops, truncate_500,
 };
 pub use error::PipelineError;
 pub use hebbian::{

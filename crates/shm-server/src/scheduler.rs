@@ -189,7 +189,7 @@ pub fn dream_config_from(config: &crate::config::Config) -> DreamSchedulerConfig
     }
 }
 
-/// `dream.apply_enabled`：是否允许 `/dream/candidates/{id}/apply` 真执行（缺省/非 bool → `false`；
+/// `dream.apply_enabled`：是否允许 `/dream/candidates/{id}/apply` 删除记忆（缺省/非 bool → `false`；
 /// env `SHM_DREAM__APPLY_ENABLED`）。
 pub fn dream_apply_enabled_from(config: &crate::config::Config) -> bool {
     config

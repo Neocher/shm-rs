@@ -43,8 +43,8 @@ dream:
   max_dream_duration_seconds: 450  # 单次梦境最长执行时间（秒）
   cpu_affinity_low_priority: true  # 低优先级 CPU 亲和性
   memory_limit_mb: 256           # 梦境线程内存限制（MB）
-  apply_enabled: false           # 是否允许 candidates/{id}/apply 真执行（删除/合并不可逆；false 时仅 dry_run 可用）
-  llm_summary: false             # 手动触发的 dream 用 DeepSeek 写分组摘要（会外送记忆内容；需 DEEPSEEK_API_KEY）
+  apply_enabled: false           # 是否允许 candidates/{id}/apply 删除记忆（不可逆）；只归档重复记忆的候选不受限，可用 restore 恢复
+  llm_summary: false             # 手动触发的 dream 用 DeepSeek 写分组摘要（会外送记忆内容；需 DEEPSEEK_API_KEY）。检索不用它：实测没有提升
 
 graph:
   backend: "overgraph"       # v6.0.0: OverGraph 唯一后端（graphlite 已移除；字段保留一个发布周期供回滚）
@@ -209,7 +209,7 @@ llm:
   timeout: 60.0                  # 超时秒数
   max_retries: 3                 # 最大重试次数
   fallback_endpoints: []         # 备用端点列表（按顺序尝试）
-  enabled: false                 # R9-13: LLM 事实抽取异步队列总开关（默认关 → 零回归）
+  enabled: false                 # LLM 事实抽取（会把写入内容发给 DeepSeek）。检索不读这些事实：实测接入没有稳定提升，打开只有开销
   queue_capacity: 1024           # R9-13: 有界队列容量（满则丢弃新任务）
 
 defense:

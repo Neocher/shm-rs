@@ -235,6 +235,21 @@ fn get_content(store: &Arc<OverGraphStore>, id: &str) -> Option<String> {
     })
 }
 
+/// `source` 已归档并指向 `target`，原文还在。
+fn assert_archived(store: &Arc<OverGraphStore>, source: &str, target: &str, content: &str) {
+    let p = get_props(store, source).expect("归档的记忆不能被删");
+    assert_eq!(p.get("archived"), Some(&PropValue::Bool(true)), "{p:?}");
+    assert_eq!(
+        p.get("merged_into"),
+        Some(&PropValue::Str(target.to_string()))
+    );
+    assert_eq!(get_content(store, source).as_deref(), Some(content));
+}
+
+fn is_archived(store: &Arc<OverGraphStore>, id: &str) -> bool {
+    get_props(store, id).is_some_and(|p| p.get("archived") == Some(&PropValue::Bool(true)))
+}
+
 fn writer_with(
     store: &Arc<OverGraphStore>,
     embed: Option<Arc<dyn Embed>>,
@@ -475,12 +490,11 @@ fn a2_prune_deletes_node() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// A3：merge 读-合并-写（target content = T + " | merged: " + S；source 被删；
-//     其它 props 保留）
+// A3：merge 只归档重复的 source，target 不动
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn a3_merge_content_and_delete_source_preserving_other_props() {
+fn a3_merge_archives_the_duplicate_source() {
     let _g = db_guard();
     let (store, dir) = open_dense("a3");
     seed_episode(
@@ -493,7 +507,7 @@ fn a3_merge_content_and_delete_source_preserving_other_props() {
     seed_episode(
         &store,
         "s",
-        "beta banana",
+        "apple",
         &[("namespace", PropValue::Str("ns1".to_string()))],
         None,
     );
@@ -517,17 +531,18 @@ fn a3_merge_content_and_delete_source_preserving_other_props() {
 
     let resp = apply(&ctx, &cfg, "dream_a3");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_archived(&handle_store, "s", "t", "apple");
+    let sp = get_props(&handle_store, "s").expect("source");
+    assert_eq!(
+        sp.get("namespace"),
+        Some(&PropValue::Str("ns1".to_string()))
+    );
+    let tp = get_props(&handle_store, "t").expect("target");
     assert_eq!(
         get_content(&handle_store, "t").as_deref(),
-        Some("alpha apple | merged: beta banana")
+        Some("alpha apple")
     );
-    let tp = get_props(&handle_store, "t").expect("target exists");
-    assert_eq!(
-        tp.get("namespace"),
-        Some(&PropValue::Str("ns1".to_string())),
-        "merge 只改 content，其它 props 应保留"
-    );
-    assert!(get_props(&handle_store, "s").is_none(), "source 必须被删");
+    assert!(!tp.contains_key("archived") && !tp.contains_key("merged_into"));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -535,16 +550,16 @@ fn a3_merge_content_and_delete_source_preserving_other_props() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// A4：合并后超过 2000 字符 → 整条跳过，两条都原样保留（不截断）
+// A4：source 有 target 没有的内容 → 整条跳过，两条都原样保留
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn a4_oversized_merge_is_skipped_without_loss() {
+fn a4_merge_skips_sources_with_content_of_their_own() {
     let _g = db_guard();
     let (store, dir) = open_dense("a4");
-    // 1500 + 11 + 1000 = 2511 chars（多字节 'é'）→ 超限。
-    let t_content = "é".repeat(1500);
-    let s_content = "ü".repeat(1000);
+    // 只差版本号：字面相似，但不是重复。
+    let t_content = "server runs v6.22.9".to_string();
+    let s_content = "server runs v6.22".to_string();
     seed_episode(&store, "t", &t_content, &[], None);
     seed_episode(&store, "s", &s_content, &[], None);
     let writer = writer_with(
@@ -729,7 +744,7 @@ fn a8_merge_skipped_when_target_protected() {
         &[("protected", PropValue::Str("1".to_string()))],
         None,
     );
-    seed_episode(&store, "s", "S0", &[], None);
+    seed_episode(&store, "s", "T0", &[], None);
     seed_episode(&store, "x", "X", &[], None);
     seed_episode(&store, "y", "Y", &[], None);
     let writer = writer_with(
@@ -757,10 +772,7 @@ fn a8_merge_skipped_when_target_protected() {
         Some("T0"),
         "protected target content 不得改"
     );
-    assert!(
-        get_props(&handle_store, "s").is_some(),
-        "整条 skip → source 不得删"
-    );
+    assert!(!is_archived(&handle_store, "s"));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -842,7 +854,7 @@ fn a10_dry_run_previews_without_writing() {
     let (store, dir) = open_dense("a10");
     seed_episode(&store, "e1", "one", &[], None);
     seed_episode(&store, "e2", "two", &[], None);
-    seed_episode(&store, "e3", "three", &[], None);
+    seed_episode(&store, "e3", "two three", &[], None);
     seed_episode(
         &store,
         "e4",
@@ -893,8 +905,11 @@ fn a10_dry_run_previews_without_writing() {
         get_props(&handle_store, "e1").is_some(),
         "dry_run 不得删 e1"
     );
-    assert_eq!(get_content(&handle_store, "e3").as_deref(), Some("three"));
-    assert!(get_props(&handle_store, "e2").is_some());
+    assert_eq!(
+        get_content(&handle_store, "e3").as_deref(),
+        Some("two three")
+    );
+    assert!(!is_archived(&handle_store, "e2"));
     assert!(
         handle_store
             .get_node(NodeLabel::CommunityNode, "c1")
@@ -992,7 +1007,7 @@ fn a13_success_appends_audit_block_inside_write_gate() {
     let (store, dir) = open_dense("a13");
     seed_episode(&store, "e1", "one", &[], None);
     seed_episode(&store, "e2", "two", &[], None);
-    seed_episode(&store, "e3", "three", &[], None);
+    seed_episode(&store, "e3", "two three", &[], None);
     seed_episode(
         &store,
         "e4",
@@ -1010,7 +1025,7 @@ fn a13_success_appends_audit_block_inside_write_gate() {
     );
     let handle_store = writer.store();
     let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
-    // prune: e1（删）+ e4（protected 跳过）；merge: e2→e3（更新）；community: c1（成员 e3 存活）。
+    // prune: e1（删）+ e4（protected 跳过）；merge: e2→e3（e2 归档）；community: c1（成员 e3 存活）。
     candidates.save(make_record(
         "dream_a13",
         &["e1", "e4"],
@@ -1036,51 +1051,35 @@ fn a13_success_appends_audit_block_inside_write_gate() {
         "审计 append 必须在写门内（审计之后、改库之前不得插入其他写）"
     );
     let ops = spy.ops();
-    // R3：merge 记两条（Update(target=e3) + Delete(source=e2)），prune 记一条 Delete(e1)，
-    // 共 3 条；skipped（e4 protected）不进 ops。
+    // skipped（e4 protected）不进 ops。
+    let got: Vec<_> = ops
+        .iter()
+        .map(|o| (o.op_type, o.node_id.as_str(), o.reason.as_str()))
+        .collect();
+    use shm_governance::audit::OpType;
     assert_eq!(
-        ops.len(),
-        3,
-        "ops = prune delete(e1) + merge update(e3/target) + merge delete(e2/source)，不含 skipped: {ops:?}"
+        got,
+        vec![
+            (OpType::Delete, "e1", "dream_apply: prune"),
+            (OpType::Update, "e2", "dream_apply: merge"),
+        ]
     );
-    assert!(
-        ops.iter()
-            .any(|o| o.op_type == shm_governance::audit::OpType::Delete
-                && o.node_id == "e1"
-                && o.reason == "dream_apply: prune"),
-        "应含 e1 delete（prune）: {ops:?}"
-    );
-    assert!(
-        ops.iter()
-            .any(|o| o.op_type == shm_governance::audit::OpType::Update
-                && o.node_id == "e3"
-                && o.reason == "dream_apply: merge"),
-        "R3：merge 的 Update 必须指向被改写的 target（e3）: {ops:?}"
-    );
-    assert!(
-        ops.iter()
-            .any(|o| o.op_type == shm_governance::audit::OpType::Delete
-                && o.node_id == "e2"
-                && o.reason == "dream_apply: merge"),
-        "R3：merge 的 Delete 指向被删的 source（e2）: {ops:?}"
-    );
-    // 被删/被改的节点都留有原文快照，可据审计恢复。
-    for (id, content) in [("e1", "one"), ("e2", "two"), ("e3", "three")] {
+    // 被删/被归档的节点都留有原文快照，可据审计恢复。
+    for (id, content) in [("e1", "one"), ("e2", "two")] {
         let op = ops.iter().find(|o| o.node_id == id).expect("op");
         let old = json(op.old_value.as_deref().expect("old_value"));
         assert_eq!(old["content"], content, "{ops:?}");
     }
     let stats = spy.stats().expect("stats recorded");
-    assert_eq!(stats.created, 1, "实建社区数");
-    assert_eq!(stats.updated, 1, "实际 merge 成功数");
     assert_eq!(
-        stats.deleted, 1,
-        "R3 口径：stats.deleted 只算 prune 删除数（e4 protected 不计；merge 的 source 删除不计入）"
+        (stats.created, stats.updated, stats.deleted),
+        (1, 1, 1),
+        "建社区 1、归档 1、删除 1"
     );
-    assert_eq!(stats.before_size, 4);
     assert_eq!(
-        stats.after_size, 2,
-        "before 4 → 删 e1（prune）+ 删 e2（merge source）→ 2（社区节点不计 EpisodeNode）"
+        (stats.before_size, stats.after_size),
+        (4, 3),
+        "归档不减少节点数"
     );
 
     drop(ctx);
@@ -1089,22 +1088,16 @@ fn a13_success_appends_audit_block_inside_write_gate() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// A15：merge 后 target 仍可向量检索（B0 重嵌向量；content == merged）
+// A15：merge 不需要向量服务，两条的向量都原样保留
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn a15_merge_reembeds_target_dense_vector() {
+fn a15_merge_keeps_vectors_without_calling_embed() {
     let _g = db_guard();
     let (store, dir) = open_dense("a15");
     seed_episode(&store, "t", "alpha one", &[], Some(one_hot(1)));
-    seed_episode(&store, "s", "beta two", &[], Some(one_hot(2)));
-    // MockEmbed 恒返回 one_hot(9)（merge 重嵌后的向量）。
-    let writer = writer_with(
-        &store,
-        Some(Arc::new(MockEmbed::ok_default(one_hot(9)))),
-        None,
-        None,
-    );
+    seed_episode(&store, "s", "alpha", &[], Some(one_hot(2)));
+    let writer = writer_with(&store, Some(Arc::new(MockEmbed::failing())), None, None);
     let handle_store = writer.store();
     let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
     candidates.save(make_record("dream_a15", &[], &[("s", "t")], &[]));
@@ -1115,77 +1108,16 @@ fn a15_merge_reembeds_target_dense_vector() {
         None,
         Arc::clone(&candidates),
     );
-    let cfg = admin_cfg();
 
-    let resp = apply(&ctx, &cfg, "dream_a15");
+    let resp = apply(&ctx, &admin_cfg(), "dream_a15");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-
-    let merged = "alpha one | merged: beta two".to_string();
-    assert_eq!(
-        get_content(&handle_store, "t").as_deref(),
-        Some(merged.as_str())
-    );
-    let hits: Vec<String> = handle_store
-        .vector_search_dense(&one_hot(9), 10, None)
-        .expect("vector_search_dense")
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    assert!(
-        hits.contains(&"t".to_string()),
-        "merge 后 target 必须带重嵌向量可检索（B0）: hits={hits:?}"
-    );
-
-    drop(ctx);
-    let _ = handle_store.as_ref().clone().close();
-    cleanup(&dir);
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// A16：embed 失败（B0 None）→ merge 整条 skip（source 仍在、target content 未变）
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn a16_embed_failure_skips_merge_entirely() {
-    let _g = db_guard();
-    let (store, dir) = open_dense("a16");
-    seed_episode(&store, "t", "alpha one", &[], Some(one_hot(1)));
-    seed_episode(&store, "s", "beta two", &[], Some(one_hot(2)));
-    let writer = writer_with(&store, Some(Arc::new(MockEmbed::failing())), None, None);
-    let handle_store = writer.store();
-    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
-    candidates.save(make_record("dream_a16", &[], &[("s", "t")], &[]));
-    let ctx = make_ctx(
-        &store,
-        Box::new(writer),
-        Box::new(shm_http::InMemoryRetrievalBackend),
-        None,
-        Arc::clone(&candidates),
-    );
-    let cfg = admin_cfg();
-
-    let resp = apply(&ctx, &cfg, "dream_a16");
-    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-    assert_eq!(
-        get_content(&handle_store, "t").as_deref(),
-        Some("alpha one"),
-        "embed 失败 → target 不得改"
-    );
-    assert!(
-        get_props(&handle_store, "s").is_some(),
-        "embed 失败 → source 不得删"
-    );
-    // target 原向量仍在（未写 None 抹除）。
-    let hits: Vec<String> = handle_store
-        .vector_search_dense(&one_hot(1), 10, None)
-        .expect("vector_search_dense")
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    assert!(
-        hits.contains(&"t".to_string()),
-        "B0：embed 失败不得写 None 抹 target 既有向量: hits={hits:?}"
-    );
+    assert_archived(&handle_store, "s", "t", "alpha");
+    for (id, i) in [("t", 1), ("s", 2)] {
+        let hits = handle_store
+            .vector_search_dense(&one_hot(i), 1, None)
+            .expect("vector_search_dense");
+        assert_eq!(hits[0].0, id, "{hits:?}");
+    }
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1251,14 +1183,14 @@ fn a17_prune_removes_from_bm25_retrieve() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// A18：merge 后 retrieve 命中 target（内容 merged）、不命中 source
+// A18：merge 后 retrieve 只命中 target；restore 后 source 回来
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn a18_merge_syncs_bm25_target_hit_source_miss() {
+fn a18_archived_source_leaves_retrieval_until_restored() {
     let _g = db_guard();
     let (store, dir) = open_dense("a18");
-    seed_episode(&store, "t", "alpha apple", &[], None);
+    seed_episode(&store, "t", "alpha beta banana", &[], None);
     seed_episode(&store, "s", "beta banana", &[], None);
     seed_episode(&store, "x", "gamma grape", &[], None);
     seed_episode(&store, "y", "delta melon", &[], None);
@@ -1297,28 +1229,21 @@ fn a18_merge_syncs_bm25_target_hit_source_miss() {
     let resp = apply(&ctx, &cfg, "dream_a18");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
 
-    // merge 后：banana 只命中 target（内容 merged），不命中 source（已删 + bm25_remove）。
-    let after = retrieve(&ctx, &cfg, "banana");
-    let after_ids = result_ids(&after);
-    assert!(
-        after_ids.contains(&"t".to_string()),
-        "merge 后 banana 应命中 target: {after_ids:?}"
-    );
-    assert!(
-        !after_ids.contains(&"s".to_string()),
-        "merge 后不得命中 source: {after_ids:?}"
-    );
-    let t_item = after
-        .iter()
-        .find(|r| r["node_id"] == Value::String("t".to_string()))
-        .expect("target item");
-    assert_eq!(
-        t_item["content"],
-        Value::String("alpha apple | merged: beta banana".to_string()),
-        "target 检索内容应为 merged"
-    );
+    let after = result_ids(&retrieve(&ctx, &cfg, "banana"));
+    assert!(after.contains(&"t".to_string()), "{after:?}");
+    assert!(!after.contains(&"s".to_string()), "{after:?}");
 
-    // D-source-missing：merge source 缺失 → skip no-op（不写 target；不得拼空 source）。
+    let resp = handle(post("/episodes/s/restore", ""), &cfg, &ctx);
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(
+        !get_props(&handle_store, "s")
+            .unwrap()
+            .contains_key("merged_into")
+    );
+    let back = result_ids(&retrieve(&ctx, &cfg, "banana"));
+    assert!(back.contains(&"s".to_string()), "{back:?}");
+
+    // source 缺失 → 跳过，target 不动。
     seed_episode(&store, "t2", "T2 body", &[], None);
     candidates.save(make_record(
         "dream_a18_missing",
@@ -1328,11 +1253,7 @@ fn a18_merge_syncs_bm25_target_hit_source_miss() {
     ));
     let resp2 = apply(&ctx, &cfg, "dream_a18_missing");
     assert_eq!(json(&resp2.body)["success"], true, "{}", resp2.body);
-    assert_eq!(
-        get_content(&handle_store, "t2").as_deref(),
-        Some("T2 body"),
-        "source 缺失必须 skip no-op（不得把空 source 拼进 target）"
-    );
+    assert_eq!(get_content(&handle_store, "t2").as_deref(), Some("T2 body"));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1347,11 +1268,11 @@ fn a18_merge_syncs_bm25_target_hit_source_miss() {
 fn r1a_community_skips_members_pruned_or_merged_in_same_apply() {
     let _g = db_guard();
     let (store, dir) = open_dense("r1a");
-    // p1 将被 prune；p2 存活；m1 是 merge source（被删）；t1 是 merge target（存活）。
+    // p1 将被 prune；p2 存活；m1 是 merge source（被归档）；t1 是 merge target（存活）。
     seed_episode(&store, "p1", "prune me", &[], None);
     seed_episode(&store, "p2", "alive", &[], None);
     seed_episode(&store, "m1", "merge src", &[], None);
-    seed_episode(&store, "t1", "merge tgt", &[], None);
+    seed_episode(&store, "t1", "the merge src again", &[], None);
     let writer = writer_with(
         &store,
         Some(Arc::new(MockEmbed::ok_default(one_hot(3)))),
@@ -1386,7 +1307,7 @@ fn r1a_community_skips_members_pruned_or_merged_in_same_apply() {
         detail.body
     );
 
-    // 社区节点 + 超边节点照建；只有存活的 p2 有边（p1 被 prune、m1 被 merge 删）。
+    // 社区节点 + 超边节点照建；只有存活的 p2 有边（p1 被 prune、m1 被归档）。
     assert!(
         handle_store
             .get_node(NodeLabel::CommunityNode, "c1")
@@ -1424,15 +1345,8 @@ fn r1a_community_skips_members_pruned_or_merged_in_same_apply() {
         get_props(&handle_store, "p1").is_none(),
         "p1 必须被 prune 删"
     );
-    assert!(
-        get_props(&handle_store, "m1").is_none(),
-        "m1 必须被 merge 删"
-    );
+    assert_archived(&handle_store, "m1", "t1", "merge src");
     assert!(get_props(&handle_store, "p2").is_some(), "p2 存活");
-    assert_eq!(
-        get_content(&handle_store, "t1").as_deref(),
-        Some("merge tgt | merged: merge src")
-    );
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1550,11 +1464,11 @@ fn r1b_pipeline_candidate_pruned_member_in_community_applies_without_503() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// R2：target 存在但 content 为空 → 仍合并（merged = " | merged: " + source），不丢内容
+// R2：source 或 target 内容为空 → 不算重复，都不动
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn r2_merge_into_existing_empty_target_writes_merged_content() {
+fn r2_empty_content_is_never_a_duplicate() {
     let _g = db_guard();
     let (store, dir) = open_dense("r2");
     seed_episode(&store, "t", "", &[], None);
@@ -1567,7 +1481,7 @@ fn r2_merge_into_existing_empty_target_writes_merged_content() {
     );
     let handle_store = writer.store();
     let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
-    candidates.save(make_record("dream_r2", &[], &[("s", "t")], &[]));
+    candidates.save(make_record("dream_r2", &[], &[("s", "t"), ("t", "s")], &[]));
     let ctx = make_ctx(
         &store,
         Box::new(writer),
@@ -1577,92 +1491,11 @@ fn r2_merge_into_existing_empty_target_writes_merged_content() {
     );
     let cfg = admin_cfg();
 
-    // 干跑：target 存在（即便 content 空）→ would_merge 计 1。
     let dry = apply_dry(&ctx, &cfg, "dream_r2");
-    assert_eq!(dry.status, 200, "{}", dry.body);
-    assert_eq!(json(&dry.body)["would_merge"], 1, "{}", dry.body);
-    assert_eq!(get_content(&handle_store, "t").as_deref(), Some(""));
-
+    assert_eq!(json(&dry.body)["would_merge"], 0, "{}", dry.body);
     let resp = apply(&ctx, &cfg, "dream_r2");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-    assert_eq!(
-        get_content(&handle_store, "t").as_deref(),
-        Some(" | merged: S0"),
-        "R2：target 空内容也必须合并（Python: ('' + ' | merged: ' + S)[:2000]）"
-    );
-    assert!(get_props(&handle_store, "s").is_none(), "source 必须被删");
-
-    drop(ctx);
-    let _ = handle_store.as_ref().clone().close();
-    cleanup(&dir);
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// R4：merge 的 embed 调用在写门外（写门内不包 embed）
-// ═══════════════════════════════════════════════════════════════════════════
-
-struct GateSpyEmbed {
-    gate: Arc<Mutex<()>>,
-    unlocked: AtomicBool,
-    calls: AtomicUsize,
-    dense: Vec<f32>,
-}
-
-impl Embed for GateSpyEmbed {
-    fn embed(&self, _key: &str) -> Result<Vec<f32>, EmbedError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        // 写门已被释放 → try_lock 成功（同线程持锁时 try_lock 必 Err）。
-        self.unlocked
-            .store(self.gate.try_lock().is_ok(), Ordering::SeqCst);
-        Ok(self.dense.clone())
-    }
-}
-
-#[test]
-fn r4_merge_embed_runs_outside_write_gate() {
-    let _g = db_guard();
-    let (store, dir) = open_dense("r4");
-    seed_episode(&store, "t", "T0", &[], None);
-    seed_episode(&store, "s", "S0", &[], None);
-    let gate = Arc::new(Mutex::new(()));
-    let spy = Arc::new(GateSpyEmbed {
-        gate: Arc::clone(&gate),
-        unlocked: AtomicBool::new(false),
-        calls: AtomicUsize::new(0),
-        dense: one_hot(4),
-    });
-    let writer = writer_with(
-        &store,
-        Some(Arc::clone(&spy) as Arc<dyn Embed>),
-        None,
-        Some(Arc::clone(&gate)),
-    );
-    let handle_store = writer.store();
-    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
-    candidates.save(make_record("dream_r4", &[], &[("s", "t")], &[]));
-    let ctx = make_ctx(
-        &store,
-        Box::new(writer),
-        Box::new(shm_http::InMemoryRetrievalBackend),
-        None,
-        Arc::clone(&candidates),
-    );
-    let cfg = admin_cfg();
-
-    let resp = apply(&ctx, &cfg, "dream_r4");
-    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-    assert_eq!(
-        get_content(&handle_store, "t").as_deref(),
-        Some("T0 | merged: S0")
-    );
-    assert!(
-        spy.calls.load(Ordering::SeqCst) >= 1,
-        "merge 必须调用 embed（B0 重嵌）"
-    );
-    assert!(
-        spy.unlocked.load(Ordering::SeqCst),
-        "R4：embed 必须在写门之外调用（embed 时 try_lock 应成功）"
-    );
+    assert!(!is_archived(&handle_store, "t") && !is_archived(&handle_store, "s"));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1713,7 +1546,7 @@ fn r5_merge_source_protected_is_skipped() {
     seed_episode(
         &store,
         "s",
-        "S0",
+        "T0",
         &[("protected", PropValue::Str("1".to_string()))],
         None,
     );
@@ -1746,11 +1579,7 @@ fn r5_merge_source_protected_is_skipped() {
         Some("T0"),
         "source 受保护 → 整条 skip，target 不得改"
     );
-    assert_eq!(
-        get_content(&handle_store, "s").as_deref(),
-        Some("S0"),
-        "source 受保护 → 不得删 source"
-    );
+    assert!(!is_archived(&handle_store, "s"));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1795,6 +1624,7 @@ fn r5_merge_target_missing_keeps_source() {
         Some("S0"),
         "target 缺失 → 必须保留 source"
     );
+    assert!(!is_archived(&handle_store, "s"));
     assert!(get_props(&handle_store, "ghost_t").is_none());
 
     drop(ctx);
@@ -1834,6 +1664,8 @@ fn r5_merge_source_equals_target_is_skipped() {
         Some("E0"),
         "source==target → skip（防自杀，不得自合并/自删）"
     );
+
+    assert!(!is_archived(&handle_store, "e"));
 
     drop(ctx);
     let _ = handle_store.as_ref().clone().close();
@@ -1985,25 +1817,32 @@ fn apply_fixture(
     )
 }
 
+/// 删除默认关闭：含删除的候选整个不执行；只归档重复记忆的照常执行。
 #[test]
-fn apply_is_disabled_by_default_but_dry_run_works() {
+fn deletion_is_disabled_by_default_but_archiving_duplicates_is_not() {
     let _g = db_guard();
     assert!(!shm_http::WriterOptions::default().dream_apply_enabled);
     let (store, dir) = open_dense("disabled");
-    seed_episode(&store, "t", "T", &[], None);
-    seed_episode(&store, "s", "S", &[], None);
+    for (id, c) in [("t", "T and S"), ("s", "S"), ("x", "X"), ("y", "Y")] {
+        seed_episode(&store, id, c, &[], None);
+    }
     let ctx = apply_fixture(&store, false, &[("s", "t")]);
+    ctx.candidates
+        .save(make_record("dream_del", &["x"], &[("s", "t")], &[]));
     let cfg = admin_cfg();
 
-    let dry = apply_dry(&ctx, &cfg, "dream_x");
-    assert_eq!(json(&dry.body)["would_merge"], 1, "{}", dry.body);
-    let resp = apply(&ctx, &cfg, "dream_x");
+    let dry = apply_dry(&ctx, &cfg, "dream_del");
+    assert_eq!(json(&dry.body)["would_prune"], 1, "{}", dry.body);
+    let resp = apply(&ctx, &cfg, "dream_del");
     assert_eq!(resp.status, 200);
     let v = json(&resp.body);
     assert_eq!(v["success"], false, "{}", resp.body);
     assert!(v["message"].as_str().unwrap().contains("disabled"));
-    assert_eq!(get_content(&store, "t").as_deref(), Some("T"));
-    assert_eq!(get_content(&store, "s").as_deref(), Some("S"));
+    assert!(get_props(&store, "x").is_some() && !is_archived(&store, "s"));
+
+    let resp = apply(&ctx, &cfg, "dream_x");
+    assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
+    assert_archived(&store, "s", "t", "S");
 
     drop(ctx);
     let _ = store.as_ref().clone().close();
@@ -2017,8 +1856,8 @@ fn merge_never_crosses_namespace_or_visibility() {
     let ns = |n: &str| ("namespace", PropValue::Str(n.to_string()));
     let shared = ("visibility", PropValue::Str("shared".to_string()));
     seed_episode(&store, "t", "T", &[ns("a"), shared], None);
-    seed_episode(&store, "other_ns", "B", &[ns("b")], None);
-    seed_episode(&store, "private", "P", &[ns("a")], None);
+    seed_episode(&store, "other_ns", "T", &[ns("b")], None);
+    seed_episode(&store, "private", "T", &[ns("a")], None);
     let ctx = apply_fixture(&store, true, &[("other_ns", "t"), ("private", "t")]);
     let cfg = admin_cfg();
 
@@ -2027,29 +1866,27 @@ fn merge_never_crosses_namespace_or_visibility() {
     let resp = apply(&ctx, &cfg, "dream_x");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
     assert_eq!(get_content(&store, "t").as_deref(), Some("T"));
-    assert_eq!(get_content(&store, "other_ns").as_deref(), Some("B"));
-    assert_eq!(get_content(&store, "private").as_deref(), Some("P"));
+    assert!(!is_archived(&store, "other_ns") && !is_archived(&store, "private"));
 
     drop(ctx);
     let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }
 
+/// 完全相同的几条互相指向时，至少留下一条可见的。
 #[test]
-fn chained_merge_keeps_all_content() {
+fn identical_memories_pointing_at_each_other_keep_one_visible() {
     let _g = db_guard();
     let (store, dir) = open_dense("chain");
-    for (id, c) in [("a", "AAA"), ("b", "BBB"), ("c", "CCC")] {
-        seed_episode(&store, id, c, &[], None);
+    for id in ["a", "b", "c"] {
+        seed_episode(&store, id, "same", &[], None);
     }
-    let ctx = apply_fixture(&store, true, &[("a", "b"), ("b", "c")]);
+    let ctx = apply_fixture(&store, true, &[("a", "b"), ("b", "c"), ("c", "a")]);
     let resp = apply(&ctx, &admin_cfg(), "dream_x");
     assert_eq!(json(&resp.body)["success"], true, "{}", resp.body);
-    let c = get_content(&store, "c").expect("c");
-    for part in ["AAA", "BBB", "CCC"] {
-        assert!(c.contains(part), "{c}");
-    }
-    assert!(get_props(&store, "a").is_none() && get_props(&store, "b").is_none());
+    assert_archived(&store, "a", "b", "same");
+    assert_archived(&store, "b", "c", "same");
+    assert!(!is_archived(&store, "c"));
 
     drop(ctx);
     let _ = store.as_ref().clone().close();
@@ -2072,7 +1909,7 @@ fn apply_with_spy(
     for (id, content) in [
         ("e1", "one"),
         ("e2", "two"),
-        ("e3", "three"),
+        ("e3", "two three"),
         ("e4", "four"),
     ] {
         seed_episode(&store, id, content, &[], None);
@@ -2108,9 +1945,10 @@ fn audit_failure_refuses_apply_and_changes_nothing() {
         &spy,
         MockEmbed::ok_default(one_hot(3)),
         |store| {
-            for (id, content) in [("e1", "one"), ("e2", "two"), ("e3", "three")] {
+            for (id, content) in [("e1", "one"), ("e2", "two"), ("e3", "two three")] {
                 assert_eq!(get_content(store, id).as_deref(), Some(content), "{id}");
             }
+            assert!(!is_archived(store, "e2"));
         },
         |_| {},
     );
@@ -2141,35 +1979,40 @@ fn audit_is_written_before_any_change() {
     assert_eq!(seen.lock().unwrap().as_deref(), Some("one"));
 }
 
+/// 归档已执行、写社区时出错 → 503 且不标 applied；已执行的 op 不会再记成未执行。
 #[test]
-fn partial_apply_audits_the_ops_that_did_not_run() {
+fn store_error_midway_reports_partial() {
     let _g = db_guard();
+    let (store, dir) = open_dense("partial");
+    seed_episode(&store, "t", "T S", &[], None);
+    seed_episode(&store, "s", "S", &[], None);
     let spy = Arc::new(SpyAudit::new(None));
-    // 维度不对的向量：prune 成功，merge 写 target 时被引擎拒绝。
-    let (status, body, applied) = apply_with_spy(
-        "partial",
-        &spy,
-        MockEmbed::ok_default(vec![1.0; 3]),
-        |store| {
-            assert!(get_content(store, "e1").is_none(), "prune 已执行");
-            assert_eq!(get_content(store, "e2").as_deref(), Some("two"));
-            assert_eq!(get_content(store, "e3").as_deref(), Some("three"));
-        },
-        |_| {},
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    // 引擎拒绝过长的 key。
+    let too_long = "k".repeat(1 << 20);
+    candidates.save(make_record(
+        "dream_x",
+        &[],
+        &[("s", "t")],
+        &[(too_long.as_str(), &["t"])],
+    ));
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer_with(&store, None, None, None)),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        Some(Arc::clone(&spy) as Arc<dyn AuditBackend>),
+        Arc::clone(&candidates),
     );
-    assert_eq!(status, 503, "{body}");
-    assert!(body.contains("partial changes were audited"), "{body}");
-    assert!(!applied);
+    let resp = apply(&ctx, &admin_cfg(), "dream_x");
+    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert!(resp.body.contains("partial changes were audited"));
+    assert!(!candidates.get("dream_x").expect("candidate").applied);
+    assert_archived(&store, "s", "t", "S");
+    assert_eq!(spy.calls(), 1);
 
-    let blocks = spy.blocks.lock().unwrap();
-    assert_eq!(blocks.len(), 2, "{blocks:?}");
-    assert_eq!(blocks[0].len(), 3);
-    let undone: Vec<(&str, &str)> = blocks[1]
-        .iter()
-        .map(|o| (o.node_id.as_str(), o.reason.as_str()))
-        .collect();
-    let reason = "dream_apply: not executed (store error)";
-    assert_eq!(undone, vec![("e3", reason), ("e2", reason)]);
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
 }
 
 #[test]
@@ -2192,7 +2035,7 @@ fn store_closed_after_audit_records_everything_as_not_executed() {
     assert!(!applied);
     let blocks = spy.blocks.lock().unwrap();
     assert_eq!(blocks.len(), 2, "{blocks:?}");
-    assert_eq!(blocks[1].len(), 3);
+    assert_eq!(blocks[1].len(), 2);
 }
 
 /// 请求体里的 `dry_run` 也必须生效：只预览，不改库；非布尔 → 422。
@@ -2200,7 +2043,7 @@ fn store_closed_after_audit_records_everything_as_not_executed() {
 fn dry_run_in_request_body_does_not_execute() {
     let _g = db_guard();
     let (store, dir) = open_dense("dry_body");
-    seed_episode(&store, "t", "T", &[], None);
+    seed_episode(&store, "t", "T S", &[], None);
     seed_episode(&store, "s", "S", &[], None);
     let ctx = apply_fixture(&store, true, &[("s", "t")]);
     let cfg = admin_cfg();
@@ -2210,10 +2053,10 @@ fn dry_run_in_request_body_does_not_execute() {
     assert_eq!(send("{bad").status, 422);
     let dry = send(r#"{"dry_run":true}"#);
     assert_eq!(json(&dry.body)["would_merge"], 1, "{}", dry.body);
-    assert!(get_props(&store, "s").is_some(), "预览不得改库");
+    assert!(!is_archived(&store, "s"), "预览不得改库");
     let real = send(r#"{"dry_run":false}"#);
     assert_eq!(json(&real.body)["success"], true, "{}", real.body);
-    assert!(get_props(&store, "s").is_none());
+    assert!(is_archived(&store, "s"));
 
     drop(ctx);
     let _ = store.as_ref().clone().close();

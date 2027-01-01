@@ -906,7 +906,7 @@ pub enum RelationsOutcome {
 pub struct DreamApplyOps {
     /// 待删除的 `EpisodeNode` node_id。
     pub prune: Vec<String>,
-    /// 待合并 `(source, target)`（`source` 被并入 `target` 后删除）。
+    /// 待合并 `(source, target)`（`source` 是 `target` 的重复，归档后可恢复）。
     pub merge: Vec<(String, String)>,
     /// 待落库社区。
     pub communities: Vec<CommunitySummary>,
@@ -935,7 +935,7 @@ pub enum DreamApplyOutcome {
     },
     /// 执行中途存储出错：未执行的 op 已另记审计块；不标 applied → 503（重跑幂等）。
     Partial,
-    /// 真执行被配置关闭（`dream.apply_enabled=false`，默认）；干跑不受影响。
+    /// 候选含删除，而删除被配置关闭（`dream.apply_enabled=false`，默认）；整个候选不执行。
     Disabled,
     /// 存储不可用 / 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
     Unavailable,

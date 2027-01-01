@@ -507,7 +507,7 @@ impl Similarity for Containment {
 
 /// `hay` 含 `needle`，且匹配处没有切断一个词、数字或版本号（「端口 80」不算含于「端口 8000」，
 /// 「v6.22」不算含于「v6.22.9」）。
-fn contains_whole(hay: &str, needle: &str) -> bool {
+pub fn contains_whole(hay: &str, needle: &str) -> bool {
     fn word(c: Option<char>) -> bool {
         c.is_some_and(|c| c.is_ascii_alphanumeric())
     }

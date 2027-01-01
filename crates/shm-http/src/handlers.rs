@@ -1766,7 +1766,7 @@ pub fn dream_candidate_apply(
         crate::DreamApplyOutcome::Disabled => HttpResponse::json(
             200,
             format!(
-                "{{\"success\":false,\"dream_id\":\"{}\",\"message\":\"Dream apply is disabled (dream.apply_enabled=false); use dry_run=true to preview\"}}",
+                "{{\"success\":false,\"dream_id\":\"{}\",\"message\":\"This candidate deletes memories, which is disabled (dream.apply_enabled=false); use dry_run=true to preview\"}}",
                 json_escape(dream_id)
             ),
         ),
