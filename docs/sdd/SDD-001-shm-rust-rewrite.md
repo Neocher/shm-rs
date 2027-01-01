@@ -59,7 +59,7 @@ Python 版 SHM 功能完整但工程债重：巨型模块（`retrieval/query_rou
 
 ### 2.5 检索
 - **FUSION** 三路融合权重：`vector 0.35 / BM25 0.40 / entity 0.25`；固定尺度归一融合（弃 min-max 膨胀）。
-- rerank 头 15；受控扩展通道（社区→实体→作用域→事实/属性），**扩展分 ≤ 0.9 × 种子分**。
+- rerank 候选池（融合头 8 + 向量高分补满 15）；受控扩展通道（社区→实体→作用域→事实/属性），**扩展分 ≤ 0.9 × 种子分**。
 - 预算 3 秒 + 卸载；**超时降级仍返回 200 + `degraded=true`**（不得改 5xx）。
 - 响应字段：`strategy_used / results[] / total_found / latency_ms / degraded`；`EpisodicResult`: `node_id, content, score∈[0,1], tau_value, source, hyperedge_id, community_id, created_at, retrieval_level, risk_level, modality`。
 

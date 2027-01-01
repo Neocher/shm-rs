@@ -9,8 +9,8 @@
 
 use shm_retrieval::{
     Candidate, Channel, ExpansionCandidate, ExpansionChannel, FusedItem, FusionWeights,
-    IdentityReranker, RERANK_INPUT_K, SRC_BM25, SRC_ENTITY, SRC_EXPANSION, SRC_VECTOR,
-    expand_controlled, expansion_score, fuse, normalize,
+    IdentityReranker, SRC_BM25, SRC_ENTITY, SRC_EXPANSION, SRC_VECTOR, expand_controlled,
+    expansion_score, fuse, normalize,
 };
 
 const FUSION_FIX: &str = include_str!("fixtures/diff_fusion.json");
@@ -501,9 +501,9 @@ fn fusion_over_tolerance_fails() {
 
 #[test]
 fn rerank_structure() {
-    // §5-5：16 条 → 头 15 + 尾 1 保序；14 条 → 原序不变（不足 15 不补）。
+    // §5-5：无分数（identity）→ 16 条、14 条都原序不变。
     for case in rerank_cases() {
-        let got = shm_retrieval::rerank_head(case.items, "q", &IdentityReranker, RERANK_INPUT_K);
+        let got = shm_retrieval::rerank_head(case.items, &[], "q", &IdentityReranker);
         let ids: Vec<String> = got.iter().map(|i| i.node_id.clone()).collect();
         assert_eq!(ids, case.expected_ids, "case {}", case.id);
     }

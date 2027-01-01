@@ -96,17 +96,12 @@ fn fusion_backend(src: Box<dyn CandidateSource>) -> FusionRetrievalBackend {
     FusionRetrievalBackend::new(src, clock)
 }
 
-/// 重打分器：反转并把分数全部改成 `99.0 - i`（证明 rerank 是否被执行）。
+/// 重打分器：给池内越靠后的候选越高分（执行了就会反转顺序，证明 rerank 是否被执行）。
 struct ExtremeReranker;
 
 impl Reranker for ExtremeReranker {
-    fn rerank(&self, _q: &str, items: Vec<FusedItem>) -> Vec<FusedItem> {
-        let mut out = items;
-        out.reverse();
-        for (i, it) in out.iter_mut().enumerate() {
-            it.score = 99.0 - i as f64;
-        }
-        out
+    fn rerank(&self, _q: &str, items: &[FusedItem]) -> Option<Vec<f64>> {
+        Some((0..items.len()).map(|i| i as f64).collect())
     }
 }
 
@@ -317,7 +312,7 @@ fn budget_exhausted_returns_200_degraded_partial() {
         .map(|r| r["node_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["a", "b"]);
-    // rerank 未执行（仍是 fusion 分 0.35×vector 分，未被改写成 99）。
+    // rerank 未执行（顺序未被 ExtremeReranker 反转，仍是 fusion 分 0.35×vector 分）。
     assert!((results[0]["score"].as_f64().unwrap() - 0.28).abs() < 1e-12);
     assert!((results[1]["score"].as_f64().unwrap() - 0.14).abs() < 1e-12);
 }

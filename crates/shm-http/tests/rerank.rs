@@ -124,7 +124,7 @@ fn names(r: &[(String, f64)]) -> Vec<&str> {
 #[test]
 fn head_follows_reranker_tail_stays_put() {
     let _g = db_guard();
-    // 越靠后的文档分越高 → 头 15 条应整体倒序；分数为负也不影响。
+    // 越靠后的文档分越高 → 池（融合头 8 + 向量高分补满 15）整体倒序；分数为负也不影响。
     let (addr, seen) = sidecar(|docs| {
         let s: Vec<f64> = (0..docs.len()).map(|i| i as f64 - 100.0).collect();
         Some((200, serde_json::json!({ "scores": s }).to_string()))

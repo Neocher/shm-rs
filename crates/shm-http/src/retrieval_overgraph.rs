@@ -497,7 +497,7 @@ impl RetrievalBackend for OverGraphRetrievalBackend {
         let source = ScopedSource {
             inner: &self.source,
             scope: req.scope(),
-            // rerank 看头部 RERANK_INPUT_K 条，至少凑满它。
+            // rerank 池要 RERANK_INPUT_K 条，至少凑满它。
             want: wider.top_k.max(RERANK_INPUT_K),
             degraded: AtomicBool::new(false),
         };

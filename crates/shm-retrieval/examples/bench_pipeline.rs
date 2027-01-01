@@ -1,6 +1,6 @@
 //! M4 检索纯函数管线微基准（TASK-20261224-21）。
 //!
-//! 计时 `fuse` → `rerank_head`（IdentityReranker，头 15）→ `expand_controlled`
+//! 计时 `fuse` → `rerank_head`（IdentityReranker，候选池 15）→ `expand_controlled`
 //! （4 扩展通道）端到端。std `Instant` 计时 + nearest-rank 中位数（p50/p95），
 //! 单位微秒。合成候选（固定 seed xorshift64，3 通道各 1000 候选）。
 //!
@@ -16,7 +16,6 @@ use std::time::Instant;
 const RUNS: usize = 1000;
 const WARMUP: usize = 3;
 const CANDIDATES_PER_CHANNEL: usize = 1000;
-const HEAD_K: usize = 15;
 const DEFAULT_MAX_APPEND: [usize; 4] = [20; 4];
 
 /// 单条扩展通道存储（Box 闭包，主函数持所有权）。
@@ -111,7 +110,7 @@ fn run_once(
     let dt_fuse = t0.elapsed().as_secs_f64() * 1_000_000.0;
 
     let t1 = Instant::now();
-    let ranked = rerank_head(fused, "bench-query", &IdentityReranker, HEAD_K);
+    let ranked = rerank_head(fused, vector, "bench-query", &IdentityReranker);
     let dt_rerank = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
     let t2 = Instant::now();

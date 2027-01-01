@@ -57,18 +57,12 @@ impl CandidateSource for AdvancingSource {
     }
 }
 
-/// 逆序重排器：反转头部 + 把分数改写为 `100 + idx`（证明 rerank 是「变换」而非追加）。
+/// 逆序重排器：给候选池打递增分（越靠后分越高），池整体倒序。
 struct ReverseReranker;
 
 impl Reranker for ReverseReranker {
-    fn rerank(&self, _q: &str, items: Vec<FusedItem>) -> Vec<FusedItem> {
-        let mut out = items;
-        out.reverse();
-        for (i, it) in out.iter_mut().enumerate() {
-            // 递减重打分：反转后的新顺序在后续扩展合并的降序排序中保持（真实 reranker 亦返回降序）。
-            it.score = 100.0 - i as f64;
-        }
-        out
+    fn rerank(&self, _q: &str, items: &[FusedItem]) -> Option<Vec<f64>> {
+        Some((0..items.len()).map(|i| i as f64).collect())
     }
 }
 
@@ -143,9 +137,9 @@ fn sources_bitmask_and_multi_flag() {
     assert!(!m.multi);
 }
 
-// ── #3 rerank 用自定义 Reranker 重排头 15，尾部保序 ──────────────────────────
+// ── #3 rerank 用自定义 Reranker 重排候选池（15 条），池外保序，分数仍是融合分 ───────
 #[test]
-fn rerank_transforms_head_15_and_preserves_tail() {
+fn rerank_transforms_pool_15_and_preserves_rest() {
     let clock = ManualClock::new(0.0);
     let vector: Vec<Candidate> = (0..20)
         .map(|i| cand(&format!("n{i:02}"), 1.0 - i as f64 * 0.04))
@@ -161,21 +155,18 @@ fn rerank_transforms_head_15_and_preserves_tail() {
 
     assert_eq!(RERANK_INPUT_K, 15);
     assert_eq!(r.results.len(), 20, "rerank 不改长度");
-    // 头 15 被反转并重打分（证明是变换，不是 extend 追加）。
+    // 池（融合头 8 + 向量高分补满 = n00..n14）被反转（证明是变换，不是 extend 追加）。
     for (i, item) in r.results.iter().take(15).enumerate() {
-        let expect_id = format!("n{:02}", 14 - i);
-        assert_eq!(item.node_id, expect_id, "头部第 {i} 位");
-        assert!(
-            (item.score - (100.0 - i as f64)).abs() < 1e-12,
-            "头部重打分 {i}"
-        );
+        assert_eq!(item.node_id, format!("n{:02}", 14 - i), "池第 {i} 位");
     }
-    // 尾部 5 条保序、分数未变（仍为 fusion 分 0.35×vector 分）。
+    // 池外 5 条保序接在后面。
     for (j, item) in r.results.iter().skip(15).enumerate() {
-        let idx = 15 + j;
-        assert_eq!(item.node_id, format!("n{idx:02}"));
-        let orig = 0.35 * (1.0 - idx as f64 * 0.04);
-        assert!((item.score - orig).abs() < 1e-12, "尾部保序 {idx}");
+        assert_eq!(item.node_id, format!("n{:02}", 15 + j));
+    }
+    // 分数按名次仍是融合分（降序，第 i 名拿第 i 高的融合分）。
+    for (i, item) in r.results.iter().enumerate() {
+        let orig = 0.35 * (1.0 - i as f64 * 0.04);
+        assert!((item.score - orig).abs() < 1e-12, "名次 {i} 的分数");
     }
 }
 
@@ -226,7 +217,7 @@ fn budget_exhausted_skips_rerank_and_expansion() {
     let src = AdvancingSource {
         clock: Arc::clone(&clock),
         advance_to: 3.0,
-        vector: vec![cand("n1", 1.0)],
+        vector: vec![cand("n1", 1.0), cand("n2", 0.5)],
     };
     let f = |seeds: &[FusedItem]| -> Vec<ExpansionCandidate> {
         vec![ExpansionCandidate {
@@ -242,12 +233,13 @@ fn budget_exhausted_skips_rerank_and_expansion() {
     let r = run_retrieve_pipeline("q", Strategy::Auto, 3.0, clock.as_ref(), 30, &src, &pl);
 
     assert!(r.degraded);
-    assert_eq!(r.results.len(), 1, "保留 fusion partial");
-    assert_eq!(r.results[0].node_id, "n1");
-    assert!(
-        (r.results[0].score - 0.35).abs() < 1e-12,
-        "reranker 未执行（仍为 fusion 分）"
+    let ids: Vec<&str> = r.results.iter().map(|i| i.node_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["n1", "n2"],
+        "保留 fusion partial，reranker 未执行（否则会反转）"
     );
+    assert!((r.results[0].score - 0.35).abs() < 1e-12);
     assert!(
         !r.results.iter().any(|i| i.node_id == "exp"),
         "extension 未执行"
@@ -261,7 +253,7 @@ fn budget_guard_off_runs_all_stages() {
     let src = AdvancingSource {
         clock: Arc::clone(&clock),
         advance_to: 100.0,
-        vector: vec![cand("n1", 1.0)],
+        vector: vec![cand("n1", 1.0), cand("n2", 0.5)],
     };
     let f = |seeds: &[FusedItem]| -> Vec<ExpansionCandidate> {
         vec![ExpansionCandidate {
@@ -278,10 +270,14 @@ fn budget_guard_off_runs_all_stages() {
 
     assert!(!r.degraded, "守卫关闭 → 不降级");
     let ids: Vec<&str> = r.results.iter().map(|i| i.node_id.as_str()).collect();
-    assert_eq!(ids, vec!["n1", "exp"], "rerank 与 expansion 都执行");
+    assert_eq!(
+        ids,
+        vec!["n2", "exp", "n1"],
+        "rerank（反转）与 expansion 都执行"
+    );
     assert!(
-        (r.results[0].score - 100.0).abs() < 1e-12,
-        "reranker 变换生效"
+        (r.results[0].score - 0.35).abs() < 1e-12,
+        "名次 1 仍拿最高融合分"
     );
 }
 
