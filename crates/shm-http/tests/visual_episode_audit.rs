@@ -88,6 +88,7 @@ fn ctx_with(store: Box<dyn StoreBackend>) -> AppContext {
         candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

@@ -20,12 +20,15 @@ const GATE_WAIT: Duration = Duration::from_millis(300);
 const MAX_DOC_CHARS: usize = 3000;
 
 /// 经 sidecar `/rerank` 打分的重排器。
+///
+/// 克隆共享同一把串行门：检索重排与段落打分排队进同一个 sidecar，不互相抢。
+#[derive(Clone)]
 pub struct SidecarReranker {
     store: Arc<OverGraphStore>,
     client: HttpEmbed,
-    gate: Mutex<()>,
+    gate: Arc<Mutex<()>>,
     /// 上次是否失败（只在状态变化时写日志，避免 sidecar 停机时刷屏）。
-    failing: AtomicBool,
+    failing: Arc<AtomicBool>,
 }
 
 impl SidecarReranker {
@@ -33,8 +36,8 @@ impl SidecarReranker {
         Self {
             store,
             client: client.with_read_timeout(RERANK_TIMEOUT),
-            gate: Mutex::new(()),
-            failing: AtomicBool::new(false),
+            gate: Arc::new(Mutex::new(())),
+            failing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -52,6 +55,10 @@ impl SidecarReranker {
                 },
             )
             .collect();
+        self.score_docs(query, &docs)
+    }
+
+    fn score_docs(&self, query: &str, docs: &[String]) -> Result<Vec<f64>, String> {
         let query: String = query.chars().take(MAX_DOC_CHARS).collect();
 
         let deadline = Instant::now() + GATE_WAIT;
@@ -65,16 +72,12 @@ impl SidecarReranker {
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             }
         };
-        self.client.rerank(&query, &docs).map_err(|e| e.to_string())
+        self.client.rerank(&query, docs).map_err(|e| e.to_string())
     }
-}
 
-impl Reranker for SidecarReranker {
-    fn rerank(&self, query: &str, items: &[FusedItem]) -> Option<Vec<f64>> {
-        if items.len() < 2 {
-            return None;
-        }
-        match self.scores(query, items) {
+    /// 只在状态变化时写日志；失败 → `None`。
+    fn report(&self, result: Result<Vec<f64>, String>) -> Option<Vec<f64>> {
+        match result {
             Ok(scores) => {
                 if self.failing.swap(false, Ordering::Relaxed) {
                     eprintln!("rerank: recovered");
@@ -88,5 +91,19 @@ impl Reranker for SidecarReranker {
                 None
             }
         }
+    }
+
+    /// 直接给文本打分（与 `docs` 按位置对齐）；拿不到分数 → `None`。
+    pub fn rerank_texts(&self, query: &str, docs: &[String]) -> Option<Vec<f64>> {
+        self.report(self.score_docs(query, docs))
+    }
+}
+
+impl Reranker for SidecarReranker {
+    fn rerank(&self, query: &str, items: &[FusedItem]) -> Option<Vec<f64>> {
+        if items.len() < 2 {
+            return None;
+        }
+        self.report(self.scores(query, items))
     }
 }

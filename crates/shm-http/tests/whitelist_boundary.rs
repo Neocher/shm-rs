@@ -48,6 +48,7 @@ fn call(body: &Value) -> (u16, String) {
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     };
     let req = HttpRequest::new("POST", "/query")
         .json(&body.to_string())

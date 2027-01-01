@@ -47,6 +47,7 @@ fn ctx_with(retrieval: Box<dyn RetrievalBackend>) -> AppContext {
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

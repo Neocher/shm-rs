@@ -692,6 +692,7 @@ fn ctx_with_real_backends(store: &Arc<OverGraphStore>, clock: Arc<FixedClock>) -
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

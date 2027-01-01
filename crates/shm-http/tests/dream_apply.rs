@@ -298,6 +298,7 @@ fn make_ctx(
         candidates,
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

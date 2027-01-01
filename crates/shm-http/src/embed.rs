@@ -67,6 +67,11 @@ impl std::error::Error for EmbedError {}
 pub trait Embed: Send + Sync {
     /// 查询 key → f32 向量；未知 key → `Err(EmbedError::UnknownKey)`。
     fn embed(&self, key: &str) -> Result<Vec<f32>, EmbedError>;
+
+    /// 批量版本，与 `texts` 按位置对齐；默认逐条回落 [`Self::embed`]，`HttpEmbed` 覆写为一次请求。
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        texts.iter().map(|t| self.embed(t)).collect()
+    }
 }
 
 /// 确定性查询向量映射（hermetic，无网络/无模型/无时钟）。
@@ -277,6 +282,10 @@ impl Embed for HttpEmbed {
         let mut out = self.embed_batch(&[text])?;
         out.pop()
             .ok_or_else(|| EmbedError::InvalidResponse("empty vectors for single text".to_string()))
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        HttpEmbed::embed_batch(self, texts)
     }
 }
 

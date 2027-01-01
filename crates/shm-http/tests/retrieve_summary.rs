@@ -171,6 +171,7 @@ fn ctx_with_clock(
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

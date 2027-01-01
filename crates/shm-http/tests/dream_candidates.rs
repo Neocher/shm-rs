@@ -42,6 +42,7 @@ fn make_ctx(clock: Arc<dyn Clock>, dream: DreamShared) -> AppContext {
         candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

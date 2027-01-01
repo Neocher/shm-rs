@@ -459,6 +459,9 @@ fn parse_bool_field(body: &Value, name: &str, default: bool) -> Result<bool, Htt
     }
 }
 
+/// `/memories/passages` 的 `max_chars` 缺省值。
+const DEFAULT_PASSAGE_CHARS: usize = 1000;
+
 /// POST /memories/retrieve
 ///
 /// 全字段解析（8 字段对齐 golden `request_fields`）+ 映射 golden 4 字段响应
@@ -544,6 +547,66 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
             json_escape(query),
             ignored
         ),
+    )
+}
+
+/// POST /memories/passages
+///
+/// `query` 校验同 `/memories/retrieve`；`max_chars` 为整数 200..=20000（缺省 1000），否则 422。
+/// 未注入段落后端 → 503。
+pub fn passages(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(query) = body.get("query").and_then(|v| v.as_str()) else {
+        return unprocessable("query field required");
+    };
+    let max_chars = match body.get("max_chars") {
+        None => DEFAULT_PASSAGE_CHARS,
+        Some(v) => match v.as_u64() {
+            Some(n) if (200..=20000).contains(&n) => n as usize,
+            _ => return unprocessable("max_chars must be an integer between 200 and 20000"),
+        },
+    };
+    let include_shared = match parse_bool_field(&body, "include_shared", true) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let namespace = match body.get("namespace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return unprocessable("namespace must be a string"),
+    };
+    let Some(backend) = ctx.passages.as_ref() else {
+        return unavailable("Passage search not available");
+    };
+    let result = backend.passages(
+        &crate::PassageRequest {
+            query: query.to_string(),
+            max_chars,
+            namespace,
+            include_shared,
+        },
+        ctx.retrieval.as_ref(),
+    );
+    let passages: Vec<Value> = result
+        .passages
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "node_id": p.node_id,
+                "text": p.text,
+                "score": p.score,
+                "source": p.source,
+                "created_at": p.created_at,
+            })
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        serde_json::json!({ "passages": passages, "degraded": result.degraded, "query": query })
+            .to_string(),
     )
 }
 

@@ -201,6 +201,7 @@ fn run_real_shadow() -> ShadowReport {
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     };
 
     let mut matched = 0usize;

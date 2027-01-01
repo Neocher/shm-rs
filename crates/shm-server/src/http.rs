@@ -419,6 +419,7 @@ pub fn build_context_with_sidecars(
         candidates,
         ontology: shm_http::OntologyRegistry::default(),
         evidence,
+        passages: None,
     }
 }
 
@@ -435,6 +436,7 @@ pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) 
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

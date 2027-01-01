@@ -68,6 +68,7 @@ fn make_ctx(
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 
@@ -199,6 +200,7 @@ fn http_search_vector_matches_golden() {
             candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
             ontology: shm_http::OntologyRegistry::default(),
             evidence: None,
+            passages: None,
         };
         let req = authed(
             "/search/vector",

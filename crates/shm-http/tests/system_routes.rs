@@ -80,6 +80,7 @@ fn ctx_with(store: Box<dyn StoreBackend>, evidence: Option<EvidenceStats>) -> Ap
         candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence,
+        passages: None,
     }
 }
 

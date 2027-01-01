@@ -38,6 +38,7 @@ pub mod handlers;
 pub mod memory_reads;
 pub mod middleware;
 pub mod ontology;
+pub mod passages;
 pub mod procfs;
 pub mod request;
 pub mod rerank;
@@ -100,6 +101,10 @@ pub use middleware::{
     TokenInfo,
 };
 pub use ontology::{AttributeDef, EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, OntologyRegistry};
+pub use passages::{
+    Passage, PassageBackend, PassageIndex, PassageRequest, PassageResult, PassageSearch,
+    PassageSync, RECALL_TOP_K, SyncReport, split,
+};
 pub use request::HttpRequest;
 pub use rerank::SidecarReranker;
 pub use response::HttpResponse;
@@ -1340,6 +1345,8 @@ pub struct AppContext {
     pub ontology: OntologyRegistry,
     /// R7-2 evidence 追踪器快照（`None` = 未初始化 → `GET /evidence/stats` 返 200 disabled）。
     pub evidence: Option<EvidenceStats>,
+    /// 段落检索（`None` = 未注入 → `POST /memories/passages` 返 503）。
+    pub passages: Option<Box<dyn PassageBackend>>,
 }
 
 impl AppContext {
@@ -1438,5 +1445,6 @@ pub fn test_context(clock: Arc<dyn Clock>) -> AppContext {
         candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }

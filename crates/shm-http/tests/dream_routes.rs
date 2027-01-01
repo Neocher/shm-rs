@@ -46,6 +46,7 @@ fn make_ctx(clock: Arc<dyn Clock>, dream: DreamShared) -> AppContext {
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 
@@ -306,8 +307,8 @@ fn reset_route_is_implemented_not_placeholder() {
     assert_eq!(resp.status, 200, "{}", resp.body);
     assert!(resp.body.contains("\"dream_id\""), "{}", resp.body);
 
-    // 路由表侧：/dream/reset 为 Implemented，ROUTES 仍 68 条
-    assert_eq!(ROUTES.len(), 68);
+    // 路由表侧：/dream/reset 为 Implemented，ROUTES 仍 69 条
+    assert_eq!(ROUTES.len(), 69);
     let reset = ROUTES
         .iter()
         .find(|r| r.method == "POST" && r.template == "/dream/reset")
@@ -315,14 +316,14 @@ fn reset_route_is_implemented_not_placeholder() {
     assert!(matches!(reset.target, RouteTarget::Implemented(_)));
 }
 
-// ───────────────────────── #11 golden 68 set-equal 不放宽 ─────────
+// ───────────────────────── #11 golden 69 set-equal 不放宽 ─────────
 
 #[test]
 fn golden_route_count_remains_68_set_equal() {
     let text = include_str!("../../../golden/http_routes.json");
     let golden: Value = serde_json::from_str(text).expect("golden JSON");
     let list = golden.as_array().expect("array");
-    assert_eq!(list.len(), 68, "golden 68 条不放宽");
+    assert_eq!(list.len(), 69, "golden 69 条不放宽");
     let ours: std::collections::BTreeSet<(String, String)> = ROUTES
         .iter()
         .map(|r| (r.method.to_string(), r.template.to_string()))
@@ -336,7 +337,7 @@ fn golden_route_count_remains_68_set_equal() {
             )
         })
         .collect();
-    assert_eq!(ours, theirs, "ROUTES 与 golden 68 条必须 set-equal");
+    assert_eq!(ours, theirs, "ROUTES 与 golden 69 条必须 set-equal");
 }
 
 // ───────────────────────── #12 hermetic（FixedClock） ─────────────

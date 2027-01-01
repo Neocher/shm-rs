@@ -428,6 +428,12 @@ pub const ROUTES: &[Route] = &[
         target: RouteTarget::Implemented(handlers::supersede),
     },
     Route {
+        method: "POST",
+        template: "/memories/passages",
+        params: &[],
+        target: RouteTarget::Implemented(handlers::passages),
+    },
+    Route {
         method: "GET",
         template: "/api/health",
         params: &[],

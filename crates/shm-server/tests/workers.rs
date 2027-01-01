@@ -401,6 +401,7 @@ fn build_ctx(rate_limit: RateLimitConfig, store: Box<dyn StoreBackend>) -> AppCo
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

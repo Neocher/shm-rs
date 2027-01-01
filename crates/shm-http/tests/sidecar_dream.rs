@@ -126,6 +126,7 @@ fn make_ctx(
         candidates,
         ontology: OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

@@ -97,6 +97,7 @@ fn make_ctx(writer: Box<dyn WriterBackend>, retrieval: Box<dyn RetrievalBackend>
         candidates: Arc::new(InMemoryDreamCandidateStore::default()),
         ontology: OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

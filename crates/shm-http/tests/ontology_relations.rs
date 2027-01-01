@@ -63,6 +63,7 @@ fn make_ctx(store: Box<dyn StoreBackend>) -> AppContext {
         candidates: Arc::new(shm_http::InMemoryDreamCandidateStore::default()),
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
+        passages: None,
     }
 }
 

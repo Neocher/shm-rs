@@ -330,6 +330,11 @@
     "summary": "标记旧记忆已被新记忆取代（Rust 新增）"
   },
   {
+    "method": "POST",
+    "path": "/memories/passages",
+    "summary": "返回与问题最相关的记忆段落（Rust 新增）"
+  },
+  {
     "method": "GET",
     "path": "/api/health",
     "summary": "轻量探活（免认证）"

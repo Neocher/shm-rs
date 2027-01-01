@@ -8,17 +8,18 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use shm_http::{
-    AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, EvidenceFile,
-    FactExtractor, FactQueue, FactQueueConfig, FactQueueHandle, FactSink, FileDreamCandidateStore,
-    HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend, OverGraphStoreBackend,
-    OverGraphWriterBackend, SidecarReranker, VectorBackfill, WriterOptions,
-    build_bm25_index_for_config, build_entity_index_for_config,
+    AuditBackend, AuditChainFile, DreamBackground, DreamDataSource, DreamShared, Embed,
+    EvidenceFile, FactExtractor, FactQueue, FactQueueConfig, FactQueueHandle, FactSink,
+    FileDreamCandidateStore, HttpEmbed, OverGraphDreamDataSource, OverGraphRetrievalBackend,
+    OverGraphStoreBackend, OverGraphWriterBackend, PassageIndex, PassageSearch, PassageSync,
+    SidecarReranker, VectorBackfill, WriterOptions, build_bm25_index_for_config,
+    build_entity_index_for_config,
 };
-use shm_server::backfill::{self, spawn_backfill};
+use shm_server::backfill::{self, spawn_backfill, spawn_passages};
 use shm_server::config::{
     Config, bm25_config_from, ef_search_config_from, entity_config_from, flush_config_from,
     llm_config_from, parse_embed_endpoint, process_env, process_env_with_dev_mode,
@@ -159,10 +160,18 @@ fn run() -> Result<(), String> {
     // R9-1：注入时钟（dream scheduler 与 flush scheduler 共用）+ 写计数/last_write 回调。
     let now_fn: scheduler::NowFn = Arc::new(scheduler::system_now);
     let flush_counters = FlushCounters::new();
+    // 有写入时立即唤醒段落同步线程（线程稍后才启动，故经 OnceLock 取句柄）。
+    let passages_thread: Arc<OnceLock<std::thread::Thread>> = Arc::new(OnceLock::new());
     let on_write: Arc<dyn Fn() + Send + Sync> = {
         let counters = flush_counters.clone();
         let now = Arc::clone(&now_fn);
-        Arc::new(move || counters.record_write(now()))
+        let wake = Arc::clone(&passages_thread);
+        Arc::new(move || {
+            counters.record_write(now());
+            if let Some(t) = wake.get() {
+                t.unpark();
+            }
+        })
     };
     let flush_store = store.clone();
     // R9-6 P4：写单通道门（worker 写段 / flush 线程 / dream persist 三方互斥；单锁无嵌套）。
@@ -220,6 +229,8 @@ fn run() -> Result<(), String> {
     );
     let mut shared_store = writer.store();
     let rerank_client = embed.clone();
+    let passage_embed: Arc<dyn Embed> = Arc::new(embed.clone());
+    let passage_index = Arc::new(PassageIndex::default());
     let store_backend = OverGraphStoreBackend::with_audit(Arc::clone(&shared_store), audit);
     let retrieval = match (bm25.clone(), entity_index.clone()) {
         (Some(bm25_index), entity) => OverGraphRetrievalBackend::with_bm25_and_entity(
@@ -238,13 +249,22 @@ fn run() -> Result<(), String> {
         ),
         (None, None) => OverGraphRetrievalBackend::new(Arc::clone(&shared_store), Box::new(embed)),
     };
-    let retrieval = if rerank_enabled_from(&config) {
-        retrieval.with_reranker(Box::new(SidecarReranker::new(
-            Arc::clone(&shared_store),
-            rerank_client,
-        )))
-    } else {
-        retrieval
+    let reranker = rerank_enabled_from(&config)
+        .then(|| SidecarReranker::new(Arc::clone(&shared_store), rerank_client));
+    let retrieval = match &reranker {
+        Some(r) => retrieval.with_reranker(Box::new(r.clone())),
+        None => retrieval,
+    };
+    let passage_search = PassageSearch::new(
+        Arc::clone(&shared_store),
+        Arc::clone(&passage_index),
+        Arc::clone(&passage_embed),
+        reranker,
+    );
+    let passage_job = PassageSync {
+        store: (*shared_store).clone(),
+        embed: passage_embed,
+        index: passage_index,
     };
 
     // R9-12：启动预热（bind 前；只读 1 次 `vector_search_dense(q0, k=10)`；fail-open——
@@ -326,6 +346,8 @@ fn run() -> Result<(), String> {
         Some(write_gate),
     );
     let backfill_handle = spawn_backfill(backfill_job, backfill::INTERVAL, backfill::MAX_INTERVAL);
+    let passages_handle = spawn_passages(passage_job, backfill::INTERVAL, backfill::MAX_INTERVAL);
+    let _ = passages_thread.set(passages_handle.thread().clone());
     let scheduler_handle = spawn_scheduler(
         shared.clone(),
         dream_cfg,
@@ -346,7 +368,7 @@ fn run() -> Result<(), String> {
         loopback_only: shm_http::middleware::is_loopback_host(&api.host),
         allowed: api.cors_origins,
     };
-    let ctx = shm_server::http::build_context_with_sidecars(
+    let mut ctx = shm_server::http::build_context_with_sidecars(
         &http_cfg,
         Box::new(store_backend),
         Box::new(writer),
@@ -355,6 +377,7 @@ fn run() -> Result<(), String> {
         candidates,
         evidence,
     );
+    ctx.passages = Some(Box::new(passage_search));
     // accept 循环结束（serve 返回）后按固定顺序收尾（R9-4 硬要求 2）：
     // ① dream 调度线程 stop_and_join（它持 store.clone()，idle dream 可能在跑）
     // ② join 显式 dream 后台 jobs（有界；SIGTERM 时若 dream 在跑，退出最多延后 ~22s，
@@ -370,6 +393,7 @@ fn run() -> Result<(), String> {
     }
     // 补录线程持 store 克隆，也必须先于 close 退出。
     backfill_handle.stop_and_join();
+    passages_handle.stop_and_join();
     shared.begin_stop();
     shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
         // R9-6：store 为 `Arc<OverGraphStore>`；全部后台线程与 `AppContext` 已 drop，
