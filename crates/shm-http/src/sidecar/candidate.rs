@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::dream_candidate::{
-    CommunitySummary, DreamCandidateRecord, DreamCandidateStore, DreamCandidateSummary, MergeOp,
-    PruneOp,
+    CommunitySummary, CommunityText, DreamCandidateRecord, DreamCandidateStore,
+    DreamCandidateSummary, MergeOp, PruneOp,
 };
 
 /// 候选文件目录（`{data_dir}/dream_candidates/`）。
@@ -187,7 +187,17 @@ pub fn serialize_record(c: &DreamCandidateRecord) -> String {
             }
             out.push_str(&json_str(mid));
         }
-        out.push_str("]}");
+        out.push(']');
+        if let Some(t) = &cs.text {
+            out.push_str(&format!(
+                ", \"report\": {}, \"keywords\": {}, \"patterns\": {}, \"contradictions\": {}",
+                json_str(&t.report),
+                json_str_list(&t.keywords),
+                json_str_list(&t.patterns),
+                json_str_list(&t.contradictions)
+            ));
+        }
+        out.push('}');
     }
     out.push_str("], \"prune_ops\": [");
     for (i, op) in c.prune_ops.iter().enumerate() {
@@ -252,8 +262,34 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+fn json_str_list(items: &[String]) -> String {
+    let items: Vec<String> = items.iter().map(|s| json_str(s)).collect();
+    format!("[{}]", items.join(", "))
+}
+
 fn json_f64(v: f64) -> String {
     serde_json::to_string(&v).unwrap_or_else(|_| "0.0".to_string())
+}
+
+/// 读 LLM 摘要；没有非空 `report` → `None`。
+fn parse_text(it: &Value) -> Option<CommunityText> {
+    let list = |key: &str| -> Vec<String> {
+        it.get(key)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let report = it.get("report").and_then(Value::as_str)?.to_string();
+    (!report.is_empty()).then(|| CommunityText {
+        report,
+        keywords: list("keywords"),
+        patterns: list("patterns"),
+        contradictions: list("contradictions"),
+    })
 }
 
 /// JSON value → 候选记录（缺失字段容忍默认；非对象 → `None`）。
@@ -315,6 +351,7 @@ fn parse_record(id_hint: &str, value: &Value) -> Option<DreamCandidateRecord> {
                             .to_string(),
                         member_count,
                         member_ids,
+                        text: parse_text(it),
                     }
                 })
                 .collect()

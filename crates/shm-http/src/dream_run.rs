@@ -20,7 +20,7 @@ use shm_engine::{
 use shm_store::Query;
 
 use crate::dream_candidate::{
-    CommunitySummary, DreamCandidateRecord, DreamCandidateStore, MergeOp, PruneOp,
+    CommunitySummary, CommunityText, DreamCandidateRecord, DreamCandidateStore, MergeOp, PruneOp,
 };
 use crate::dream_status::DreamShared;
 use crate::response::HttpResponse;
@@ -110,6 +110,8 @@ fn default_stages(
 pub struct DreamRun {
     pub report: DreamReport,
     pub ctx: DreamCtx,
+    /// 分组 id → LLM 摘要（见 [`crate::dream_summary`]；没有摘要的组不在其中）。
+    pub texts: BTreeMap<String, CommunityText>,
 }
 
 /// 同步跑 8 步：构造 `DreamPipeline` → `run` → 返回 [`DreamRun`]
@@ -144,7 +146,11 @@ pub fn run_dream_pipeline(
     };
     let mut sink = DreamSink::default();
     let report = pipeline.run(&mut ctx, &mut sink)?;
-    Ok(DreamRun { report, ctx })
+    Ok(DreamRun {
+        report,
+        ctx,
+        texts: BTreeMap::new(),
+    })
 }
 
 /// 供后台 `PipelineDreamRunner` 用：内部建弃置 sink 跑 [`run_dream_pipeline`]
@@ -179,6 +185,7 @@ pub fn candidate_record(dream_id: String, now: f64, run: &DreamRun) -> DreamCand
                 id: c.id.clone(),
                 member_count: c.members.len(),
                 member_ids: c.members.clone(),
+                text: run.texts.get(&c.id).cloned(),
             })
             .collect(),
         prune_ops: run

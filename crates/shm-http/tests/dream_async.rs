@@ -761,3 +761,59 @@ fn reset_handler_advances_epoch_under_concurrent_tick() {
     assert_eq!(ctx.dream.current_epoch(), ROUNDS as u64);
     assert_eq!(audit.appends.load(Ordering::SeqCst), ROUNDS);
 }
+
+/// 启用摘要后，触发 dream 会把摘要写进候选；收尾开始后不再请求。
+#[test]
+fn trigger_runs_summarizer_unless_stopping() {
+    struct Pair;
+    impl DreamDataSource for Pair {
+        fn load_nodes(&self) -> Vec<MemberNode> {
+            ["one", "two"]
+                .iter()
+                .map(|c| MemberNode {
+                    id: format!("n_{c}"),
+                    content: c.to_string(),
+                    created_at: 0.0,
+                    tau_value: 0.0,
+                    protected: false,
+                    quarantine: false,
+                    superseded: false,
+                    scope: String::new(),
+                    embedding: Some(vec![1.0, 0.0]),
+                })
+                .collect()
+        }
+    }
+    struct Fixed;
+    impl shm_http::CommunitySummarizer for Fixed {
+        fn summarize(&self, _c: &[String]) -> Result<shm_http::CommunityText, String> {
+            Ok(shm_http::CommunityText {
+                report: "r".to_string(),
+                ..Default::default()
+            })
+        }
+    }
+    for stopping in [false, true] {
+        let (shared, jobs) = capture_shared();
+        let shared = shared
+            .with_source(Arc::new(Pair))
+            .with_summarizer(Arc::new(Fixed));
+        let ctx = make_ctx(
+            fixed_clock(1000),
+            shared.clone(),
+            Box::new(AuditStore {
+                audit: Arc::new(CountingAudit {
+                    appends: AtomicUsize::new(0),
+                }),
+            }),
+        );
+        handle(post("/memories/dream/trigger", ""), &admin_cfg(), &ctx);
+        if stopping {
+            shared.begin_stop();
+        }
+        take_job(&jobs)();
+        let id = &ctx.candidates.list(1)[0].dream_id;
+        let rec = ctx.candidates.get(id).expect("candidate");
+        assert_eq!(rec.community_summaries[0].text.is_some(), !stopping);
+    }
+}

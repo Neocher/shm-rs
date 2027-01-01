@@ -51,6 +51,7 @@ fn golden_record() -> DreamCandidateRecord {
             id: "c0".to_string(),
             member_count: 2,
             member_ids: vec!["ep-1".to_string(), "ep-2".to_string()],
+            text: None,
         }],
         prune_ops: vec![PruneOp {
             node_id: "ep-1".to_string(),

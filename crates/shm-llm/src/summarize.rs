@@ -35,10 +35,12 @@ Respond in JSON format with exactly these fields:\n\
   \"summary\": \"A concise 2-3 sentence summary of what this cluster is about\",\n\
   \"keywords\": [\"keyword1\", \"keyword2\", \"keyword3\", \"keyword4\", \"keyword5\"],\n\
   \"patterns\": [\"Any recurring themes or patterns observed across entries\"],\n\
-  \"contradictions\": [\"Any contradictions or inconsistencies between entries\"]\n\
+  \"contradictions\": [\"Two entries that state incompatible facts about the same thing, quoting both\"]\n\
 }}\n\n\
 Focus on factual content and meaningful connections. Be concise. \
-Write every value in the main language of the entries."
+Write every value in the main language of the entries. \
+Use [] for contradictions unless two entries cannot both be true: progress over time, \
+missing details, truncated text and differences in wording are not contradictions."
     )
 }
 

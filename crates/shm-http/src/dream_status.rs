@@ -19,6 +19,7 @@ use shm_engine::dream::{
 };
 
 use crate::dream_run::{DreamDataSource, EmptyDreamDataSource};
+use crate::dream_summary::CommunitySummarizer;
 
 /// 一个后台 dream job（可跨线程的一次性闭包）。
 pub type DreamJob = Box<dyn FnOnce() + Send + 'static>;
@@ -141,6 +142,10 @@ pub struct DreamShared {
     spawn: DreamSpawner,
     /// R9-5：生命周期状态的文件侧车（`None` → 不落盘；`with_state_file` 注入）。
     state_file: Option<PathBuf>,
+    /// 分组摘要（默认 `None` = 不调用 LLM）。
+    summarizer: Option<Arc<dyn CommunitySummarizer>>,
+    /// 进程收尾：后台 job 不再发起新的 LLM 请求。
+    stopping: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for DreamShared {
@@ -180,6 +185,8 @@ impl DreamShared {
             source: Arc::new(EmptyDreamDataSource),
             spawn: thread_spawner(),
             state_file: None,
+            summarizer: None,
+            stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -251,6 +258,27 @@ impl DreamShared {
     /// 设置 dream 数据源（就地替换本 `DreamShared` 句柄的 source）。
     pub fn set_source(&mut self, source: Arc<dyn DreamDataSource>) {
         self.source = source;
+    }
+
+    /// 启用分组摘要（构造期 builder）。
+    pub fn with_summarizer(mut self, summarizer: Arc<dyn CommunitySummarizer>) -> Self {
+        self.summarizer = Some(summarizer);
+        self
+    }
+
+    /// 已启用的分组摘要。
+    pub fn summarizer(&self) -> Option<Arc<dyn CommunitySummarizer>> {
+        self.summarizer.clone()
+    }
+
+    /// 进程收尾时调用：进行中的 job 尽快收口。
+    pub fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// 这一轮是否该提前收口（进程收尾，或已被 reset 取代）。
+    pub fn is_cancelled(&self, epoch: u64) -> bool {
+        self.stopping.load(Ordering::SeqCst) || self.current_epoch() != epoch
     }
 
     /// 当前 dream 数据源（`Arc` 克隆；trigger/reset 用）。

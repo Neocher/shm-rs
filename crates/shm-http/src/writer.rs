@@ -22,6 +22,7 @@ use shm_model::Entity;
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
+use crate::CommunitySummary;
 use crate::bm25::Bm25Index;
 use crate::entity_index::EntityIndex;
 use crate::fact_queue::FactQueueHandle;
@@ -983,7 +984,7 @@ impl OverGraphWriterBackend {
     fn execute_dream_changes(
         &self,
         changes: Vec<DreamChange>,
-        communities: &[(String, Vec<String>)],
+        communities: &[CommunitySummary],
         done: &mut usize,
     ) -> Result<(), StoreError> {
         for change in changes {
@@ -1019,29 +1020,39 @@ impl OverGraphWriterBackend {
             self.remove_stale_dream_communities(communities)?;
         }
 
-        // ── community：1:1 对齐 `PersistStage::persist()`（空 members 只建节点不建边）──
-        for (cid, members) in communities {
+        for c in communities {
+            // 成员可能已被本次 prune/merge 删掉，或生成候选之后才被删。
+            let mut present = Vec::new();
+            for id in &c.member_ids {
+                if self.store.get_node(NodeLabel::EpisodeNode, id)?.is_some() {
+                    present.push(id);
+                }
+            }
             let mut props = Props::new();
-            props.insert("members".to_string(), PropValue::Str(members.join(",")));
+            props.insert(
+                "members".to_string(),
+                PropValue::Str(c.member_ids.join(",")),
+            );
+            // 缺了成员就不写摘要：里面可能还留着已删记忆的内容。
+            if let Some(t) = &c.text
+                && present.len() == c.member_ids.len()
+            {
+                let list = |v: &[String]| PropValue::Str(serde_json::json!(v).to_string());
+                props.insert("summary".to_string(), PropValue::Str(t.report.clone()));
+                props.insert("keywords".to_string(), list(&t.keywords));
+                props.insert("patterns".to_string(), list(&t.patterns));
+                props.insert("contradictions".to_string(), list(&t.contradictions));
+            }
             self.store
-                .upsert_node(NodeLabel::CommunityNode, cid, &props, None)?;
-            let he_key = format!("he_{cid}");
+                .upsert_node(NodeLabel::CommunityNode, &c.id, &props, None)?;
+            let he_key = format!("he_{}", c.id);
             self.store
                 .upsert_node(NodeLabel::HyperedgeNode, &he_key, &Props::new(), None)?;
             let from = NodeRef {
                 label: NodeLabel::HyperedgeNode,
                 key: he_key,
             };
-            for member in members {
-                // R1：成员不存在（已被同次 apply 的 prune/merge 删掉，或本就不在库）→ 跳过该边，
-                // 不 503（对齐 Python `_persist_one_community`：`mview is None → continue`）。
-                if self
-                    .store
-                    .get_node(NodeLabel::EpisodeNode, member)?
-                    .is_none()
-                {
-                    continue;
-                }
+            for member in present {
                 self.store.upsert_edge(
                     &from,
                     &NodeRef {
@@ -1061,7 +1072,7 @@ impl OverGraphWriterBackend {
     /// apply 都会越积越多。社区是派生数据；其他来源的社区和超边 key 不是这个形状，不动。
     fn remove_stale_dream_communities(
         &self,
-        current: &[(String, Vec<String>)],
+        current: &[CommunitySummary],
     ) -> Result<(), StoreError> {
         fn is_dream_id(cid: &str) -> bool {
             cid.strip_prefix("c_")
@@ -1075,8 +1086,7 @@ impl OverGraphWriterBackend {
                     .get_nodes_by_label_page(NodeLabel::HyperedgeNode, 1_000, after)?;
             stale.extend(rows.iter().filter_map(|(key, _)| {
                 let cid = key.strip_prefix("he_")?;
-                (is_dream_id(cid) && !current.iter().any(|(c, _)| c == cid))
-                    .then(|| cid.to_string())
+                (is_dream_id(cid) && !current.iter().any(|c| c.id == cid)).then(|| cid.to_string())
             }));
             match next {
                 Some(cursor) => after = Some(cursor),

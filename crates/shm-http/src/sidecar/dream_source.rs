@@ -60,6 +60,7 @@ impl OverGraphDreamDataSource {
                     tau_value: 0.0,
                     protected: prop_truthy(&props, "protected"),
                     quarantine: prop_truthy(&props, "quarantine"),
+                    superseded: crate::supersede::superseded_by(&props).is_some(),
                     scope: scope_key(&props),
                     embedding,
                 });

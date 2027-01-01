@@ -80,6 +80,7 @@ fn node(id: &str, content: &str, created_at: f64, tau: f64, protected: bool) -> 
         tau_value: tau,
         protected,
         quarantine: false,
+        superseded: false,
         scope: String::new(),
         embedding: None,
     }

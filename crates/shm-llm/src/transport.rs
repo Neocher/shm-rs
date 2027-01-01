@@ -74,6 +74,8 @@ fn request_body(req: &ChatRequest) -> serde_json::Value {
         "messages": messages,
         "temperature": req.temperature,
         "max_tokens": req.max_tokens,
+        // DeepSeek 默认先思考，思考也占 `max_tokens`，会把 JSON 截断。
+        "thinking": { "type": "disabled" },
     });
     if let Some(rf) = &req.response_format {
         body["response_format"] =

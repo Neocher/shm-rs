@@ -44,6 +44,7 @@ dream:
   cpu_affinity_low_priority: true  # 低优先级 CPU 亲和性
   memory_limit_mb: 256           # 梦境线程内存限制（MB）
   apply_enabled: false           # 是否允许 candidates/{id}/apply 真执行（删除/合并不可逆；false 时仅 dry_run 可用）
+  llm_summary: false             # 手动触发的 dream 用 DeepSeek 写分组摘要（会外送记忆内容；需 DEEPSEEK_API_KEY）
 
 graph:
   backend: "overgraph"       # v6.0.0: OverGraph 唯一后端（graphlite 已移除；字段保留一个发布周期供回滚）

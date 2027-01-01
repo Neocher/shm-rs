@@ -5,7 +5,7 @@
 //! 无 DB：内存 `Mutex<BTreeMap<dream_id, record>>`（D9，持久化留 R7/R8）。
 //!
 //! 漂移（见 design §3）：D1 store 常驻（恒 200，不建模 store None）；D2 503 分支恒不可达；
-//! D5 `community_summaries` 仅 `id/member_count/member_ids`（LLM 插槽未接）；D7
+//! D5 `community_summaries` 只在有 LLM 摘要时才带 `report/keywords/patterns/contradictions`；D7
 //! `stats.updated` 恒 0；D8 `list` 按 `dream_id` 字典序倒序（对齐 Python 文件名倒序）。
 
 use std::collections::BTreeMap;
@@ -13,12 +13,23 @@ use std::sync::Mutex;
 
 use crate::response::json_escape;
 
-/// 候选详情里的社区摘要（Rust `Community` 仅 `id + members`；D5）。
+/// 候选详情里的社区。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunitySummary {
     pub id: String,
     pub member_count: usize,
     pub member_ids: Vec<String>,
+    /// LLM 摘要；没有生成（未启用 / 失败 / 无可外送内容）→ `None`，不用模板冒充。
+    pub text: Option<CommunityText>,
+}
+
+/// 社区的 LLM 摘要（字段名对齐 Python 候选文件：`report` 等四键）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommunityText {
+    pub report: String,
+    pub keywords: Vec<String>,
+    pub patterns: Vec<String>,
+    pub contradictions: Vec<String>,
 }
 
 /// 候选里的 PRUNE 操作（来自 `AuditOp(op_type=Delete)`）。
@@ -201,7 +212,17 @@ pub fn detail_json(c: &DreamCandidateRecord) -> String {
             out.push_str(&json_escape(mid));
             out.push('"');
         }
-        out.push_str("]}");
+        out.push(']');
+        if let Some(t) = &cs.text {
+            out.push_str(&format!(
+                ",\"report\":{},\"keywords\":{},\"patterns\":{},\"contradictions\":{}",
+                serde_json::json!(t.report),
+                serde_json::json!(t.keywords),
+                serde_json::json!(t.patterns),
+                serde_json::json!(t.contradictions)
+            ));
+        }
+        out.push('}');
     }
 
     out.push_str("],\"prune_ops\":[");

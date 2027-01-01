@@ -30,6 +30,7 @@ pub mod dream_candidate;
 pub mod dream_persist;
 pub mod dream_run;
 pub mod dream_status;
+pub mod dream_summary;
 pub mod embed;
 pub mod entity_index;
 pub mod fact_queue;
@@ -58,8 +59,8 @@ pub use bm25::{
     tokenize,
 };
 pub use dream_candidate::{
-    CommunitySummary, DreamCandidateRecord, DreamCandidateStore, DreamCandidateSummary,
-    InMemoryDreamCandidateStore, MergeOp, PruneOp,
+    CommunitySummary, CommunityText, DreamCandidateRecord, DreamCandidateStore,
+    DreamCandidateSummary, InMemoryDreamCandidateStore, MergeOp, PruneOp,
 };
 pub use dream_persist::{DREAM_STATE_VERSION, DreamStateFile, load_state, write_state_file};
 pub use dream_run::{
@@ -70,6 +71,7 @@ pub use dream_status::{
     DreamBackground, DreamJob, DreamShared, DreamSnapshot, DreamSpawner, DreamState, sync_spawner,
     thread_spawner,
 };
+pub use dream_summary::CommunitySummarizer;
 pub use embed::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EMBED_ENDPOINT, DEFAULT_READ_TIMEOUT, EMBED_DIM, Embed,
     EmbedError, FixedEmbedder, HttpEmbed,
@@ -894,8 +896,8 @@ pub struct DreamApplyOps {
     pub prune: Vec<String>,
     /// 待合并 `(source, target)`（`source` 被并入 `target` 后删除）。
     pub merge: Vec<(String, String)>,
-    /// 待落库社区 `(community id, member episode ids)`（1:1 对齐 `PersistStage::persist`）。
-    pub communities: Vec<(String, Vec<String>)>,
+    /// 待落库社区。
+    pub communities: Vec<CommunitySummary>,
 }
 
 /// R9-10：`WriterBackend::apply_dream` 结果（handler 据此映射响应 / 标 applied / 追加审计）。

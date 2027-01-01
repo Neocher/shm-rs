@@ -310,6 +310,7 @@ fn make_record(
                 id: cid.to_string(),
                 member_count: members.len(),
                 member_ids: members.iter().map(|s| s.to_string()).collect(),
+                text: None,
             })
             .collect(),
         prune_ops: prune
@@ -1461,6 +1462,7 @@ impl DreamDataSource for ExpiredPlusFreshSource {
                 tau_value: 1.0,
                 protected: false,
                 quarantine: false,
+                superseded: false,
                 scope: String::new(),
                 embedding: Some(vec![1.0, 0.0]),
             },
@@ -1472,6 +1474,7 @@ impl DreamDataSource for ExpiredPlusFreshSource {
                 tau_value: 1.0,
                 protected: false,
                 quarantine: false,
+                superseded: false,
                 scope: String::new(),
                 embedding: Some(vec![1.0, 0.0]),
             },
@@ -1512,6 +1515,7 @@ fn r1b_pipeline_candidate_pruned_member_in_community_applies_without_503() {
         id: "c0".to_string(),
         member_count: 2,
         member_ids: vec!["e1".to_string(), "e2".to_string()],
+        text: None,
     });
 
     let writer = writer_with(&store, None, None, None);
@@ -1927,7 +1931,12 @@ fn x3_in_memory_backend_dry_run_returns_planned() {
     let ops = DreamApplyOps {
         prune: vec!["p".to_string()],
         merge: vec![("a".to_string(), "b".to_string())],
-        communities: vec![("c".to_string(), vec!["x".to_string()])],
+        communities: vec![CommunitySummary {
+            id: "c".to_string(),
+            member_count: 1,
+            member_ids: vec!["x".to_string()],
+            text: None,
+        }],
     };
     match backend.apply_dream(&ops, true, None) {
         shm_http::DreamApplyOutcome::Planned {
@@ -2245,6 +2254,60 @@ fn apply_replaces_previous_dream_communities_only() {
     assert!(has(NodeLabel::CommunityNode, new));
     assert!(has(NodeLabel::CommunityNode, "legacy"));
     assert!(has(NodeLabel::HyperedgeNode, "he_legacy"));
+
+    drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+/// 摘要随分组落库；有成员已被删时不写摘要，避免留下已删记忆的内容。
+#[test]
+fn apply_persists_summary_only_when_all_members_exist() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("summary");
+    seed_episode(&store, "e1", "one", &[], None);
+    seed_episode(&store, "e2", "two", &[], None);
+    let writer = writer_with(&store, None, None, None);
+    let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
+    let (full, partial) = ("c_00000000000000aa", "c_00000000000000bb");
+    let mut rec = make_record(
+        "d1",
+        &[],
+        &[],
+        &[(full, &["e1", "e2"]), (partial, &["e1", "gone"])],
+    );
+    for c in &mut rec.community_summaries {
+        c.text = Some(shm_http::CommunityText {
+            report: "摘要".to_string(),
+            keywords: vec!["k".to_string()],
+            ..Default::default()
+        });
+    }
+    candidates.save(rec);
+    let ctx = make_ctx(
+        &store,
+        Box::new(writer),
+        Box::new(shm_http::InMemoryRetrievalBackend),
+        None,
+        candidates,
+    );
+    assert_eq!(json(&apply(&ctx, &admin_cfg(), "d1").body)["success"], true);
+    let props = |key: &str| {
+        store
+            .get_node(NodeLabel::CommunityNode, key)
+            .expect("get")
+            .expect("community")
+            .1
+    };
+    assert_eq!(
+        props(full).get("summary"),
+        Some(&PropValue::Str("摘要".to_string()))
+    );
+    assert_eq!(
+        props(full).get("keywords"),
+        Some(&PropValue::Str("[\"k\"]".to_string()))
+    );
+    assert!(!props(partial).contains_key("summary"));
 
     drop(ctx);
     let _ = store.as_ref().clone().close();

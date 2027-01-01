@@ -198,6 +198,15 @@ pub fn dream_apply_enabled_from(config: &crate::config::Config) -> bool {
         .unwrap_or(false)
 }
 
+/// `dream.llm_summary`：手动触发的 dream 是否用 LLM 写分组摘要（缺省/非 bool → `false`；
+/// env `SHM_DREAM__LLM_SUMMARY`）。
+pub fn dream_llm_summary_from(config: &crate::config::Config) -> bool {
+    config
+        .get("dream", "llm_summary")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// P5：三项覆盖参数只读记录（不实现，D2）——`(max_dream_duration_seconds,
 /// cpu_affinity_low_priority, memory_limit_mb)`。
 pub fn recorded_only(config: &crate::config::Config) -> (Option<f64>, Option<bool>, Option<i64>) {

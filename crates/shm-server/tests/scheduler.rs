@@ -315,6 +315,7 @@ impl DreamDataSource for CountingSource {
             tau_value: 1.0,
             protected: true,
             quarantine: false,
+            superseded: false,
             scope: String::new(),
             embedding: None,
         }]

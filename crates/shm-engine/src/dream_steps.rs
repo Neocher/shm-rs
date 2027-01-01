@@ -56,6 +56,8 @@ pub struct MemberNode {
     pub tau_value: f64,
     pub protected: bool,
     pub quarantine: bool,
+    /// 已被更新的记忆取代。
+    pub superseded: bool,
     /// 隔离域（namespace + visibility）；不同域的节点不聚到一起、不合并。
     pub scope: String,
     /// 内容向量；`None` 的节点不参与语义聚类。

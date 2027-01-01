@@ -302,6 +302,20 @@ fn run() -> Result<(), String> {
         .with_state_file(data_dir.join("dream_state.json"))
         .with_source(Arc::clone(&dream_source))
         .with_spawner(background.spawner());
+    let shared = if scheduler::dream_llm_summary_from(&config) {
+        let client = shm_server::llm_fact::build_client();
+        if client.has_api_key() {
+            eprintln!("shm-server llm: dream summaries enabled");
+            shared.with_summarizer(Arc::new(shm_server::llm_summary::LlmSummarizer::new(
+                client,
+            )))
+        } else {
+            eprintln!("shm-server llm: dream summaries disabled (DEEPSEEK_API_KEY not set)");
+            shared
+        }
+    } else {
+        shared
+    };
     // R9-1：后台 flush 线程（共享 `store.clone()`；独立于 dream scheduler，互不共享状态）。
     let flush_handle = spawn_flush_scheduler_with_gate(
         flush_store,
@@ -356,6 +370,7 @@ fn run() -> Result<(), String> {
     }
     // 补录线程持 store 克隆，也必须先于 close 退出。
     backfill_handle.stop_and_join();
+    shared.begin_stop();
     shutdown_after_serve(scheduler_handle, &background, flush_handle, || {
         // R9-6：store 为 `Arc<OverGraphStore>`；全部后台线程与 `AppContext` 已 drop，
         // Arc 唯一引用 → `get_mut` 取原实例承担 `flush()/close()`（不靠克隆句柄 close，

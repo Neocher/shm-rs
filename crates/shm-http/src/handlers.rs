@@ -1567,7 +1567,12 @@ fn spawn_explicit_dream(
     let job: crate::dream_status::DreamJob = Box::new(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
+            let mut result = crate::dream_run::run_dream_pipeline(now, source.as_ref(), &sink);
+            if let (Ok(run), Some(summarizer)) = (&mut result, dream.summarizer()) {
+                crate::dream_summary::summarize_communities(run, summarizer.as_ref(), &|| {
+                    dream.is_cancelled(epoch)
+                });
+            }
             crate::dream_run::finalize_dream_run(
                 result,
                 &dream,
@@ -1733,11 +1738,7 @@ pub fn dream_candidate_apply(
             .iter()
             .map(|m| (m.node_id.clone(), m.target.clone()))
             .collect(),
-        communities: rec
-            .community_summaries
-            .iter()
-            .map(|c| (c.id.clone(), c.member_ids.clone()))
-            .collect(),
+        communities: rec.community_summaries.clone(),
     };
     // 审计由 writer 在改库之前写入；写不进去就不执行。
     let audit = ctx.store.audit_backend();
