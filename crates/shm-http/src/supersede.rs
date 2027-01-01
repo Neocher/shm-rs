@@ -3,13 +3,13 @@
 //! 旧节点 `superseded_by` = 直接取代它的 id；新节点 `supersedes` = 旧 id 的 JSON 数组。
 //! 检索命中旧记忆时换成链上最新的一条，旧的排到结果末尾。不按相似度自动判断取代关系。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use shm_retrieval::FusedItem;
 use shm_store::{NodeLabel, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
-use crate::RetrieveScope;
+use crate::{MemoryHistory, MemoryVersion, RetrieveScope};
 
 pub(crate) const SUPERSEDED_BY: &str = "superseded_by";
 pub(crate) const SUPERSEDED_AT: &str = "superseded_at";
@@ -64,6 +64,88 @@ pub(crate) fn chain(
         }
     }
     Ok(out)
+}
+
+/// 一次最多列出的版本数。
+const HISTORY_MAX: usize = 200;
+
+/// 与 `id` 有取代关系的全部版本：先沿链找到最新一条，再往回展开它取代过的所有旧记忆
+/// （一条可取代多条）。从任一版本查都得到同一份，只有 promote 副本例外：它没有反向指向，
+/// 只在直接查它时列出。`id` 不存在或不可见 → `None`。
+pub(crate) fn history(
+    store: &OverGraphStore,
+    id: &str,
+    scope: &RetrieveScope<'_>,
+) -> Result<Option<MemoryHistory>, StoreError> {
+    let Some((_, props)) = store
+        .get_node(NodeLabel::EpisodeNode, id)?
+        .filter(|(_, p)| scope.allows(p))
+    else {
+        return Ok(None);
+    };
+    let up = chain(store, id, &props, |p| scope.allows(p))?;
+    let current = up.last().map_or(id, String::as_str).to_string();
+
+    // 自己和链上的先放进来：promote 副本只有向前的指向，从新的一端找不到它。
+    let mut queue: VecDeque<String> = std::iter::once(id.to_string()).chain(up).collect();
+    let mut seen: HashSet<String> = queue.iter().cloned().collect();
+    let (mut versions, mut missing) = (Vec::new(), Vec::new());
+    let mut truncated = false;
+    while let Some(id) = queue.pop_front() {
+        let Some((_, props)) = store.get_node(NodeLabel::EpisodeNode, &id)? else {
+            missing.push(id);
+            continue;
+        };
+        if !scope.allows(&props) {
+            continue;
+        }
+        if versions.len() == HISTORY_MAX {
+            truncated = true;
+            break;
+        }
+        let version = version(id, &props);
+        for next in version.supersedes.iter().chain(&version.superseded_by) {
+            if seen.insert(next.clone()) {
+                queue.push_back(next.clone());
+            }
+        }
+        versions.push(version);
+    }
+    versions.sort_by(|a, b| {
+        a.created_at
+            .total_cmp(&b.created_at)
+            // 同一秒写入的：被取代的在前。
+            .then_with(|| a.superseded_by.is_none().cmp(&b.superseded_by.is_none()))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    Ok(Some(MemoryHistory {
+        current,
+        versions,
+        missing,
+        truncated,
+    }))
+}
+
+fn version(node_id: String, props: &Props) -> MemoryVersion {
+    let text = |key: &str| match props.get(key) {
+        Some(PropValue::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let number = |key: &str| match props.get(key) {
+        Some(PropValue::Float(f)) => Some(*f),
+        Some(PropValue::Int(i)) => Some(*i as f64),
+        _ => None,
+    };
+    MemoryVersion {
+        node_id,
+        content: text("content"),
+        source: text("source"),
+        created_at: number("created_at").unwrap_or(0.0),
+        superseded_by: superseded_by(props).map(str::to_string),
+        superseded_at: number(SUPERSEDED_AT),
+        supersedes: supersedes(props),
+        archived: crate::sidecar::dream_source::prop_truthy(props, "archived"),
+    }
 }
 
 /// 最新的排前、过时的排后；返回新结果和「过时 id → 最新 id」。

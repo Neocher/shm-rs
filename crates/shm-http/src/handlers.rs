@@ -1501,6 +1501,50 @@ pub fn episode_get(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
     }
 }
 
+/// `GET /memories/history/{node_id}?namespace=&include_shared=`
+///
+/// 这条记忆的全部版本（含已被取代和已归档的，原文完整），从旧到新；任一版本的 id 都可以查。
+pub fn memory_history(node_id: &str, req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let include_shared = match req.query_param("include_shared") {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return unprocessable("include_shared must be true or false"),
+    };
+    let scope = crate::RetrieveScope::new(req.query_param("namespace"), include_shared, true);
+    let history = match ctx.store.memory_history(node_id, &scope) {
+        None => return unavailable("Memory history not available"),
+        Some(None) => return not_found(&format!("Episode {node_id} not found")),
+        Some(Some(h)) => h,
+    };
+    let versions: Vec<Value> = history
+        .versions
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "node_id": v.node_id,
+                "content": v.content,
+                "source": v.source,
+                "created_at": v.created_at,
+                "superseded_by": v.superseded_by,
+                "superseded_at": v.superseded_at,
+                "supersedes": v.supersedes,
+                "archived": v.archived,
+            })
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        serde_json::json!({
+            "node_id": node_id,
+            "current": history.current,
+            "versions": versions,
+            "missing": history.missing,
+            "truncated": history.truncated,
+        })
+        .to_string(),
+    )
+}
+
 /// GET /ontology/entity/{entity_id}/relations（R5-03）
 ///
 /// 关系边 `{pred: {dst: {confidence, solidified, direction?}}}`（D1：不读侧车）；

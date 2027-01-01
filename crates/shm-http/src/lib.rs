@@ -389,6 +389,15 @@ pub trait StoreBackend: Send + Sync {
         None
     }
 
+    /// 一条记忆的更正历史：外层 `None` = 后端不可用（503），`Some(None)` = 缺失或不可见（404）。
+    fn memory_history(
+        &self,
+        _id: &str,
+        _scope: &RetrieveScope<'_>,
+    ) -> Option<Option<MemoryHistory>> {
+        None
+    }
+
     /// 检索结果项富化摘要（R8W-4）。
     ///
     /// `None` = 后端不支持（占位/内存后端）或节点缺失/读失败 → handler 该项回退 legacy
@@ -774,6 +783,35 @@ pub struct WriteResult {
     pub tau_initial: f64,
     /// `WriteInput::supersedes` 逐条的处理结果。
     pub superseded: Vec<(String, SupersedeOutcome)>,
+}
+
+/// 更正历史里的一个版本（原文完整）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryVersion {
+    pub node_id: String,
+    pub content: String,
+    pub source: String,
+    pub created_at: f64,
+    /// 直接取代本条的 node_id。
+    pub superseded_by: Option<String>,
+    /// 标记取代的时间（补标的会晚于新记忆的写入时间）。
+    pub superseded_at: Option<f64>,
+    /// 本条直接取代的 node_id。
+    pub supersedes: Vec<String>,
+    pub archived: bool,
+}
+
+/// 一条记忆的全部版本。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryHistory {
+    /// 库中现存的最新一条；取代它的那条若已删除，则它的 `superseded_by` 会出现在 `missing` 里。
+    pub current: String,
+    /// 按写入时间从旧到新。
+    pub versions: Vec<MemoryVersion>,
+    /// 关系里提到、但已不在库中的 node_id。
+    pub missing: Vec<String>,
+    /// 版本数超过上限，没有列全。
+    pub truncated: bool,
 }
 
 /// 标记取代关系的结果。

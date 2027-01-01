@@ -401,6 +401,14 @@ impl StoreBackend for OverGraphStoreBackend {
         }
     }
 
+    fn memory_history(
+        &self,
+        id: &str,
+        scope: &crate::RetrieveScope<'_>,
+    ) -> Option<Option<crate::MemoryHistory>> {
+        crate::supersede::history(&self.store, id, scope).ok()
+    }
+
     /// 列超边（R9-9 `GET /hyperedges?limit=`）：扫描上界 [`HYPEREDGE_SCAN_LIMIT`] →
     /// 按 `created_at DESC`（同刻 `id DESC`）排序 → 截断到 `limit`。
     ///

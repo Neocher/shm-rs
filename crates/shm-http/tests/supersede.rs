@@ -251,3 +251,93 @@ fn dream_merge_leaves_superseded_memories_alone() {
     }
     assert!(fx.find(json!({})).contains(&stale(&old, &new)));
 }
+
+impl Fx {
+    fn history(&self, id: &str, query: &str) -> (u16, Value) {
+        let path = format!("/memories/history/{}", id.replace(':', "%3A"));
+        let mut req = HttpRequest::new("GET", &path);
+        if let Some((key, value)) = query.split_once('=') {
+            req = req.with_query(key, value);
+        }
+        let resp = handle(req, &self.cfg, &self.ctx);
+        (resp.status, serde_json::from_str(&resp.body).expect("json"))
+    }
+}
+
+fn ids(history: &Value) -> Vec<&str> {
+    let versions = history["versions"].as_array().unwrap();
+    versions
+        .iter()
+        .map(|v| v["node_id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn history_lists_every_version_from_any_of_them() {
+    let fx = Fx::new("history");
+    let (a, b) = (fx.put("port 80"), fx.put("host x"));
+    let (c, _) = fx.write(json!({ "content": "port 81, host y", "supersedes": [a, b] }));
+    let (d, _) = fx.write(json!({ "content": "port 82, host y", "supersedes": c }));
+    let alone = fx.put("other");
+
+    for id in [&a, &b, &c, &d] {
+        let (status, h) = fx.history(id, "");
+        assert_eq!((status, &h["current"]), (200, &json!(d)), "{h}");
+        let mut got = ids(&h);
+        assert_eq!(got.last(), Some(&d.as_str()), "最新的在最后");
+        got.sort_unstable();
+        let mut want = vec![a.as_str(), &b, &c, &d];
+        want.sort_unstable();
+        assert_eq!(got, want);
+        let old = h["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["node_id"] == json!(a))
+            .unwrap();
+        assert_eq!(old["content"], "port 80", "原文保留");
+        assert_eq!(old["superseded_by"], json!(c));
+        assert_eq!(old["superseded_at"], 100.0);
+        assert_eq!(
+            (&h["missing"], &h["truncated"]),
+            (&json!([]), &json!(false))
+        );
+    }
+    let (_, h) = fx.history(&alone, "");
+    assert_eq!(
+        (ids(&h), &h["current"]),
+        (vec![alone.as_str()], &json!(alone))
+    );
+    assert_eq!(fx.history("ep:none:1", "").0, 404);
+}
+
+#[test]
+fn history_reports_archived_deleted_and_unmarked_versions() {
+    let fx = Fx::new("history_gaps");
+    let (a, b) = (fx.put("v1"), fx.put("v2"));
+    let (c, _) = fx.write(json!({ "content": "v3", "supersedes": [a, b] }));
+    let archived = [("archived".to_string(), PropValue::Bool(true))].into();
+    fx.store
+        .patch_node_props(NodeLabel::EpisodeNode, &a, &archived)
+        .unwrap();
+    fx.store.delete_node(NodeLabel::EpisodeNode, &b).unwrap();
+
+    let (_, h) = fx.history(&c, "");
+    assert_eq!(ids(&h), [a.as_str(), &c]);
+    assert_eq!(h["versions"][0]["archived"], true);
+    assert_eq!(h["missing"], json!([b]), "已删除的要说明，不能当作没有");
+
+    assert_eq!(fx.mark(&a, Value::Null).0, 200);
+    assert_eq!(ids(&fx.history(&a, "").1), [a.as_str()], "撤销后互不相关");
+    assert_eq!(ids(&fx.history(&c, "").1), [c.as_str()]);
+}
+
+#[test]
+fn history_respects_namespace() {
+    let fx = Fx::new("history_ns");
+    let (a, _) = fx.write(json!({ "content": "v1", "namespace": "one" }));
+    let (b, _) = fx.write(json!({ "content": "v2", "namespace": "one", "supersedes": a }));
+    assert_eq!(ids(&fx.history(&b, "namespace=one").1), [a.as_str(), &b]);
+    assert_eq!(fx.history(&b, "namespace=two").0, 404);
+    assert_eq!(fx.history(&b, "include_shared=maybe").0, 422);
+}

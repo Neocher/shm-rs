@@ -428,6 +428,12 @@ pub const ROUTES: &[Route] = &[
         target: RouteTarget::Implemented(handlers::supersede),
     },
     Route {
+        method: "GET",
+        template: "/memories/history/{node_id}",
+        params: &["node_id"],
+        target: RouteTarget::Implemented(memory_history),
+    },
+    Route {
         method: "POST",
         template: "/memories/passages",
         params: &[],
@@ -575,6 +581,12 @@ fn visual_heatmap(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 }
 
 /// 带参 handler：`GET /memories/episodes/{episode_id}`（R7-25）。
+fn memory_history(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "node_id") {
+        Some(id) => handlers::memory_history(&id, req, ctx),
+        None => not_found(),
+    }
+}
 fn episode_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "episode_id") {
         Some(id) => handlers::episode_get(&id, ctx),
