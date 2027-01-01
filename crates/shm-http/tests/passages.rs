@@ -646,3 +646,28 @@ fn sync_observes_the_stop_flag_between_batches() {
     assert!(!report.complete);
     assert_eq!(fx.embed.texts.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn an_amended_memory_is_still_returned_with_a_note() {
+    let fx = Fx::new("amended");
+    let old = fx.put("ANSWER port 80, host x");
+    let new = fx.put("far port is now 90");
+    fx.sync();
+    let strip = |ps: &[Value]| -> Vec<Value> {
+        let mut ps = ps.to_vec();
+        for p in &mut ps {
+            p.as_object_mut().unwrap().remove("amended_by");
+        }
+        ps
+    };
+    let (_, before) = fx.ask(json!({}));
+    let (s, v) = fx.post("/memories/amend", json!({ "old": old, "new": new }));
+    assert_eq!(s, 200, "{v}");
+    let (_, after) = fx.ask(json!({}));
+    assert_eq!(strip(&before), before);
+    assert_eq!(strip(&after), before, "内容、顺序、分数都不变");
+    for p in &after {
+        let noted = p.get("amended_by") == Some(&json!([new]));
+        assert_eq!(noted, p["node_id"] == json!(old), "{p}");
+    }
+}

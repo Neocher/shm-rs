@@ -330,6 +330,11 @@
     "summary": "标记旧记忆已被新记忆取代（Rust 新增）"
   },
   {
+    "method": "POST",
+    "path": "/memories/amend",
+    "summary": "标记旧记忆被新记忆部分更正（Rust 新增）"
+  },
+  {
     "method": "GET",
     "path": "/memories/history/{node_id}",
     "summary": "一条记忆的更正历史（Rust 新增）"

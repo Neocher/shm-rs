@@ -341,3 +341,133 @@ fn history_respects_namespace() {
     assert_eq!(fx.history(&b, "namespace=two").0, 404);
     assert_eq!(fx.history(&b, "include_shared=maybe").0, 422);
 }
+
+impl Fx {
+    fn amend(&self, old: &str, new: &str, remove: bool) -> u16 {
+        let body = json!({ "old": old, "new": new, "remove": remove });
+        self.post("/memories/amend", body).0
+    }
+
+    /// 检索 "q" → (node_id, 分数) 与 (node_id, amended_by)。
+    fn amended(&self) -> (Scores, Notes) {
+        let (_, v) = self.post("/memories/retrieve", json!({ "query": "q" }));
+        let items = v["results"].as_array().unwrap();
+        let id = |i: &Value| i["node_id"].as_str().unwrap().to_string();
+        (
+            items
+                .iter()
+                .map(|i| (id(i), i["score"].as_f64().unwrap()))
+                .collect(),
+            items
+                .iter()
+                .filter(|i| i.get("amended_by").is_some())
+                .map(|i| (id(i), i["amended_by"].clone()))
+                .collect(),
+        )
+    }
+}
+
+type Scores = Vec<(String, f64)>;
+type Notes = Vec<(String, Value)>;
+
+fn amendments(history: &Value) -> Vec<&str> {
+    let list = history["amendments"].as_array().unwrap();
+    list.iter()
+        .map(|v| v["node_id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn an_amendment_is_noted_without_changing_the_order() {
+    let fx = Fx::new("amend");
+    let old = fx.put("port 80, host x");
+    let (new, v) = fx.write(json!({ "content": "far: port is now 90", "amends": old }));
+    assert_eq!(
+        v["amended"],
+        json!([{ "node_id": old, "status": "amended", "detail": null }])
+    );
+    let (order, notes) = fx.amended();
+    assert_eq!(notes, [(old.clone(), json!([new]))]);
+    assert_eq!(order[0].0, old, "旧记忆仍有效，不降名次");
+
+    assert_eq!(fx.amend(&old, &new, true), 200);
+    assert_eq!(fx.amended(), (order.clone(), vec![]), "撤销后只少标注");
+    assert_eq!(fx.amend(&old, &new, false), 200);
+    assert_eq!(fx.amend(&old, &new, false), 200, "重复标记无副作用");
+    assert_eq!(fx.amended(), (order, vec![(old, json!([new]))]));
+}
+
+#[test]
+fn amendments_are_traceable_from_both_sides() {
+    let fx = Fx::new("amend_history");
+    let a = fx.put("port 80, host x");
+    let (b, _) = fx.write(json!({ "content": "port is 81", "amends": [a] }));
+    let (c, _) = fx.write(json!({ "content": "host is y", "amends": [a] }));
+    let (d, _) = fx.write(json!({ "content": "port is 82", "supersedes": b }));
+    let (e, _) = fx.write(json!({ "content": "about c only", "amends": c }));
+
+    let (_, h) = fx.history(&a, "");
+    assert_eq!((ids(&h), &h["current"]), (vec![a.as_str()], &json!(a)));
+    let mut got = amendments(&h);
+    got.sort_unstable();
+    let mut want = vec![b.as_str(), &c, &d];
+    want.sort_unstable();
+    assert_eq!(got, want, "含取代了更正者的 d，不含只和 c 有关的 e");
+    assert_eq!(h["versions"][0]["amended_by"], json!([b, c]));
+    let notes = fx.amended().1;
+    assert!(notes.contains(&(a.clone(), json!([d, c]))), "指向最新");
+
+    let (_, h) = fx.history(&b, "");
+    assert_eq!(amendments(&h), [a.as_str()]);
+    assert_eq!(h["amendments"][0]["content"], "port 80, host x");
+
+    // 旧记忆后来整条被取代，仍能看到它的更正；更正者被删除时要说明。
+    let (f, _) = fx.write(json!({ "content": "port 82, host y", "supersedes": a }));
+    fx.store.delete_node(NodeLabel::EpisodeNode, &c).unwrap();
+    let (_, h) = fx.history(&f, "");
+    assert_eq!(ids(&h), [a.as_str(), &f]);
+    assert_eq!(amendments(&h).len(), 2);
+    assert_eq!(h["missing"], json!([c]));
+    assert_eq!(fx.amend(&a, &c, true), 200, "更正者已删除也能撤销");
+    assert_eq!(fx.history(&e, "").1["missing"], json!([c]));
+}
+
+#[test]
+fn invalid_amendments_are_refused_and_do_not_lose_the_write() {
+    let fx = Fx::new("amend_refuse");
+    let (a, b, c) = (fx.put("a"), fx.put("bbbb"), fx.put("cccccc"));
+    let (team, _) = fx.write(json!({ "content": "far team", "namespace": "team" }));
+    assert_eq!(fx.amend(&a, &a, false), 422);
+    assert_eq!(fx.amend(&a, &team, false), 422);
+    assert_eq!(fx.amend(&a, "nope", false), 404);
+    assert_eq!(fx.amend("nope", &a, false), 404);
+    assert_eq!(fx.post("/memories/amend", json!({ "old": a })).0, 422);
+    assert_eq!(fx.amend(&a, &b, false), 200);
+    assert_eq!(fx.amend(&b, &a, false), 422, "互相更正");
+    assert_eq!(fx.mark(&a, json!(c)).0, 200);
+    assert_eq!(fx.amend(&a, &b, true), 200);
+    assert_eq!(fx.amend(&a, &b, false), 422, "已整条被取代");
+
+    let (_, v) = fx.write(json!({ "content": "kept", "amends": ["nope", b] }));
+    assert_eq!(v["amended"][0]["status"], "not_found");
+    assert_eq!(v["amended"][1]["status"], "amended");
+    let body = json!({ "content": "x", "amends": 5 });
+    assert_eq!(fx.post("/memories/episodes", body).0, 422);
+}
+
+#[test]
+fn dream_merge_leaves_amended_memories_alone() {
+    let fx = Fx::new("amend_dream");
+    let old = fx.put("port 80");
+    let (new, _) = fx.write(json!({ "content": "port 90", "amends": old }));
+    let longer = fx.put("port 80, port 90");
+    let ops = DreamApplyOps {
+        merge: vec![(old.clone(), longer.clone()), (new.clone(), longer)],
+        ..DreamApplyOps::default()
+    };
+    let outcome = fx.ctx.writer.apply_dream(&ops, false, None);
+    assert_eq!(outcome, DreamApplyOutcome::Applied);
+    let (_, h) = fx.history(&old, "");
+    assert_eq!(h["versions"][0]["archived"], false);
+    assert_eq!(h["amendments"][0]["archived"], false);
+}

@@ -74,6 +74,7 @@ fn input(content: &str, source: &str, created_at: f64) -> WriteInput {
         metadata: None,
         created_at,
         supersedes: Vec::new(),
+        amends: Vec::new(),
     }
 }
 

@@ -518,6 +518,14 @@ impl RetrievalBackend for OverGraphRetrievalBackend {
                 result.degraded = true;
             }
         }
+        let ids: Vec<String> = result.results.iter().map(|i| i.node_id.clone()).collect();
+        match crate::supersede::amended(&self.source.store, &source.scope, &ids) {
+            Ok(amended) => result.amended = amended,
+            Err(e) => {
+                eprintln!("retrieve: amendment lookup failed: {e}");
+                result.degraded = true;
+            }
+        }
         result
     }
 

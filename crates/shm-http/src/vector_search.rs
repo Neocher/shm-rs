@@ -176,6 +176,7 @@ impl RetrievalBackend for FlatVectorRetrievalBackend {
             degraded: false,
             strategy: req.strategy.as_str().to_string(),
             outdated: Default::default(),
+            amended: Default::default(),
         }
     }
 

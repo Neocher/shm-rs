@@ -773,6 +773,8 @@ pub struct WriteInput {
     pub created_at: f64,
     /// 本条取代的旧记忆 node_id（旧记忆保留，只作标记）。
     pub supersedes: Vec<String>,
+    /// 本条部分更正的旧记忆 node_id（旧记忆仍是现行记忆，只作标记）。
+    pub amends: Vec<String>,
 }
 
 /// 写管线结果（handler 据此组装完整响应，不再硬编码 tau/ep_id）。
@@ -783,6 +785,8 @@ pub struct WriteResult {
     pub tau_initial: f64,
     /// `WriteInput::supersedes` 逐条的处理结果。
     pub superseded: Vec<(String, SupersedeOutcome)>,
+    /// `WriteInput::amends` 逐条的处理结果。
+    pub amended: Vec<(String, SupersedeOutcome)>,
 }
 
 /// 更正历史里的一个版本（原文完整）。
@@ -798,6 +802,10 @@ pub struct MemoryVersion {
     pub superseded_at: Option<f64>,
     /// 本条直接取代的 node_id。
     pub supersedes: Vec<String>,
+    /// 部分更正了本条的 node_id。
+    pub amended_by: Vec<String>,
+    /// 本条部分更正的 node_id。
+    pub amends: Vec<String>,
     pub archived: bool,
 }
 
@@ -808,20 +816,22 @@ pub struct MemoryHistory {
     pub current: String,
     /// 按写入时间从旧到新。
     pub versions: Vec<MemoryVersion>,
+    /// 与上面各版本有部分更正关系的记忆（双向，一层；含取代了更正者的新记忆），从旧到新。
+    pub amendments: Vec<MemoryVersion>,
     /// 关系里提到、但已不在库中的 node_id。
     pub missing: Vec<String>,
     /// 版本数超过上限，没有列全。
     pub truncated: bool,
 }
 
-/// 标记取代关系的结果。
+/// 标记取代 / 部分更正关系的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupersedeOutcome {
     /// 已标记（或本来就是这个状态）。
     Done,
     /// 节点不存在。
     NotFound { id: String },
-    /// 两条记忆不能建立取代关系。
+    /// 两条记忆不能建立这种关系。
     Refused { reason: String },
     /// store 错误 / backend 不支持。
     Unavailable { message: String },
@@ -1005,6 +1015,13 @@ pub trait WriterBackend: Send + Sync {
         }
     }
 
+    /// 标记 `old` 被 `new` 部分更正；`remove` 撤销这一对（默认不支持 → 503）。
+    fn amend(&self, _old: &str, _new: &str, _remove: bool) -> SupersedeOutcome {
+        SupersedeOutcome::Unavailable {
+            message: "amend not supported".to_string(),
+        }
+    }
+
     /// 媒体落盘目录是否已配置（默认否 → 携带媒体时 fail-closed 503）。
     fn media_store_available(&self) -> bool {
         false
@@ -1073,6 +1090,8 @@ pub struct RetrieveResult {
     pub strategy: String,
     /// `results` 中已过时的条目：node_id → 取代它的最新 node_id。
     pub outdated: std::collections::BTreeMap<String, String>,
+    /// `results` 中被部分更正过的条目：node_id → 更正它的 node_id。
+    pub amended: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// vector search 结果。
@@ -1105,6 +1124,7 @@ impl RetrievalBackend for InMemoryRetrievalBackend {
             degraded: false,
             strategy: req.strategy.as_str().to_string(),
             outdated: Default::default(),
+            amended: Default::default(),
         }
     }
 
@@ -1231,6 +1251,7 @@ impl FusionRetrievalBackend {
             degraded: resp.degraded || source.vector_unavailable(),
             strategy: resp.strategy_used.as_str().to_string(),
             outdated: Default::default(),
+            amended: Default::default(),
         }
     }
 }
@@ -1290,6 +1311,7 @@ impl WriterBackend for InMemoryWriterBackend {
             episode_id: format!("ep:{}:{}", input.source, seq),
             tau_initial: (input.content.len() as f64 / 1000.0).min(1.0),
             superseded: Vec::new(),
+            amended: Vec::new(),
         }
     }
 

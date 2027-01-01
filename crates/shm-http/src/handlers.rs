@@ -147,7 +147,16 @@ fn parse_write_input(body: &Value, now: f64) -> Result<WriteInput, &'static str>
         .and_then(|v| v.as_str())
         .ok_or("content field required")?
         .to_string();
-    let supersedes = parse_supersedes(body)?;
+    let supersedes = parse_ids(
+        body,
+        "supersedes",
+        "supersedes must be a node_id or an array of at most 100 node_ids",
+    )?;
+    let amends = parse_ids(
+        body,
+        "amends",
+        "amends must be a node_id or an array of at most 100 node_ids",
+    )?;
     let source = body
         .get("source")
         .and_then(|v| v.as_str())
@@ -179,42 +188,46 @@ fn parse_write_input(body: &Value, now: f64) -> Result<WriteInput, &'static str>
             .map(|v| v.to_string()),
         created_at: now,
         supersedes,
+        amends,
     })
 }
 
-/// `supersedes`：一个 node_id，或至多 [`BATCH_MAX`] 个 node_id 的数组。
-fn parse_supersedes(body: &Value) -> Result<Vec<String>, &'static str> {
-    const BAD: &str = "supersedes must be a node_id or an array of at most 100 node_ids";
-    let items = match body.get("supersedes") {
+/// `key` 字段：一个 node_id，或至多 [`BATCH_MAX`] 个 node_id 的数组；不合法 → `Err(bad)`。
+fn parse_ids(body: &Value, key: &str, bad: &'static str) -> Result<Vec<String>, &'static str> {
+    let items = match body.get(key) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) if items.len() <= BATCH_MAX => items.as_slice(),
         Some(one @ Value::String(_)) => std::slice::from_ref(one),
-        Some(_) => return Err(BAD),
+        Some(_) => return Err(bad),
     };
     let id = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
-    items.iter().map(id).collect::<Option<_>>().ok_or(BAD)
+    items.iter().map(id).collect::<Option<_>>().ok_or(bad)
 }
 
-/// 请求里带了 `supersedes` 时，给响应对象追加逐条结果；没带则响应不变。
-fn with_superseded(mut body: String, result: &WriteResult) -> String {
-    if result.superseded.is_empty() {
-        return body;
+/// 请求里带了 `supersedes` / `amends` 时，给响应对象追加逐条结果；没带则响应不变。
+fn with_marks(mut body: String, result: &WriteResult) -> String {
+    for (key, marks) in [
+        ("superseded", &result.superseded),
+        ("amended", &result.amended),
+    ] {
+        if marks.is_empty() {
+            continue;
+        }
+        let items: Vec<Value> = marks
+            .iter()
+            .map(|(id, outcome)| {
+                let (status, detail) = match outcome {
+                    SupersedeOutcome::Done => (key, None),
+                    SupersedeOutcome::NotFound { .. } => ("not_found", None),
+                    SupersedeOutcome::Refused { reason } => ("refused", Some(reason)),
+                    SupersedeOutcome::Unavailable { message } => ("error", Some(message)),
+                };
+                serde_json::json!({ "node_id": id, "status": status, "detail": detail })
+            })
+            .collect();
+        body.pop();
+        body.push_str(&format!(",\"{key}\":{}}}", Value::from(items)));
     }
-    let items: Vec<Value> = result
-        .superseded
-        .iter()
-        .map(|(id, outcome)| {
-            let (status, detail) = match outcome {
-                SupersedeOutcome::Done => ("superseded", None),
-                SupersedeOutcome::NotFound { .. } => ("not_found", None),
-                SupersedeOutcome::Refused { reason } => ("refused", Some(reason)),
-                SupersedeOutcome::Unavailable { message } => ("error", Some(message)),
-            };
-            serde_json::json!({ "node_id": id, "status": status, "detail": detail })
-        })
-        .collect();
-    body.pop();
-    body.push_str(&format!(",\"superseded\":{}}}", Value::from(items)));
     body
 }
 
@@ -250,6 +263,7 @@ fn run_write(ctx: &crate::AppContext, input: &WriteInput) -> WriteResult {
             episode_id: String::new(),
             tau_initial: 0.0,
             superseded: Vec::new(),
+            amended: Vec::new(),
         };
     }
     ctx.writer.run_pipeline(input)
@@ -323,7 +337,7 @@ fn write_outcome(result: &WriteResult, input: &WriteInput) -> HttpResponse {
         return resp;
     }
     let body = write_response(result, input).to_json();
-    HttpResponse::json(200, with_superseded(body, result))
+    HttpResponse::json(200, with_marks(body, result))
 }
 
 /// POST /memories/episodes
@@ -366,7 +380,7 @@ pub fn write_sensory(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse
             .map(|e| format!("\"{}\"", json_escape(e)))
             .unwrap_or_else(|| "null".to_string())
     );
-    HttpResponse::json(200, with_superseded(body, &result))
+    HttpResponse::json(200, with_marks(body, &result))
 }
 
 /// batch 单项错误：`{"index":N,"error":<两形状之一>}`（P4）。
@@ -433,7 +447,7 @@ pub fn write_batch(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
                     created += 1;
                 }
                 let body = write_response(&result, &input).to_json();
-                results.push(with_superseded(body, &result));
+                results.push(with_marks(body, &result));
             }
         }
     }
@@ -594,13 +608,17 @@ pub fn passages(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         .passages
         .iter()
         .map(|p| {
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "node_id": p.node_id,
                 "text": p.text,
                 "score": p.score,
                 "source": p.source,
                 "created_at": p.created_at,
-            })
+            });
+            if !p.amended_by.is_empty() {
+                item["amended_by"] = serde_json::json!(p.amended_by);
+            }
+            item
         })
         .collect();
     HttpResponse::json(
@@ -1177,6 +1195,34 @@ pub fn supersede(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     }
 }
 
+/// POST /memories/amend
+///
+/// `{"old": id, "new": id}` 标记 `old` 被 `new` 部分更正；加 `"remove": true` 撤销这一对。
+pub fn amend(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let id = |key: &str| body.get(key).and_then(|v| v.as_str());
+    let (Some(old), Some(new)) = (id("old"), id("new")) else {
+        return unprocessable("old and new fields required");
+    };
+    let remove = match parse_bool_field(&body, "remove", false) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match ctx.writer.amend(old, new, remove) {
+        SupersedeOutcome::Done => HttpResponse::json(
+            200,
+            serde_json::json!({ "status": "ok", "old": old, "new": new, "removed": remove })
+                .to_string(),
+        ),
+        SupersedeOutcome::NotFound { id } => not_found(&format!("Episode {id} not found")),
+        SupersedeOutcome::Refused { reason } => unprocessable(&reason),
+        SupersedeOutcome::Unavailable { message } => unavailable(&message),
+    }
+}
+
 /// 收集 multimodal 请求中的媒体 base64 字符串（按 图像 → 音频 → 视频 顺序；跳过空串）。
 fn collect_media(body: &Value) -> Vec<(MediaKind, String)> {
     let mut out = Vec::new();
@@ -1516,10 +1562,8 @@ pub fn memory_history(node_id: &str, req: &HttpRequest, ctx: &crate::AppContext)
         Some(None) => return not_found(&format!("Episode {node_id} not found")),
         Some(Some(h)) => h,
     };
-    let versions: Vec<Value> = history
-        .versions
-        .iter()
-        .map(|v| {
+    let render = |list: &[crate::MemoryVersion]| -> Vec<Value> {
+        let one = |v: &crate::MemoryVersion| {
             serde_json::json!({
                 "node_id": v.node_id,
                 "content": v.content,
@@ -1528,16 +1572,20 @@ pub fn memory_history(node_id: &str, req: &HttpRequest, ctx: &crate::AppContext)
                 "superseded_by": v.superseded_by,
                 "superseded_at": v.superseded_at,
                 "supersedes": v.supersedes,
+                "amended_by": v.amended_by,
+                "amends": v.amends,
                 "archived": v.archived,
             })
-        })
-        .collect();
+        };
+        list.iter().map(one).collect()
+    };
     HttpResponse::json(
         200,
         serde_json::json!({
             "node_id": node_id,
             "current": history.current,
-            "versions": versions,
+            "versions": render(&history.versions),
+            "amendments": render(&history.amendments),
             "missing": history.missing,
             "truncated": history.truncated,
         })
@@ -1996,7 +2044,8 @@ pub fn serialize_results_legacy(items: &[FusedItem]) -> String {
 /// 字段顺序 `node_id,content,score,tau_value,source,hyperedge_id,community_id,
 /// created_at,retrieval_level,risk_level,modality`；`node_summary=None` 该项回退 legacy。
 ///
-/// 只有已过时的条目才带 `superseded_by`（取代它的最新 node_id）。
+/// 只有已过时的条目才带 `superseded_by`（取代它的最新 node_id），只有被部分更正过的才带
+/// `amended_by`（更正它的 node_id 数组）。
 fn serialize_retrieve_items(
     result: &crate::RetrieveResult,
     store: &dyn crate::StoreBackend,
@@ -2027,6 +2076,10 @@ fn serialize_retrieve_items(
         if let Some(head) = result.outdated.get(&it.node_id) {
             out.pop();
             out.push_str(&format!(",\"superseded_by\":\"{}\"}}", json_escape(head)));
+        }
+        if let Some(by) = result.amended.get(&it.node_id) {
+            out.pop();
+            out.push_str(&format!(",\"amended_by\":{}}}", serde_json::json!(by)));
         }
     }
     out.push(']');

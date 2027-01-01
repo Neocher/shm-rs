@@ -280,6 +280,7 @@ fn write_input(content: &str, ts: f64) -> WriteInput {
         metadata: None,
         created_at: ts,
         supersedes: Vec::new(),
+        amends: Vec::new(),
     }
 }
 

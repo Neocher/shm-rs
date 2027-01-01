@@ -428,6 +428,12 @@ pub const ROUTES: &[Route] = &[
         target: RouteTarget::Implemented(handlers::supersede),
     },
     Route {
+        method: "POST",
+        template: "/memories/amend",
+        params: &[],
+        target: RouteTarget::Implemented(handlers::amend),
+    },
+    Route {
         method: "GET",
         template: "/memories/history/{node_id}",
         params: &["node_id"],

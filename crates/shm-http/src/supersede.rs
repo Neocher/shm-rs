@@ -2,6 +2,9 @@
 //!
 //! 旧节点 `superseded_by` = 直接取代它的 id；新节点 `supersedes` = 旧 id 的 JSON 数组。
 //! 检索命中旧记忆时换成链上最新的一条，旧的排到结果末尾。不按相似度自动判断取代关系。
+//!
+//! 部分更正：旧记忆只有一部分过时，仍是现行记忆。旧节点 `amended_by`、新节点 `amends`，
+//! 都是 id 的 JSON 数组（一条可被多次更正）。检索排序不变，只附上更正它的 id。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -14,6 +17,8 @@ use crate::{MemoryHistory, MemoryVersion, RetrieveScope};
 pub(crate) const SUPERSEDED_BY: &str = "superseded_by";
 pub(crate) const SUPERSEDED_AT: &str = "superseded_at";
 pub(crate) const SUPERSEDES: &str = "supersedes";
+pub(crate) const AMENDED_BY: &str = "amended_by";
+pub(crate) const AMENDS: &str = "amends";
 
 /// 直接取代本节点的 id（未被取代 → `None`）。
 pub(crate) fn superseded_by(props: &Props) -> Option<&str> {
@@ -23,16 +28,16 @@ pub(crate) fn superseded_by(props: &Props) -> Option<&str> {
     }
 }
 
-/// 本节点取代了哪些旧节点。
-pub(crate) fn supersedes(props: &Props) -> Vec<String> {
-    match props.get(SUPERSEDES) {
+/// 属性里的 id 列表（`SUPERSEDES` / `AMENDED_BY` / `AMENDS`）。
+pub(crate) fn id_list(props: &Props, key: &str) -> Vec<String> {
+    match props.get(key) {
         Some(PropValue::Str(s)) => serde_json::from_str(s).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
 
-/// `supersedes` 列表 → 属性值（空 → `Null`）。
-pub(crate) fn supersedes_prop(ids: &[String]) -> PropValue {
+/// id 列表 → 属性值（空 → `Null`）。
+pub(crate) fn id_list_prop(ids: &[String]) -> PropValue {
     if ids.is_empty() {
         PropValue::Null
     } else {
@@ -111,6 +116,50 @@ pub(crate) fn history(
         }
         versions.push(version);
     }
+
+    // 部分更正只展开一层：再往外就是别的事了。更正者若已被取代，把取代它的各条也列出。
+    let links: Vec<String> = versions
+        .iter()
+        .flat_map(|v| v.amended_by.iter().chain(&v.amends).cloned())
+        .collect();
+    let mut amendments = Vec::new();
+    for id in links {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some((_, props)) = store.get_node(NodeLabel::EpisodeNode, &id)? else {
+            missing.push(id);
+            continue;
+        };
+        if !scope.allows(&props) {
+            continue;
+        }
+        if amendments.len() >= HISTORY_MAX {
+            truncated = true;
+            break;
+        }
+        let newer = chain(store, &id, &props, |p| scope.allows(p))?;
+        amendments.push(version(id, &props));
+        for id in newer {
+            if seen.insert(id.clone())
+                && let Some((_, props)) = store.get_node(NodeLabel::EpisodeNode, &id)?
+            {
+                amendments.push(version(id, &props));
+            }
+        }
+    }
+    oldest_first(&mut versions);
+    oldest_first(&mut amendments);
+    Ok(Some(MemoryHistory {
+        current,
+        versions,
+        amendments,
+        missing,
+        truncated,
+    }))
+}
+
+fn oldest_first(versions: &mut [MemoryVersion]) {
     versions.sort_by(|a, b| {
         a.created_at
             .total_cmp(&b.created_at)
@@ -118,12 +167,6 @@ pub(crate) fn history(
             .then_with(|| a.superseded_by.is_none().cmp(&b.superseded_by.is_none()))
             .then_with(|| a.node_id.cmp(&b.node_id))
     });
-    Ok(Some(MemoryHistory {
-        current,
-        versions,
-        missing,
-        truncated,
-    }))
 }
 
 fn version(node_id: String, props: &Props) -> MemoryVersion {
@@ -143,7 +186,9 @@ fn version(node_id: String, props: &Props) -> MemoryVersion {
         created_at: number("created_at").unwrap_or(0.0),
         superseded_by: superseded_by(props).map(str::to_string),
         superseded_at: number(SUPERSEDED_AT),
-        supersedes: supersedes(props),
+        supersedes: id_list(props, SUPERSEDES),
+        amended_by: id_list(props, AMENDED_BY),
+        amends: id_list(props, AMENDS),
         archived: crate::sidecar::dream_source::prop_truthy(props, "archived"),
     }
 }
@@ -190,4 +235,36 @@ pub(crate) fn newest_first(
         item.score = items[rank.min(items.len() - 1)].score;
     }
     Ok((ordered, outdated))
+}
+
+/// `ids` 中被部分更正过的：node_id → 更正它的各条（已被取代的换成最新一条）。
+/// 已删除或不可见的更正不列。
+pub(crate) fn amended(
+    store: &OverGraphStore,
+    scope: &RetrieveScope<'_>,
+    ids: &[String],
+) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
+    let mut out = BTreeMap::new();
+    let nodes = store.get_nodes_batch(NodeLabel::EpisodeNode, ids)?;
+    for (id, props) in nodes.into_iter().flatten() {
+        let mut by: Vec<String> = Vec::new();
+        for amender in id_list(&props, AMENDED_BY) {
+            let Some((_, p)) = store.get_node(NodeLabel::EpisodeNode, &amender)? else {
+                continue;
+            };
+            if !scope.allows(&p) {
+                continue;
+            }
+            let newest = chain(store, &amender, &p, |p| scope.allows(p))?
+                .pop()
+                .unwrap_or(amender);
+            if newest != id && !by.contains(&newest) {
+                by.push(newest);
+            }
+        }
+        if !by.is_empty() {
+            out.insert(id, by);
+        }
+    }
+    Ok(out)
 }

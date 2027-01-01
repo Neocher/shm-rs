@@ -15,7 +15,7 @@ use shm_store_overgraph::OverGraphStore;
 
 use crate::embed::{Embed, EmbedError};
 use crate::sidecar::dream_source::prop_truthy;
-use crate::supersede::superseded_by;
+use crate::supersede::{amended, superseded_by};
 use crate::{RetrievalBackend, RetrieveRequest, RetrieveScope, SidecarReranker, Strategy};
 
 /// 每段字符数 / 步长（重叠 50 字）。
@@ -267,6 +267,8 @@ pub struct Passage {
     pub score: f64,
     pub source: String,
     pub created_at: f64,
+    /// 部分更正了这条记忆的 node_id。
+    pub amended_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -499,7 +501,20 @@ impl PassageBackend for PassageSearch {
                 score,
                 source: c.source.clone(),
                 created_at: c.created_at,
+                amended_by: Vec::new(),
             });
+        }
+        let ids: Vec<String> = passages.iter().map(|p| p.node_id.clone()).collect();
+        match amended(&self.store, &scope, &ids) {
+            Ok(by) => {
+                for p in &mut passages {
+                    p.amended_by = by.get(&p.node_id).cloned().unwrap_or_default();
+                }
+            }
+            Err(e) => {
+                eprintln!("passages: amendment lookup failed: {e}");
+                degraded = true;
+            }
         }
         PassageResult { passages, degraded }
     }

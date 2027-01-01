@@ -143,6 +143,7 @@ fn write_input(content: &str, namespace: Option<&str>) -> shm_http::WriteInput {
         metadata: None,
         created_at: 0.0,
         supersedes: Vec::new(),
+        amends: Vec::new(),
     }
 }
 
