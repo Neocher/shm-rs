@@ -244,6 +244,8 @@ fn community_from_props(key: &str, props: &Props) -> CommunityNode {
         name: prop_str(props, "name").unwrap_or("").to_string(),
         summary: prop_str(props, "summary").unwrap_or("").to_string(),
         keywords,
+        member_count: prop_str(props, "members")
+            .map_or(0, |m| m.split(',').filter(|id| !id.is_empty()).count()),
     }
 }
 
@@ -329,6 +331,48 @@ impl StoreBackend for OverGraphStoreBackend {
             ),
             Err(_) => None,
         }
+    }
+
+    /// 要按 `created_at` 排序只能全扫（现网 8 万条约 0.2 秒），但只留排序键，再读本页的内容。
+    fn list_communities(&self, offset: usize, limit: usize) -> Option<Vec<CommunityNode>> {
+        let mut keys: Vec<(f64, String)> = Vec::new();
+        let mut after = None;
+        loop {
+            let (rows, next) = self
+                .store
+                .get_nodes_by_label_page(NodeLabel::CommunityNode, 1_000, after)
+                .ok()?;
+            keys.extend(
+                rows.into_iter()
+                    .map(|(k, p)| (prop_f64(&p, "created_at").unwrap_or(0.0), k)),
+            );
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        keys.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let page: Vec<String> = keys
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, k)| k)
+            .collect();
+        let nodes = self
+            .store
+            .get_nodes_batch(NodeLabel::CommunityNode, &page)
+            .ok()?;
+        Some(
+            page.iter()
+                .zip(nodes)
+                .filter_map(|(k, node)| node.map(|(_, p)| community_from_props(k, &p)))
+                .collect(),
+        )
+    }
+
+    fn get_community_node(&self, id: &str) -> Option<Option<CommunityNode>> {
+        let node = self.store.get_node(NodeLabel::CommunityNode, id).ok()?;
+        Some(node.map(|(_, p)| community_from_props(id, &p)))
     }
 
     fn get_visual_nodes(&self, limit: usize) -> Option<Vec<VisualNode>> {

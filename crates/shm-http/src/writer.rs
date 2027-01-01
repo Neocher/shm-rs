@@ -1020,6 +1020,9 @@ impl OverGraphWriterBackend {
             self.remove_stale_dream_communities(communities)?;
         }
 
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
         for c in communities {
             // 成员可能已被本次 prune/merge 删掉，或生成候选之后才被删。
             let mut present = Vec::new();
@@ -1033,6 +1036,7 @@ impl OverGraphWriterBackend {
                 "members".to_string(),
                 PropValue::Str(c.member_ids.join(",")),
             );
+            props.insert("created_at".to_string(), PropValue::Float(created_at));
             // 缺了成员就不写摘要：里面可能还留着已删记忆的内容。
             if let Some(t) = &c.text
                 && present.len() == c.member_ids.len()

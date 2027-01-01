@@ -2264,9 +2264,23 @@ fn apply_replaces_previous_dream_communities_only() {
 #[test]
 fn apply_persists_summary_only_when_all_members_exist() {
     let _g = db_guard();
+    let mut dev = admin_cfg();
+    dev.auth.dev_mode = true;
     let (store, dir) = open_dense("summary");
     seed_episode(&store, "e1", "one", &[], None);
     seed_episode(&store, "e2", "two", &[], None);
+    // 迁移来的大量旧社区不得把新分组挤出列表。
+    for i in 0..1_200 {
+        let props = [("created_at".to_string(), PropValue::Float(i as f64))].into();
+        store
+            .upsert_node(
+                NodeLabel::CommunityNode,
+                &format!("old{i:04}"),
+                &props,
+                None,
+            )
+            .expect("old community");
+    }
     let writer = writer_with(&store, None, None, None);
     let candidates: Arc<dyn DreamCandidateStore> = Arc::new(InMemoryDreamCandidateStore::default());
     let (full, partial) = ("c_00000000000000aa", "c_00000000000000bb");
@@ -2308,6 +2322,30 @@ fn apply_persists_summary_only_when_all_members_exist() {
         Some(&PropValue::Str("[\"k\"]".to_string()))
     );
     assert!(!props(partial).contains_key("summary"));
+
+    let get = |path: &str| handle(HttpRequest::new("GET", path), &dev, &ctx);
+    let one = get(&format!("/communities/{full}"));
+    assert_eq!(one.status, 200);
+    let one = json(&one.body);
+    assert_eq!(one["summary"], "摘要");
+    assert_eq!(one["keywords"][0], "k");
+    assert_eq!(one["member_count"], 2);
+    let page = |offset: &str| {
+        let req = HttpRequest::new("GET", "/communities")
+            .with_query("limit", "3")
+            .with_query("offset", offset);
+        let body = json(&handle(req, &dev, &ctx).body);
+        let ids: Vec<String> = body["communities"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|c| c["id"].as_str().expect("id").to_string())
+            .collect();
+        ids
+    };
+    assert_eq!(page("0"), [full, partial, "old1199"]);
+    assert_eq!(page("1200"), ["old0001", "old0000"]);
+    assert_eq!(get("/communities/none").status, 404);
 
     drop(ctx);
     let _ = store.as_ref().clone().close();

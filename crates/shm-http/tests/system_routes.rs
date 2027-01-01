@@ -481,6 +481,7 @@ fn conceptual_analyze_is_503_even_with_communities() {
             name: "n".to_string(),
             summary: "s".to_string(),
             keywords: vec!["k".to_string()],
+            member_count: 0,
         }]),
         ..Default::default()
     };

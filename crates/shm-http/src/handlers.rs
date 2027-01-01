@@ -2764,24 +2764,55 @@ pub fn ontology_entity_attributes(
     unavailable("Not supported by backend")
 }
 
-/// GET /communities（B8）：`limit 1..=500`（默认 50）、`offset ≥ 0`（默认 0）→ 校验后 503。
-pub fn communities_list(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    if let Err(r) = query_int_range(req, "limit", 50, 1, 500) {
-        return r;
-    }
-    if let Err(r) = query_int_range(req, "offset", 0, 0, i64::MAX) {
-        return r;
-    }
-    unavailable("GraphLite store not available")
+/// GET /communities（B8）：`limit 1..=500`（默认 50）、`offset ≥ 0`（默认 0）。
+/// 对齐 Python：`total` 是本页条数。
+pub fn communities_list(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let limit = match query_int_range(req, "limit", 50, 1, 500) {
+        Ok(v) => v as usize,
+        Err(r) => return r,
+    };
+    let offset = match query_int_range(req, "offset", 0, 0, i64::MAX) {
+        Ok(v) => v as usize,
+        Err(r) => return r,
+    };
+    let Some(nodes) = ctx.store.list_communities(offset, limit) else {
+        return unavailable("GraphLite store not available");
+    };
+    let page: Vec<_> = nodes.iter().map(community_json).collect();
+    let total = page.len();
+    HttpResponse::json(
+        200,
+        serde_json::json!({ "communities": page, "total": total }).to_string(),
+    )
 }
 
 /// GET /communities/{community_id}（B9）
 pub fn community_get(
-    _community_id: &str,
+    community_id: &str,
     _req: &HttpRequest,
-    _ctx: &crate::AppContext,
+    ctx: &crate::AppContext,
 ) -> HttpResponse {
-    unavailable("GraphLite store not available")
+    match ctx.store.get_community_node(community_id) {
+        None => unavailable("GraphLite store not available"),
+        Some(None) => HttpResponse::json(
+            404,
+            serde_json::json!({ "detail": format!("Community {community_id} not found") })
+                .to_string(),
+        ),
+        Some(Some(c)) => HttpResponse::json(200, community_json(&c).to_string()),
+    }
+}
+
+/// Python `CommunityInfo` 同名字段；Rust 不用 Leiden 聚类，`leiden_score` 恒 0。
+fn community_json(c: &crate::CommunityNode) -> serde_json::Value {
+    serde_json::json!({
+        "id": c.id,
+        "name": c.name,
+        "summary": c.summary,
+        "member_count": c.member_count,
+        "keywords": c.keywords,
+        "leiden_score": 0.0,
+    })
 }
 
 /// POST /hyperedges（B10）：`type` 枚举 / `member_ids` ≥ 2 / 可选字段类型校验后 503。

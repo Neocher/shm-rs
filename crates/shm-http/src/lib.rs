@@ -183,6 +183,7 @@ pub struct CommunityNode {
     pub name: String,
     pub summary: String,
     pub keywords: Vec<String>,
+    pub member_count: usize,
 }
 
 /// evidence `top_evidence[]` 元素（`GET /evidence/stats`）。
@@ -318,6 +319,17 @@ pub trait StoreBackend: Send + Sync {
     ///
     /// `None` = 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
     fn get_community_nodes(&self) -> Option<Vec<CommunityNode>> {
+        None
+    }
+
+    /// 社区列表的一页，新的在前（`GET /communities`）。`None` = 后端不支持或读失败 → 503。
+    fn list_communities(&self, _offset: usize, _limit: usize) -> Option<Vec<CommunityNode>> {
+        None
+    }
+
+    /// 读单个社区（`GET /communities/{id}`）：外层 `None` = 后端不支持或读失败 → 503；
+    /// 内层 `None` → 404。
+    fn get_community_node(&self, _id: &str) -> Option<Option<CommunityNode>> {
         None
     }
 
