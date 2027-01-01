@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use crate::DeepSeekClient;
+use crate::error::LlmError;
 use crate::transport::{LlmTransport, Message};
 
 /// 摘要结果（对齐 Python 返回 dict 的四字段）。
@@ -36,12 +37,24 @@ Respond in JSON format with exactly these fields:\n\
   \"patterns\": [\"Any recurring themes or patterns observed across entries\"],\n\
   \"contradictions\": [\"Any contradictions or inconsistencies between entries\"]\n\
 }}\n\n\
-Focus on factual content and meaningful connections. Be concise."
+Focus on factual content and meaningful connections. Be concise. \
+Write every value in the main language of the entries."
     )
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+/// 取前 `max_nodes` 条、各截 300 字、去空白条；没有内容 → `None`。
+fn combine(node_contents: &[String], max_nodes: usize) -> Option<String> {
+    let lines: Vec<String> = node_contents
+        .iter()
+        .take(max_nodes)
+        .filter(|c| !c.trim().is_empty())
+        .map(|c| format!("- {}", truncate_chars(c, 300)))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 impl<T: LlmTransport> DeepSeekClient<T> {
@@ -57,29 +70,13 @@ impl<T: LlmTransport> DeepSeekClient<T> {
                 ..CommunitySummary::default()
             };
         }
-        let combined = node_contents
-            .iter()
-            .take(max_nodes)
-            .filter(|c| !c.trim().is_empty())
-            .map(|c| format!("- {}", truncate_chars(c, 300)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if combined.is_empty() {
+        let Some(combined) = combine(node_contents, max_nodes) else {
             return CommunitySummary {
                 summary: "No meaningful content".to_string(),
                 ..CommunitySummary::default()
             };
-        }
-
-        let messages = vec![Message::new("user", summary_prompt(&combined))];
-        let result = self.chat_with_timeout(
-            &messages,
-            0.3,
-            1024,
-            Some("{\"type\":\"json_object\"}"),
-            crate::SUMMARY_TIMEOUT_SECS,
-        );
-        match result {
+        };
+        match self.request_summary(&combined) {
             Err(_) => self.fallback_summary(node_contents),
             Ok(text) => match parse_summary(&text) {
                 Some(summary) => summary,
@@ -91,6 +88,32 @@ impl<T: LlmTransport> DeepSeekClient<T> {
                 },
             },
         }
+    }
+
+    /// 同 [`Self::summarize_community`]，但不用模板冒充：LLM 失败、输出不是约定的 JSON、
+    /// 或摘要为空都返回 `Err`。
+    pub fn try_summarize_community(
+        &self,
+        node_contents: &[String],
+        max_nodes: usize,
+    ) -> Result<CommunitySummary, LlmError> {
+        let combined = combine(node_contents, max_nodes).ok_or(LlmError::EmptyResponse)?;
+        let text = self.request_summary(&combined)?;
+        let summary = parse_summary(&text).ok_or(LlmError::InvalidJson)?;
+        if summary.summary.trim().is_empty() {
+            return Err(LlmError::EmptyResponse);
+        }
+        Ok(summary)
+    }
+
+    fn request_summary(&self, combined: &str) -> Result<String, LlmError> {
+        self.chat_with_timeout(
+            &[Message::new("user", summary_prompt(combined))],
+            0.3,
+            1024,
+            Some("{\"type\":\"json_object\"}"),
+            crate::SUMMARY_TIMEOUT_SECS,
+        )
     }
 
     /// LLM 失败时的模板 fallback（对齐 Python）。

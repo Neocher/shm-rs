@@ -1,7 +1,6 @@
 //! SHM-RS R2 `shm-llm`：DeepSeek（OpenAI 兼容）LLM 客户端。
 //!
-//! 同步、零 async runtime、零 TLS 依赖（`std::net::TcpStream` 手写 HTTP/1.1，仅明文 `http://`）。
-//! 真实 DeepSeek 是 HTTPS 外网 → 真实 `HttpsTransport` defer 到 R3（P2）。
+//! 同步、零 async runtime；HTTP/HTTPS 由 `HttpTransport`（ureq + rustls）承担。
 //!
 //! 语义对齐 `/home/user/self-evolving-hypergraph-memory/core/{llm_client,fact_extract,dream_pipeline}.py`：
 //! - `chat`：`content` 优先，空则 `reasoning_content`，`strip()` 后返回；空 → `EmptyResponse`；
@@ -26,7 +25,7 @@ pub use error::LlmError;
 pub use fact_extract::{Fact, MAX_FACTS, MIN_CONTENT_CHARS, dedup_facts, parse_facts};
 pub use summarize::CommunitySummary;
 pub use transport::{
-    ChatRequest, ChatResponse, LlmTransport, Message, MockCall, MockTransport, RawHttpTransport,
+    ChatRequest, ChatResponse, HttpTransport, LlmTransport, Message, MockCall, MockTransport,
 };
 
 /// 默认模型名（Python `_DEFAULT_MODEL`）。

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use shm_llm::{
     ChatRequest, ChatResponse, CommunitySummary, DeepSeekClient, FAIL_FAST_THRESHOLD, FailFastGate,
-    LlmClientCore, LlmConfig, LlmError, LlmTransport, Message, MockTransport, RawHttpTransport,
+    HttpTransport, LlmClientCore, LlmConfig, LlmError, LlmTransport, Message, MockTransport,
     dedup_facts, parse_facts, resolve_api_key,
 };
 
@@ -129,9 +129,9 @@ fn chat_ok(content: &str) -> Vec<u8> {
     http_response(200, &body)
 }
 
-fn client_for(base_url: &str, key: Option<&str>) -> DeepSeekClient<RawHttpTransport> {
+fn client_for(base_url: &str, key: Option<&str>) -> DeepSeekClient<HttpTransport> {
     DeepSeekClient::new(
-        RawHttpTransport::new(Duration::from_secs(2)),
+        HttpTransport::new(Duration::from_secs(2)),
         LlmConfig {
             api_key: key.map(|k| k.to_string()),
             base_url: base_url.to_string(),
@@ -590,14 +590,14 @@ fn api_key_never_appears_in_debug_or_display() {
     assert!(config_dbg.contains("***"));
 
     let client = DeepSeekClient::new(
-        RawHttpTransport::default(),
+        HttpTransport::default(),
         LlmConfig::new(Some(secret.to_string())),
     );
     let client_dbg = format!("{client:?}");
     assert!(!client_dbg.contains(secret), "client Debug leaked key");
     assert!(client.has_api_key());
 
-    let no_key = DeepSeekClient::new(RawHttpTransport::default(), LlmConfig::new(None));
+    let no_key = DeepSeekClient::new(HttpTransport::default(), LlmConfig::new(None));
     assert!(!no_key.has_api_key());
     assert!(!format!("{no_key:?}").contains(secret));
 
@@ -666,23 +666,29 @@ fn truncated_body_and_garbage_are_transport_errors() {
 }
 
 #[test]
-fn chunked_and_redirect_are_transport_errors() {
-    let (base_url, _rx) = spawn_server(|_| {
-        Reply::Now(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
-                .to_vec(),
-        )
-    });
+fn chunked_body_is_decoded() {
+    let body = serde_json::json!({ "choices": [{ "message": { "content": "分块" } }] }).to_string();
+    let (head, tail) = body.as_bytes().split_at(10);
+    let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for part in [head, tail] {
+        raw.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        raw.extend_from_slice(part);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"0\r\n\r\n");
+    let (base_url, _rx) = spawn_server(move |_| Reply::Now(raw.clone()));
     let client = client_for(&base_url, Some("k"));
-    let err = client
-        .chat(&[Message::new("user", "x")], 0.3, 16, None)
-        .expect_err("chunked");
-    assert!(matches!(err, LlmError::Transport(_)), "got {err:?}");
+    let out = client.chat(&[Message::new("user", "x")], 0.3, 16, None);
+    assert_eq!(out.as_deref(), Ok("分块"));
+}
 
-    let (base_url, _rx) = spawn_server(|_| {
+#[test]
+fn redirect_is_not_followed() {
+    let (target, target_rx) = spawn_server(|_| Reply::Now(chat_ok("leaked")));
+    let (base_url, _rx) = spawn_server(move |_| {
         Reply::Now(
-            b"HTTP/1.1 302 Found\r\nLocation: https://example.com\r\nContent-Length: 0\r\n\r\n"
-                .to_vec(),
+            format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n")
+                .into_bytes(),
         )
     });
     let client = client_for(&base_url, Some("k"));
@@ -690,17 +696,50 @@ fn chunked_and_redirect_are_transport_errors() {
         .chat(&[Message::new("user", "x")], 0.3, 16, None)
         .expect_err("redirect");
     assert!(matches!(err, LlmError::Transport(_)), "got {err:?}");
+    thread::sleep(Duration::from_millis(100));
+    assert!(drain(&target_rx).is_empty(), "带密钥的请求不得被转走");
+}
+
+/// `https://` 必须真的走 TLS：对着明文服务器只会握手失败，密钥不会以明文发出。
+#[test]
+fn https_never_falls_back_to_plaintext() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let _ = stream.write_all(&http_response(200, "{}"));
+        buf[..n].to_vec()
+    });
+    let client = client_for(&format!("https://127.0.0.1:{port}"), Some("plain-key"));
+    let err = client
+        .chat(&[Message::new("user", "x")], 0.3, 16, None)
+        .expect_err("handshake must fail");
+    assert!(matches!(err, LlmError::Transport(_)), "got {err:?}");
+    let sent = server.join().expect("server");
+    assert_eq!(sent.first(), Some(&0x16), "首字节应为 TLS 握手记录");
+    assert!(!sent.windows(9).any(|w| w == b"plain-key"));
 }
 
 #[test]
-fn https_base_url_is_rejected_without_tls() {
-    // P2：RawHttpTransport 只支持明文 http://（TLS defer R3）。
-    let client = client_for("https://api.deepseek.com", Some("k"));
-    let err = client
-        .chat(&[Message::new("user", "x")], 0.3, 16, None)
-        .expect_err("https unsupported");
-    assert!(matches!(err, LlmError::Transport(_)), "got {err:?}");
-    assert!(format!("{err}").contains("http://"));
+fn try_summarize_reports_failures_instead_of_templates() {
+    let run = |content: &str| {
+        let body = serde_json::json!({ "choices": [{ "message": { "content": content } }] });
+        let transport = MockTransport::new(Ok(ChatResponse {
+            status: 200,
+            body: body.to_string().into_bytes(),
+        }));
+        DeepSeekClient::new(transport, LlmConfig::new(Some("k".to_string())))
+            .try_summarize_community(&["alpha".to_string()], 20)
+    };
+    assert_eq!(
+        run("{\"summary\":\"ok\"}").map(|s| s.summary).as_deref(),
+        Ok("ok")
+    );
+    assert_eq!(run("thinking out loud"), Err(LlmError::InvalidJson));
+    assert_eq!(run("{\"summary\":\" \"}"), Err(LlmError::EmptyResponse));
 }
 
 #[test]
