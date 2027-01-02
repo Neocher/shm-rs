@@ -74,7 +74,6 @@ fn run() -> Result<(), String> {
     let db_path = data_dir.join("shm_overgraph_db");
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("data dir {}: {e}", data_dir.display()))?;
-    // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
     // 仪表盘：密钥与日志目录启动时读一次（SHM_LOG_DIR 缺省 <data dir>/logs）。
     shm_http::dashboard::init(shm_http::dashboard::DashboardConfig {
         api_key: std::env::var("SHM_DASHBOARD_API_KEY")
@@ -84,6 +83,7 @@ fn run() -> Result<(), String> {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| data_dir.join("logs")),
     });
+    // open_locked 失败（锁占用 / 目录不可创建）→ Err → exit 1（**在 bind 之前**，不 spawn）。
     let mut store = OverGraphStore::open_locked(&db_path)
         .map_err(|e| format!("open {}: {e}", db_path.display()))?;
     // R9-12：就地设置 ef_search（保留持锁原实例——`with_ef_search` 是 clone 且不复制

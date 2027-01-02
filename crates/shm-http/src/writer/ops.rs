@@ -249,28 +249,29 @@ impl OverGraphWriterBackend {
             (true, _) => DensePatch::Clear,
         };
 
-        if let Some(audit) = audit {
-            let size = match self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
-                Ok(n) => n as u64,
-                Err(e) => return unavailable(e),
-            };
-            let op = AuditOperation {
-                op_type: OpType::Update,
-                node_id: req.node_id.clone(),
-                old_value: Some(Self::props_snapshot(&props)),
-                new_value: Some(Self::props_snapshot(&changes)),
-                reason: format!("reconcile: {}", req.strategy.as_str()),
-            };
-            let stats = BlockStats {
-                created: 0,
-                updated: 1,
-                deleted: 0,
-                before_size: size,
-                after_size: size,
-            };
-            if let Err(e) = audit.append(&[op], &stats) {
-                return unavailable(format!("audit write failed: {e}"));
-            }
+        let Some(audit) = audit else {
+            return unavailable("audit backend not configured, nothing was changed");
+        };
+        let size = match self.store.count_nodes(Some(NodeLabel::EpisodeNode)) {
+            Ok(n) => n as u64,
+            Err(e) => return unavailable(e),
+        };
+        let op = AuditOperation {
+            op_type: OpType::Update,
+            node_id: req.node_id.clone(),
+            old_value: Some(Self::props_snapshot(&props)),
+            new_value: Some(Self::props_snapshot(&changes)),
+            reason: format!("reconcile: {}", req.strategy.as_str()),
+        };
+        let stats = BlockStats {
+            created: 0,
+            updated: 1,
+            deleted: 0,
+            before_size: size,
+            after_size: size,
+        };
+        if let Err(e) = audit.append(&[op], &stats) {
+            return unavailable(format!("audit write failed: {e}"));
         }
 
         match self.store.patch_node_props_dense(

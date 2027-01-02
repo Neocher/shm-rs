@@ -214,99 +214,91 @@ fn ok(body: Value) -> HttpResponse {
 }
 
 fn page() -> HttpResponse {
-    {
-        HttpResponse::text(
-            200,
-            PAGE.replace("__SHM_VERSION__", &json_escape(VERSION)),
-            "text/html; charset=utf-8",
-        )
-    }
+    HttpResponse::text(
+        200,
+        PAGE.replace("__SHM_VERSION__", &json_escape(VERSION)),
+        "text/html; charset=utf-8",
+    )
 }
 
 fn overview(ctx: &AppContext) -> HttpResponse {
-    {
-        let Some(counts) = ctx.store.dashboard_counts() else {
-            return error(503, "store unavailable");
-        };
-        let snap = ctx.dream.snapshot();
-        let dream_status = if !ctx.dream.is_available() {
-            "inactive"
-        } else if snap.running {
-            "running"
-        } else {
-            "idle"
-        };
-        ok(json!({
-            "timestamp": ctx.now() as f64,
-            "graphlite_connected": true,
-            "encoder_loaded": null,
-            "memory_count": counts.memories,
-            "faiss_size": null,
-            "faiss_dim": null,
-            "dream_status": dream_status,
-            "dream_run_count": snap.run_count,
-            "last_dream": snap.last_dream_time.filter(|t| *t > 0.0),
-            "hyperedge_count": counts.hyperedges,
-            "community_count": counts.communities,
-            "retrieval_trend": [],
-        }))
-    }
+    let Some(counts) = ctx.store.dashboard_counts() else {
+        return error(503, "store unavailable");
+    };
+    let snap = ctx.dream.snapshot();
+    let dream_status = if !ctx.dream.is_available() {
+        "inactive"
+    } else if snap.running {
+        "running"
+    } else {
+        "idle"
+    };
+    ok(json!({
+        "timestamp": ctx.now() as f64,
+        "graphlite_connected": true,
+        "encoder_loaded": null,
+        "memory_count": counts.memories,
+        "faiss_size": null,
+        "faiss_dim": null,
+        "dream_status": dream_status,
+        "dream_run_count": snap.run_count,
+        "last_dream": snap.last_dream_time.filter(|t| *t > 0.0),
+        "hyperedge_count": counts.hyperedges,
+        "community_count": counts.communities,
+        "retrieval_trend": [],
+    }))
 }
 
 fn memories(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
-    {
-        let limit = match int_param(req, "limit", 50, 1, MAX_LIMIT) {
-            Ok(n) => n,
-            Err(r) => return r,
-        };
-        let offset = match int_param(req, "offset", 0, 0, usize::MAX >> 1) {
-            Ok(n) => n,
-            Err(r) => return r,
-        };
-        let Some((total, rows)) = ctx.store.dashboard_memories(offset, limit) else {
-            return error(503, "store unavailable");
-        };
-        let items: Vec<Value> = rows
+    let limit = match int_param(req, "limit", 50, 1, MAX_LIMIT) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let offset = match int_param(req, "offset", 0, 0, usize::MAX >> 1) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let Some((total, rows)) = ctx.store.dashboard_memories(offset, limit) else {
+        return error(503, "store unavailable");
+    };
+    let items: Vec<Value> = rows
             .iter()
             .map(|r| json!({"id": r.id, "content": r.content, "source": r.source, "created_at": r.created_at, "tau": r.tau}))
             .collect();
-        ok(json!({"items": items, "total": total, "limit": limit, "offset": offset}))
-    }
+    ok(json!({"items": items, "total": total, "limit": limit, "offset": offset}))
 }
 
 fn dreams(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
-    {
-        let limit = match int_param(req, "limit", 20, 1, MAX_LIMIT) {
-            Ok(n) => n,
-            Err(r) => return r,
-        };
-        let candidates: Vec<Value> = ctx
-            .candidates
-            .list(limit)
-            .iter()
-            .map(|c| {
-                json!({
-                    "dream_id": c.dream_id,
-                    "created_at": c.created_at,
-                    "trigger_mode": c.trigger_mode,
-                    "community_count": c.community_count,
-                    "prune_count": c.prune_count,
-                    "conflict_count": c.conflict_count,
-                    "stats": c.stats,
-                })
+    let limit = match int_param(req, "limit", 20, 1, MAX_LIMIT) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let candidates: Vec<Value> = ctx
+        .candidates
+        .list(limit)
+        .iter()
+        .map(|c| {
+            json!({
+                "dream_id": c.dream_id,
+                "created_at": c.created_at,
+                "trigger_mode": c.trigger_mode,
+                "community_count": c.community_count,
+                "prune_count": c.prune_count,
+                "conflict_count": c.conflict_count,
+                "stats": c.stats,
             })
-            .collect();
-        let snap = ctx.dream.snapshot();
-        ok(json!({
-            "total": candidates.len(),
-            "candidates": candidates,
-            "current": {
-                "running": snap.running,
-                "run_count": snap.run_count,
-                "last_dream_time": snap.last_dream_time.filter(|t| *t > 0.0),
-            },
-        }))
-    }
+        })
+        .collect();
+    let snap = ctx.dream.snapshot();
+    ok(json!({
+        "total": candidates.len(),
+        "candidates": candidates,
+        "current": {
+            "running": snap.running,
+            "run_count": snap.run_count,
+            "last_dream_time": snap.last_dream_time.filter(|t| *t > 0.0),
+        },
+    }))
 }
 
 /// 文件末尾至多 `n` 行；最多读 [`TAIL_BYTES_CAP`] 字节，从不整文件读入。
@@ -362,31 +354,29 @@ fn newest_logs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 fn logs(req: &HttpRequest, cfg: &DashboardConfig) -> HttpResponse {
-    {
-        let lines = match int_param(req, "lines", 100, 1, usize::MAX >> 1) {
-            Ok(n) => n.min(MAX_LINES),
-            Err(r) => return r,
-        };
-        let files = match newest_logs(&cfg.log_dir) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return error(503, &format!("log dir unreadable: {e}")),
-        };
-        let mut entries: Vec<Value> = Vec::new();
-        for path in files {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            match tail_lines(&path, lines) {
+    let lines = match int_param(req, "lines", 100, 1, usize::MAX >> 1) {
+        Ok(n) => n.min(MAX_LINES),
+        Err(r) => return r,
+    };
+    let files = match newest_logs(&cfg.log_dir) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return error(503, &format!("log dir unreadable: {e}")),
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match tail_lines(&path, lines) {
                 Ok(ls) => entries.extend(ls.into_iter().map(|l| {
                     json!({"message": l.chars().take(LOG_LINE_CHARS).collect::<String>(), "source": name})
                 })),
                 Err(e) => entries.push(json!({"message": format!("Error reading {name}: {e}"), "source": "error"})),
             }
-        }
-        let total = entries.len();
-        entries.truncate(lines);
-        ok(json!({"logs": entries, "total": total}))
     }
+    let total = entries.len();
+    entries.truncate(lines);
+    ok(json!({"logs": entries, "total": total}))
 }
