@@ -125,14 +125,6 @@ pub fn evidence_stats(_req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     }))
 }
 
-/// `POST /index/rebuild`（Python `api/routes/system.py:556-600`）。
-///
-/// AppContext 无真实 OverGraph store / encoder → 恒 503（对齐 Python 首检查 `graph_store None`），
-/// 不伪造 `indexed_count`（D1）。
-pub fn index_rebuild(_req: &HttpRequest, _ctx: &AppContext) -> HttpResponse {
-    unavailable("GraphLite store not available")
-}
-
 /// `GET /procedural/patterns?min_confidence=<默认 0.3>`（Python `system.py:597-606`）。
 ///
 /// 非 float → 422；`0.0` 按 Python `min_confidence or config.min_confidence` 视作默认 0.3（P7）；
@@ -192,11 +184,4 @@ pub fn conceptual_concepts(req: &HttpRequest, ctx: &AppContext) -> HttpResponse 
             ok_json(json!({"concepts": items, "total": total}))
         }
     }
-}
-
-/// `POST /conceptual/analyze`（Python `system.py:623-654`）。
-///
-/// 没有概念检测引擎，什么都没分析 → 503，不返回「发现 0 个概念」。
-pub fn conceptual_analyze(_req: &HttpRequest, _ctx: &AppContext) -> HttpResponse {
-    unavailable("Conceptual analysis is not implemented in this server")
 }
