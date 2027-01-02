@@ -358,5 +358,40 @@
     "method": "GET",
     "path": "/api/version",
     "summary": "版本信息（免认证）"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/write",
+    "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/store_episode",
+    "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/retrieve",
+    "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/search",
+    "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "GET",
+    "path": "/memory/health",
+    "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "POST",
+    "path": "/memory/dream",
+    "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "GET",
+    "path": "/.well-known/agent-card.json",
+    "summary": "A2A 网关（挂主端口）"
   }
 ]

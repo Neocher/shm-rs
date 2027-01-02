@@ -297,6 +297,16 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("local_addr failed: {e}"))?;
 
     signal::install();
+    // A2A 路由挂在主端口：密钥启动时读一次；AgentCard 用真实地址与版本。
+    let a2a_key = std::env::var("A2A_API_KEY").ok().filter(|k| !k.is_empty());
+    if a2a_key.is_none() {
+        eprintln!("shm-server a2a: A2A_API_KEY not set, /memory/* relies on main auth only");
+    }
+    shm_http::a2a_gateway::init(shm_http::a2a_gateway::A2aConfig {
+        api_key: a2a_key,
+        url: format!("http://{addr}"),
+        version: shm_http::VERSION.to_string(),
+    });
     // R9-6 P2：worker/队列配置校验日志（env 原值 → 合法域 1..=64 / 越界回退 4；queue 0=auto）。
     if let Some(raw_workers) = env.get("SHM_API__WORKERS") {
         let parsed = shm_server::config::parse_workers(Some(raw_workers.as_str()));

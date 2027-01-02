@@ -24,6 +24,7 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod a2a_gateway;
 pub mod backfill;
 pub mod bm25;
 pub mod dream_candidate;

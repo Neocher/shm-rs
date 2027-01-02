@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 serde_json = "1"
+shm-a2a = { path = "../shm-a2a" }
 shm-engine = { path = "../shm-engine" }
 shm-governance = { path = "../shm-governance" }
 shm-model = { path = "../shm-model" }

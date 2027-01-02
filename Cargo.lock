@@ -621,6 +621,7 @@ name = "shm-http"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "shm-a2a",
  "shm-engine",
  "shm-governance",
  "shm-model",
