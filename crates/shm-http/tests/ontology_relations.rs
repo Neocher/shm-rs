@@ -64,6 +64,7 @@ fn make_ctx(store: Box<dyn StoreBackend>) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

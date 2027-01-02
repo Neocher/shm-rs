@@ -48,6 +48,7 @@ pub mod router;
 pub mod sidecar;
 pub mod store_backend;
 mod supersede;
+pub mod usage;
 pub mod vector_search;
 pub mod version;
 pub mod whitelist;
@@ -1407,6 +1408,8 @@ pub struct AppContext {
     pub evidence: Option<EvidenceStats>,
     /// 段落检索（`None` = 未注入 → `POST /memories/passages` 返 503）。
     pub passages: Option<Box<dyn PassageBackend>>,
+    /// 使用记录（`None` = 不记录）。
+    pub usage: Option<usage::UsageLog>,
 }
 
 impl AppContext {
@@ -1506,5 +1509,6 @@ pub fn test_context(clock: Arc<dyn Clock>) -> AppContext {
         ontology: OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }

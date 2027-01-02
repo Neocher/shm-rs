@@ -48,6 +48,7 @@ fn ctx_with(retrieval: Box<dyn RetrievalBackend>) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

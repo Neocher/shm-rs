@@ -87,6 +87,7 @@ fn make_ctx(writer: Box<dyn WriterBackend>) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

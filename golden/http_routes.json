@@ -345,6 +345,11 @@
     "summary": "返回与问题最相关的记忆段落（Rust 新增）"
   },
   {
+    "method": "POST",
+    "path": "/memories/feedback",
+    "summary": "说明一次检索的结果有没有用（Rust 新增）"
+  },
+  {
     "method": "GET",
     "path": "/api/health",
     "summary": "轻量探活（免认证）"

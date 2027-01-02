@@ -102,9 +102,9 @@ def main() -> int:
         if counts.get(k) != v:
             errors.append(f"manifest.counts.{k}={counts.get(k)} != 实际 {v}")
 
-    # 3. http_routes 计数 gate：71（不符即失败）
-    if len(routes) != 71:
-        errors.append(f"http_routes 计数 {len(routes)} != 71")
+    # 3. http_routes 计数 gate：72（不符即失败）
+    if len(routes) != 72:
+        errors.append(f"http_routes 计数 {len(routes)} != 72")
 
     # 4. 核心端点覆盖（逐条）
     route_keys = {(r.get("method"), r.get("path")) for r in routes}

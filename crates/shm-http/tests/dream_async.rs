@@ -54,6 +54,7 @@ fn make_ctx(clock: Arc<dyn Clock>, dream: DreamShared, store: Box<dyn StoreBacke
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

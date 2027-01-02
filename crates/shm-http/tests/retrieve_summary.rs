@@ -172,6 +172,7 @@ fn ctx_with_clock(
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

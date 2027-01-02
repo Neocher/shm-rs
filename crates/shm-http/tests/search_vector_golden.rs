@@ -69,6 +69,7 @@ fn make_ctx(
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
@@ -201,6 +202,7 @@ fn http_search_vector_matches_golden() {
             ontology: shm_http::OntologyRegistry::default(),
             evidence: None,
             passages: None,
+            usage: None,
         };
         let req = authed(
             "/search/vector",

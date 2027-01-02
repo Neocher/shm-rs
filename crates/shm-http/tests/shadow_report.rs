@@ -202,6 +202,7 @@ fn run_real_shadow() -> ShadowReport {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     };
 
     let mut matched = 0usize;

@@ -299,6 +299,7 @@ fn make_ctx(
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
@@ -2194,6 +2195,73 @@ fn apply_persists_summary_only_when_all_members_exist() {
     assert_eq!(get("/communities/none").status, 404);
 
     drop(ctx);
+    let _ = store.as_ref().clone().close();
+    cleanup(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 自动归档：只动逐字相同的重复，留最新一条；恢复过的不再归档
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn auto_dedupe_archives_only_exact_duplicates() {
+    let _g = db_guard();
+    let (store, dir) = open_dense("auto_dedupe");
+    let s = |v: &str| PropValue::Str(v.to_string());
+    let at = |t: f64| ("created_at", PropValue::Float(t));
+    seed_episode(&store, "old", "same text", &[at(1.0)], None);
+    seed_episode(&store, "mid", "same text", &[at(2.0)], None);
+    seed_episode(&store, "new", "same text", &[at(3.0)], None);
+    for (id, content, extra) in [
+        (
+            "longer",
+            "same text and more",
+            ("created_at", PropValue::Float(4.0)),
+        ),
+        ("other_ns", "same text", ("namespace", s("n"))),
+        ("other_src", "same text", ("source", s("user"))),
+        ("locked", "same text", ("protected", PropValue::Bool(true))),
+        ("amended", "same text", ("amended_by", s("[\"longer\"]"))),
+        ("outdated", "same text", ("superseded_by", s("longer"))),
+    ] {
+        seed_episode(&store, id, content, &[extra], None);
+    }
+    let writer = writer_with(
+        &store,
+        Some(Arc::new(MockEmbed::ok_default(one_hot(9)))),
+        None,
+        None,
+    );
+
+    let mut failing = SpyAudit::new(None);
+    failing.fail = true;
+    assert!(writer.archive_exact_duplicates(Some(&failing)).is_err());
+    assert!(!is_archived(&store, "old"), "审计写不进去时不动库");
+
+    let audit = SpyAudit::new(None);
+    assert_eq!(writer.archive_exact_duplicates(Some(&audit)), Ok(2));
+    assert_archived(&store, "old", "new", "same text");
+    assert_archived(&store, "mid", "new", "same text");
+    for id in [
+        "new",
+        "longer",
+        "other_ns",
+        "other_src",
+        "locked",
+        "amended",
+        "outdated",
+    ] {
+        assert!(!is_archived(&store, id), "{id}");
+    }
+    let appended = audit.calls();
+    assert_eq!(appended, 1);
+
+    writer.restore("old");
+    assert_eq!(writer.archive_exact_duplicates(Some(&audit)), Ok(0));
+    assert!(!is_archived(&store, "old"), "恢复过的不再自动归档");
+    assert_eq!(audit.calls(), appended, "没有重复时不写审计");
+
+    drop(writer);
     let _ = store.as_ref().clone().close();
     cleanup(&dir);
 }

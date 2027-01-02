@@ -48,6 +48,7 @@ fn make_ctx(clock: Arc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

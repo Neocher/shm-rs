@@ -8,7 +8,7 @@
     "mode": "offline-static"
   },
   "counts": {
-    "http_routes": 71,
+    "http_routes": 72,
     "http_contracts": 12,
     "mcp_v1": 4,
     "mcp_v2": 6,

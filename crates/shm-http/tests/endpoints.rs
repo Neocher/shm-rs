@@ -38,6 +38,7 @@ fn make_ctx(clock: Arc<dyn Clock>) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

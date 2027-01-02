@@ -49,6 +49,7 @@ fn call(body: &Value) -> (u16, String) {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     };
     let req = HttpRequest::new("POST", "/query")
         .json(&body.to_string())

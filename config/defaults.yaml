@@ -44,6 +44,7 @@ dream:
   cpu_affinity_low_priority: true  # 低优先级 CPU 亲和性
   memory_limit_mb: 256           # 梦境线程内存限制（MB）
   apply_enabled: false           # 是否允许 candidates/{id}/apply 删除记忆（不可逆）；只归档重复记忆的候选不受限，可用 restore 恢复
+  auto_dedupe: true              # 后台 dream 后自动归档逐字相同的重复记忆（留最新一条，可用 restore 恢复）
   llm_summary: false             # 手动触发的 dream 用 DeepSeek 写分组摘要（会外送记忆内容；需 DEEPSEEK_API_KEY）。检索不用它：实测没有提升
 
 graph:

@@ -65,6 +65,7 @@ fn ctx_with_dream(dream: DreamShared) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
@@ -336,7 +337,13 @@ fn pipeline_runner_runs_eight_steps_and_records_last_report() {
         handle.lock().expect("lock").is_none(),
         "初始 last_report 必须为 None"
     );
+    let after = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&after);
+    runner = runner.with_after_run(Box::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
     runner.run(TriggerMode::Idle, 600.0);
+    assert_eq!(after.load(Ordering::SeqCst), 1, "每轮跑完执行一次收尾");
     assert_eq!(
         loads.load(Ordering::SeqCst),
         1,

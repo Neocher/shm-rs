@@ -420,6 +420,7 @@ pub fn build_context_with_sidecars(
         ontology: shm_http::OntologyRegistry::default(),
         evidence,
         passages: None,
+        usage: None,
     }
 }
 
@@ -437,6 +438,7 @@ pub fn build_context_with_dream(cfg: &HttpConfig, dream: shm_http::DreamShared) 
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

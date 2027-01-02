@@ -694,6 +694,7 @@ fn ctx_with_real_backends(store: &Arc<OverGraphStore>, clock: Arc<FixedClock>) -
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

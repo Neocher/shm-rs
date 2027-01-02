@@ -402,6 +402,7 @@ fn build_ctx(rate_limit: RateLimitConfig, store: Box<dyn StoreBackend>) -> AppCo
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

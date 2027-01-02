@@ -44,6 +44,7 @@ impl DreamRunner for NoopDreamRunner {
 pub struct PipelineDreamRunner {
     source: Box<dyn shm_http::DreamDataSource>,
     last_report: Arc<std::sync::Mutex<Option<shm_http::DreamRun>>>,
+    after_run: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl PipelineDreamRunner {
@@ -52,7 +53,14 @@ impl PipelineDreamRunner {
         Self {
             source,
             last_report: Arc::new(std::sync::Mutex::new(None)),
+            after_run: None,
         }
+    }
+
+    /// 每轮跑完后执行（自动归档重复记忆）。
+    pub fn with_after_run(mut self, after_run: Box<dyn Fn() + Send + Sync>) -> Self {
+        self.after_run = Some(after_run);
+        self
     }
 
     /// 最近一次运行的 `DreamRun`（`Some` = 上次 `Ok`；`None` = 未跑 / 上次 `Err`）。
@@ -66,6 +74,10 @@ impl DreamRunner for PipelineDreamRunner {
         let result = shm_http::run_dream_pipeline_default(now, self.source.as_ref());
         let mut slot = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
         *slot = result.ok();
+        drop(slot);
+        if let Some(after_run) = &self.after_run {
+            after_run();
+        }
     }
 }
 
@@ -196,6 +208,15 @@ pub fn dream_apply_enabled_from(config: &crate::config::Config) -> bool {
         .get("dream", "apply_enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+/// `dream.auto_dedupe`：后台 dream 后是否自动归档内容逐字相同的重复记忆（缺省/非 bool → `true`；
+/// 可用 restore 恢复；env `SHM_DREAM__AUTO_DEDUPE`）。
+pub fn dream_auto_dedupe_from(config: &crate::config::Config) -> bool {
+    config
+        .get("dream", "auto_dedupe")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
 }
 
 /// `dream.llm_summary`：手动触发的 dream 是否用 LLM 写分组摘要（缺省/非 bool → `false`；

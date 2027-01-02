@@ -81,6 +81,7 @@ fn ctx_with(store: Box<dyn StoreBackend>, evidence: Option<EvidenceStats>) -> Ap
         ontology: OntologyRegistry::default(),
         evidence,
         passages: None,
+        usage: None,
     }
 }
 

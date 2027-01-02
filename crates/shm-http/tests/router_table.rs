@@ -1,4 +1,4 @@
-//! TASK-20261228-12 — 71 路由表 + 中间件顺序敏感断言（design §5 断言 #1–#5、#7–#13）。
+//! TASK-20261228-12 — 72 路由表 + 中间件顺序敏感断言（design §5 断言 #1–#5、#7–#13）。
 //!
 //! hermetic：直接打 `shm_http::handle` / `router::match_route`，不 bind 端口、不读 `$HOME`。
 
@@ -34,6 +34,7 @@ fn make_ctx(clock: Arc<dyn Clock>, rl: RateLimitConfig) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn ctx_with_known(clock: Arc<dyn Clock>, known: &[&str]) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
@@ -86,6 +88,7 @@ fn ctx_with_audit(clock: Arc<dyn Clock>) -> AppContext {
         ontology: shm_http::OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
@@ -393,7 +396,7 @@ impl HttpResponseExt for shm_http::HttpResponse {
     }
 }
 
-// ------------------------------------------------------------------ #10 ROUTES == golden（71 条集合相等）
+// ------------------------------------------------------------------ #10 ROUTES == golden（72 条集合相等）
 
 #[test]
 fn routes_table_equals_golden_exactly() {
@@ -413,11 +416,11 @@ fn routes_table_equals_golden_exactly() {
             )
         })
         .collect();
-    assert_eq!(golden_list.len(), 71, "golden must list 71 routes");
-    assert_eq!(golden_set.len(), 71, "golden routes must be unique");
+    assert_eq!(golden_list.len(), 72, "golden must list 72 routes");
+    assert_eq!(golden_set.len(), 72, "golden routes must be unique");
 
-    // ROUTES 恰 71 条、无重复，且集合与 golden 完全相等（无多无漏 + method/path 逐条一致）
-    assert_eq!(ROUTES.len(), 71, "ROUTES.len() must be 71");
+    // ROUTES 恰 72 条、无重复，且集合与 golden 完全相等（无多无漏 + method/path 逐条一致）
+    assert_eq!(ROUTES.len(), 72, "ROUTES.len() must be 72");
     let ours: BTreeSet<(String, String)> = ROUTES
         .iter()
         .map(|r| (r.method.to_string(), r.template.to_string()))
@@ -454,7 +457,7 @@ fn routes_table_equals_golden_exactly() {
         }
     }
 
-    // 71 条全部 Implemented（R7-25 起无占位）
+    // 72 条全部 Implemented（R7-25 起无占位）
     let implemented: BTreeSet<(String, String)> = ROUTES
         .iter()
         .filter(|r| matches!(r.target, RouteTarget::Implemented(_)))
@@ -472,6 +475,7 @@ fn routes_table_equals_golden_exactly() {
         ("POST", "/memories/amend"),
         ("GET", "/memories/history/{node_id}"),
         ("POST", "/memories/passages"),
+        ("POST", "/memories/feedback"),
         ("POST", "/query"),
         ("POST", "/memories/dream/trigger"),
         ("POST", "/dream/reset"),
@@ -540,11 +544,11 @@ fn routes_table_equals_golden_exactly() {
     .map(|(m, p)| (m.to_string(), p.to_string()))
     .collect();
     assert_eq!(implemented, expected_implemented, "implemented set drift");
-    assert_eq!(implemented.len(), 71);
+    assert_eq!(implemented.len(), 72);
     assert_eq!(
         ROUTES.len() - implemented.len(),
         0,
-        "R7-25 起无 Placeholder（71 条全部 Implemented）"
+        "R7-25 起无 Placeholder（72 条全部 Implemented）"
     );
 }
 
@@ -552,12 +556,12 @@ fn routes_table_equals_golden_exactly() {
 
 #[test]
 fn all_routes_are_implemented_no_placeholder_variant() {
-    assert_eq!(ROUTES.len(), 71);
+    assert_eq!(ROUTES.len(), 72);
     assert!(
         ROUTES
             .iter()
             .all(|r| matches!(r.target, RouteTarget::Implemented(_))),
-        "R7-25 起无 Placeholder：71 条必须全部 Implemented"
+        "R7-25 起无 Placeholder：72 条必须全部 Implemented"
     );
 
     // 原 4 条占位样本现在都可直达 handler（默认 store → 503，非 501/404）
@@ -581,7 +585,7 @@ fn all_routes_are_implemented_no_placeholder_variant() {
     }
 }
 
-// ------------------------------------------------------------------ R7 回归闸：71 条路由逐条可达（无 404/501 漏网）
+// ------------------------------------------------------------------ R7 回归闸：72 条路由逐条可达（无 404/501 漏网）
 
 #[test]
 fn r7_routes_are_dispatched_not_placeholder() {
@@ -606,7 +610,7 @@ fn r7_routes_are_dispatched_not_placeholder() {
         discarded: false,
     });
 
-    // 71 条契约路由 × 各一条合法请求：均不得返回 501（占位，R7-25 已无）或 404（未命中）
+    // 72 条契约路由 × 各一条合法请求：均不得返回 501（占位，R7-25 已无）或 404（未命中）
     let cases: Vec<(&str, &str, &str)> = vec![
         // ── 核心读/写路由（R1–R5）
         ("GET", "/health", ""),
@@ -632,6 +636,11 @@ fn r7_routes_are_dispatched_not_placeholder() {
         ),
         ("GET", "/memories/history/known-1", ""),
         ("POST", "/memories/passages", r#"{"query":"q"}"#),
+        (
+            "POST",
+            "/memories/feedback",
+            r#"{"retrieval_id":"r:1","useful":[]}"#,
+        ),
         ("POST", "/episodes/ep-1/restore", ""),
         ("POST", "/memories/retrieve", r#"{"query":"q"}"#),
         ("POST", "/search/vector", r#"{"query":"q","limit":5}"#),
@@ -702,10 +711,10 @@ fn r7_routes_are_dispatched_not_placeholder() {
         ("GET", "/procedural/patterns", ""),
         ("GET", "/conceptual/concepts", ""),
         ("POST", "/conceptual/analyze", ""),
-        // R7-25: 4 条 visual/episodes 读路由（本清单已在上方覆盖，此处补 4 条确保 71 全覆盖）
-        // 注：与上方 "核心读/写路由" 中的 visual/episodes 条目重复计数，故下方断言按 71 校验。
+        // R7-25: 4 条 visual/episodes 读路由（本清单已在上方覆盖，此处补 4 条确保 72 全覆盖）
+        // 注：与上方 "核心读/写路由" 中的 visual/episodes 条目重复计数，故下方断言按 72 校验。
     ];
-    assert_eq!(cases.len(), 71, "71 条契约路由逐条一请求");
+    assert_eq!(cases.len(), 72, "72 条契约路由逐条一请求");
     for (method, path, body) in cases {
         let mut req = HttpRequest::new(method, path).header("Authorization", "Bearer secret");
         if !body.is_empty() {

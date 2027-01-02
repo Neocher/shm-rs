@@ -212,6 +212,25 @@ fn run() -> Result<(), String> {
         pending: Arc::clone(&vector_pending),
         on_write: Some(Arc::clone(&on_write)),
     };
+    // 后台归档重复记忆用的写入端：与主写入端共用写门和审计，不写新记忆。
+    let dedupe = scheduler::dream_auto_dedupe_from(&config).then(|| {
+        let writer = OverGraphWriterBackend::with_options(
+            store.clone(),
+            WriterOptions {
+                on_write: Some(Arc::clone(&on_write)),
+                write_gate: Some(Arc::clone(&write_gate)),
+                ..WriterOptions::default()
+            },
+        );
+        let audit = Arc::clone(&audit);
+        Box::new(
+            move || match writer.archive_exact_duplicates(Some(audit.as_ref())) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("dream: archived {n} exact duplicate memories"),
+                Err(e) => eprintln!("dream: archiving duplicates failed: {e}"),
+            },
+        ) as Box<dyn Fn() + Send + Sync>
+    });
     let writer = OverGraphWriterBackend::with_options(
         store,
         WriterOptions {
@@ -348,14 +367,18 @@ fn run() -> Result<(), String> {
     let backfill_handle = spawn_backfill(backfill_job, backfill::INTERVAL, backfill::MAX_INTERVAL);
     let passages_handle = spawn_passages(passage_job, backfill::INTERVAL, backfill::MAX_INTERVAL);
     let _ = passages_thread.set(passages_handle.thread().clone());
+    let runner = PipelineDreamRunner::new(Box::new(OverGraphDreamDataSource::new(
+        scheduler_dream_store,
+    )));
     let scheduler_handle = spawn_scheduler(
         shared.clone(),
         dream_cfg,
         SCHEDULER_TICK,
         now_fn,
-        Box::new(PipelineDreamRunner::new(Box::new(
-            OverGraphDreamDataSource::new(scheduler_dream_store),
-        ))),
+        Box::new(match dedupe {
+            Some(f) => runner.with_after_run(f),
+            None => runner,
+        }),
     );
 
     let env = process_env_with_dev_mode();
@@ -378,6 +401,9 @@ fn run() -> Result<(), String> {
         evidence,
     );
     ctx.passages = Some(Box::new(passage_search));
+    ctx.usage = Some(shm_http::usage::UsageLog::new(
+        data_dir.join("usage_log.jsonl"),
+    ));
     // accept 循环结束（serve 返回）后按固定顺序收尾（R9-4 硬要求 2）：
     // ① dream 调度线程 stop_and_join（它持 store.clone()，idle dream 可能在跑）
     // ② join 显式 dream 后台 jobs（有界；SIGTERM 时若 dream 在跑，退出最多延后 ~22s，

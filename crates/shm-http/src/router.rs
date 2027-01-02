@@ -446,6 +446,12 @@ pub const ROUTES: &[Route] = &[
         target: RouteTarget::Implemented(handlers::passages),
     },
     Route {
+        method: "POST",
+        template: "/memories/feedback",
+        params: &[],
+        target: RouteTarget::Implemented(handlers::feedback),
+    },
+    Route {
         method: "GET",
         template: "/api/health",
         params: &[],

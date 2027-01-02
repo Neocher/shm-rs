@@ -98,6 +98,7 @@ fn make_ctx(writer: Box<dyn WriterBackend>, retrieval: Box<dyn RetrievalBackend>
         ontology: OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 

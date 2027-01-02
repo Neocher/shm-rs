@@ -51,6 +51,8 @@ const APPLY_REASON_PRUNE: &str = "dream_apply: prune";
 const APPLY_REASON_MERGE: &str = "dream_apply: merge";
 /// 归档的重复记忆指向保留下来的那条；`POST /episodes/{id}/restore` 时清掉。
 const MERGED_INTO: &str = "merged_into";
+/// 归档后又被恢复的记忆：不再自动归档。
+const KEEP_DUPLICATE: &str = "keep_duplicate";
 /// 审计 `reason`：前一个块已记账、但因存储出错而没有执行的 op。
 const APPLY_REASON_NOT_EXECUTED: &str = "dream_apply: not executed (store error)";
 
@@ -648,6 +650,79 @@ impl OverGraphWriterBackend {
         }
         let s = Self::episode_content(source);
         !s.trim().is_empty() && shm_engine::contains_whole(&Self::episode_content(target), &s)
+    }
+
+    /// 归档内容逐字相同的重复记忆，只留最新的一条，返回归档条数。
+    ///
+    /// 比 dream 候选里的合并更严：来源也须相同，只是被包含的不动；恢复过的不再归档。
+    /// 可用 `restore` 恢复。没有重复时不写审计、不改库。
+    pub fn archive_exact_duplicates(
+        &self,
+        audit: Option<&dyn AuditBackend>,
+    ) -> Result<usize, String> {
+        use crate::sidecar::dream_source::{prop_truthy, scope_key};
+        let mut groups: HashMap<(String, String, String), Vec<(String, Props)>> = HashMap::new();
+        let mut after = None;
+        loop {
+            let (rows, next) = self
+                .store
+                .get_nodes_by_label_page(NodeLabel::EpisodeNode, 1_000, after)
+                .map_err(|e| e.to_string())?;
+            for (id, props) in rows {
+                let content = Self::episode_content(&props);
+                if content.trim().is_empty()
+                    || prop_truthy(&props, "archived")
+                    || supersede::superseded_by(&props).is_some()
+                    || Self::is_protected_or_quarantined(&props)
+                {
+                    continue;
+                }
+                let source = match props.get("source") {
+                    Some(PropValue::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let key = (scope_key(&props), source, content);
+                groups.entry(key).or_default().push((id, props));
+            }
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        let created_at = |p: &Props| match p.get("created_at") {
+            Some(PropValue::Float(t)) => *t,
+            Some(PropValue::Int(t)) => *t as f64,
+            _ => 0.0,
+        };
+        let mut merge = Vec::new();
+        for mut group in groups.into_values().filter(|g| g.len() > 1) {
+            group.sort_by(|(a, ap), (b, bp)| {
+                created_at(bp).total_cmp(&created_at(ap)).then(b.cmp(a))
+            });
+            let (keep, keep_props) = &group[0];
+            for (id, props) in &group[1..] {
+                if !prop_truthy(props, KEEP_DUPLICATE) && Self::is_duplicate_of(keep_props, props) {
+                    merge.push((id.clone(), keep.clone()));
+                }
+            }
+        }
+        if merge.is_empty() {
+            return Ok(0);
+        }
+        merge.sort();
+        let count = merge.len();
+        let ops = DreamApplyOps {
+            merge,
+            ..DreamApplyOps::default()
+        };
+        // 计划在写门内重新核对每一对，扫描之后变了的会被跳过。
+        match self.apply_dream(&ops, false, audit) {
+            DreamApplyOutcome::Applied => {
+                self.notify_write();
+                Ok(count)
+            }
+            other => Err(format!("{other:?}")),
+        }
     }
 
     /// 只改给定属性，内容和向量不动。
@@ -1368,7 +1443,9 @@ impl WriterBackend for OverGraphWriterBackend {
             };
         };
         props.insert("archived".to_string(), PropValue::Str("false".to_string()));
-        props.remove(MERGED_INTO);
+        if props.remove(MERGED_INTO).is_some() {
+            props.insert(KEEP_DUPLICATE.to_string(), PropValue::Bool(true));
+        }
         {
             let _guard = self.lock_write();
             if let Err(e) = self.upsert_episode_node(episode_id.to_string(), props, Some(dense)) {

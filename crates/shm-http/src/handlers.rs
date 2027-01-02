@@ -536,6 +536,10 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         session_ts,
         include_audit,
     };
+    let caller = match parse_caller(&body) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     // 尚未实现的参数不影响检索结果：照常返回，但明确告诉调用方它们没有生效。
     let mut ignored = Vec::new();
     if session_ts.is_some() {
@@ -551,10 +555,21 @@ pub fn retrieve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     };
     let result = ctx.retrieval.retrieve(&rreq);
     let results = serialize_retrieve_items(&result, ctx.store.as_ref(), ctx.now() as f64);
+    let hits = result.results.iter().map(|r| (r.node_id.as_str(), r.score));
+    let retrieval_id = record_usage(
+        ctx,
+        caller,
+        "retrieve",
+        query,
+        rreq.namespace.as_deref(),
+        hits.collect(),
+        result.degraded,
+    )
+    .map_or(String::new(), |id| format!(",\"retrieval_id\":\"{id}\""));
     HttpResponse::json(
         200,
         format!(
-            "{{\"results\":{},\"degraded\":{},\"strategy\":\"{}\",\"query\":\"{}\"{}}}",
+            "{{\"results\":{},\"degraded\":{},\"strategy\":\"{}\",\"query\":\"{}\"{}{retrieval_id}}}",
             results,
             result.degraded,
             json_escape(&result.strategy),
@@ -592,6 +607,10 @@ pub fn passages(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return unprocessable("namespace must be a string"),
     };
+    let caller = match parse_caller(&body) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let Some(backend) = ctx.passages.as_ref() else {
         return unavailable("Passage search not available");
     };
@@ -599,10 +618,23 @@ pub fn passages(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
         &crate::PassageRequest {
             query: query.to_string(),
             max_chars,
-            namespace,
+            namespace: namespace.clone(),
             include_shared,
         },
         ctx.retrieval.as_ref(),
+    );
+    let hits = result
+        .passages
+        .iter()
+        .map(|p| (p.node_id.as_str(), p.score));
+    let retrieval_id = record_usage(
+        ctx,
+        caller,
+        "passages",
+        query,
+        namespace.as_deref(),
+        hits.collect(),
+        result.degraded,
     );
     let passages: Vec<Value> = result
         .passages
@@ -621,11 +653,95 @@ pub fn passages(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
             item
         })
         .collect();
-    HttpResponse::json(
-        200,
-        serde_json::json!({ "passages": passages, "degraded": result.degraded, "query": query })
-            .to_string(),
-    )
+    let mut out =
+        serde_json::json!({ "passages": passages, "degraded": result.degraded, "query": query });
+    if let Some(id) = retrieval_id {
+        out["retrieval_id"] = Value::from(id);
+    }
+    HttpResponse::json(200, out.to_string())
+}
+
+/// `caller`：谁在检索；不带（或 null）就不记使用记录。
+fn parse_caller(body: &Value) -> Result<Option<&str>, HttpResponse> {
+    match body.get("caller") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if (1..=64).contains(&s.len()) => Ok(Some(s)),
+        Some(_) => Err(unprocessable("caller must be a string of 1 to 64 bytes")),
+    }
+}
+
+/// 带 `caller` 的检索记一条使用记录，返回反馈时引用的 id；没记成 → `None`。
+fn record_usage(
+    ctx: &crate::AppContext,
+    caller: Option<&str>,
+    kind: &str,
+    query: &str,
+    namespace: Option<&str>,
+    hits: Vec<(&str, f64)>,
+    degraded: bool,
+) -> Option<String> {
+    ctx.usage.as_ref()?.retrieval(&crate::usage::Retrieval {
+        kind,
+        caller: caller?,
+        query,
+        namespace,
+        hits,
+        degraded,
+    })
+}
+
+/// POST /memories/feedback
+///
+/// 说明一次检索（`retrieval_id`）的结果有没有用，至少带一项：`useful`（有用的 node_id，空数组 =
+/// 都没用）、`missing`（想找但没找到什么）、`overlap`（node_id → 0..1，回答与该记忆的文字重合
+/// 度，由客户端自动算，只作参考）。只记录，不改记忆和排序。
+pub fn feedback(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let body = match parse_json(req) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(id) = body
+        .get("retrieval_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| (1..=64).contains(&s.len()))
+    else {
+        return unprocessable("retrieval_id field required");
+    };
+    let given = |key: &str| body.get(key).filter(|v| !v.is_null());
+    let mut fields = serde_json::Map::new();
+    if given("useful").is_some() {
+        let bad = "useful must be a node_id or an array of at most 100 node_ids";
+        match parse_ids(&body, "useful", bad) {
+            Ok(ids) => fields.insert("useful".to_string(), ids.into()),
+            Err(msg) => return unprocessable(msg),
+        };
+    }
+    if let Some(v) = given("missing") {
+        if v.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return unprocessable("missing must be a non-empty string");
+        }
+        fields.insert("missing".to_string(), v.clone());
+    }
+    if let Some(v) = given("overlap") {
+        let ok = v.as_object().is_some_and(|m| {
+            m.len() <= BATCH_MAX
+                && m.values()
+                    .all(|x| x.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)))
+        });
+        if !ok {
+            return unprocessable("overlap must map at most 100 node_ids to numbers in 0..=1");
+        }
+        fields.insert("overlap".to_string(), v.clone());
+    }
+    if fields.is_empty() {
+        return unprocessable("one of useful, missing, overlap is required");
+    }
+    match &ctx.usage {
+        Some(log) if log.feedback(id, fields) => {
+            HttpResponse::json(200, "{\"status\":\"ok\"}".to_string())
+        }
+        _ => unavailable("Usage log not available"),
+    }
 }
 
 /// POST /search/vector

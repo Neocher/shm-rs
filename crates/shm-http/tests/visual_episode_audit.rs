@@ -89,6 +89,7 @@ fn ctx_with(store: Box<dyn StoreBackend>) -> AppContext {
         ontology: OntologyRegistry::default(),
         evidence: None,
         passages: None,
+        usage: None,
     }
 }
 
