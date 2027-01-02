@@ -2920,10 +2920,31 @@ pub fn ontology_export(req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespon
 }
 
 /// 校验 `other_ontology` 的结构（复刻 Python `_ontology_from_dict` 的 KeyError/TypeError/ValueError）。
+const MAX_MATCH_TYPES: usize = 1000;
+const MAX_MATCH_NAME_CHARS: usize = 200;
+
 fn other_ontology_registry(other: &Value) -> Result<crate::ontology::OntologyRegistry, String> {
     let obj = other
         .as_object()
         .ok_or_else(|| "other_ontology must be an object".to_string())?;
+    // 匹配是两两比较名称，限制规模，免得一个请求长时间占住 worker。
+    for key in ["entity_types", "edge_types"] {
+        let Some(items) = obj.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if items.len() > MAX_MATCH_TYPES {
+            return Err(format!("{key} must have at most {MAX_MATCH_TYPES} items"));
+        }
+        if items.iter().any(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.chars().count() > MAX_MATCH_NAME_CHARS)
+        }) {
+            return Err(format!(
+                "{key} names must be at most {MAX_MATCH_NAME_CHARS} characters"
+            ));
+        }
+    }
     let reg = crate::ontology::OntologyRegistry::default();
     if let Some(et) = obj.get("entity_types") {
         let arr = et

@@ -341,6 +341,26 @@ fn ontology_export_format_validation_then_turtle() {
     }
 }
 
+#[test]
+fn ontology_match_limits_input_size() {
+    let ctx = ctx();
+    let many: Vec<_> = (0..1001)
+        .map(|i| json!({"name": format!("T{i}")}))
+        .collect();
+    for other in [
+        json!({"entity_types": many}),
+        json!({"entity_types": [{"name": "x".repeat(201)}]}),
+    ] {
+        let resp = post(
+            &ctx,
+            "/ontology/match",
+            &json!({"other_ontology": other}).to_string(),
+        );
+        assert_eq!(resp.status, 400);
+        assert!(resp.body.contains("at most"), "{}", resp.body);
+    }
+}
+
 // ---------------------------------------------------------------- #25 POST /ontology/match
 
 #[test]

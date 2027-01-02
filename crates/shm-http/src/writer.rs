@@ -1557,7 +1557,8 @@ impl WriterBackend for OverGraphWriterBackend {
         now: f64,
     ) -> crate::ontology_tools::evolve::EvolveOutcome {
         use crate::ontology_tools::evolve::EvolveOutcome;
-        let _guard = self.lock_write();
+        // 试跑不改库，不占写门。
+        let _guard = (!req.dry_run).then(|| self.lock_write());
         let outcome = crate::ontology_tools::evolve_store::run(&self.store, req, audit, now);
         if !req.dry_run && matches!(outcome, EvolveOutcome::Done(_)) {
             self.notify_write();

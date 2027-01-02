@@ -202,7 +202,7 @@ fn write_plan(store: &OverGraphStore, plan: &EvolvePlan) -> Result<(), StoreErro
     Ok(())
 }
 
-/// 调用方须已持写门。`dry_run` 只返回统计，不写审计也不改库。
+/// 真写时调用方须已持写门。`dry_run` 只返回统计，不写审计也不改库。
 pub fn run(
     store: &OverGraphStore,
     req: &EvolveRequest,
