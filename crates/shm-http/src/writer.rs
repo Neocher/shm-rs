@@ -1550,6 +1550,21 @@ impl WriterBackend for OverGraphWriterBackend {
         self.apply_dream_locked(ops, total, audit)
     }
 
+    fn evolve(
+        &self,
+        req: &crate::ontology_tools::evolve::EvolveRequest,
+        audit: Option<&dyn AuditBackend>,
+        now: f64,
+    ) -> crate::ontology_tools::evolve::EvolveOutcome {
+        use crate::ontology_tools::evolve::EvolveOutcome;
+        let _guard = self.lock_write();
+        let outcome = crate::ontology_tools::evolve_store::run(&self.store, req, audit, now);
+        if !req.dry_run && matches!(outcome, EvolveOutcome::Done(_)) {
+            self.notify_write();
+        }
+        outcome
+    }
+
     /// batch 末尾 flush（R9-1 P3）：`flush_after_batch=true` 时恰好一次；`false` 时零次。
     fn flush_after_batch(&self) {
         if self.flush_after_batch {

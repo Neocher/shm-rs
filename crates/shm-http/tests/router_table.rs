@@ -739,6 +739,12 @@ fn r7_routes_are_dispatched_not_placeholder() {
                 Some("text/plain; charset=utf-8"),
                 "{method} {path}"
             );
+        } else if path == "/ontology/export" {
+            assert_eq!(
+                content_type,
+                Some("text/turtle; charset=utf-8"),
+                "{method} {path}"
+            );
         } else {
             assert_eq!(content_type, Some("application/json"), "{method} {path}");
         }

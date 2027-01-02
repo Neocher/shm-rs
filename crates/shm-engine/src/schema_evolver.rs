@@ -79,7 +79,7 @@ pub struct Candidate {
     pub votes: BTreeMap<String, u32>,
     pub evidence: Vec<String>,
     pub conf: f64,
-    seen: Vec<String>,
+    pub seen: Vec<String>,
 }
 
 /// 属性侧单属性块（candidates 按 vkey 索引 + solidified）。

@@ -318,7 +318,7 @@ fn conflicts_reconcile_log_validates_then_503_without_reconciler() {
 // ---------------------------------------------------------------- #24 GET /ontology/export
 
 #[test]
-fn ontology_export_format_validation_then_503() {
+fn ontology_export_format_validation_then_turtle() {
     let ctx = ctx();
     let resp = call(
         &ctx,
@@ -326,37 +326,34 @@ fn ontology_export_format_validation_then_503() {
     );
     assert_only_detail(&resp, 400, "Unsupported format 'owl', only turtle");
 
-    let resp = call(
-        &ctx,
+    for req in [
         HttpRequest::new("GET", "/ontology/export").with_query("format", "turtle"),
-    );
-    assert_only_detail(&resp, 503, "OWL export not implemented");
-    let resp = call(
-        &ctx,
         HttpRequest::new("GET", "/ontology/export").with_query("format", "TTL"),
-    );
-    assert_only_detail(&resp, 503, "OWL export not implemented");
-    // 缺省 format=turtle → 503
-    let resp = get(&ctx, "/ontology/export");
-    assert_only_detail(&resp, 503, "OWL export not implemented");
+        HttpRequest::new("GET", "/ontology/export"),
+    ] {
+        let resp = call(&ctx, req);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("text/turtle; charset=utf-8")
+        );
+        assert!(resp.body.contains("shm: a owl:Ontology ;"));
+    }
 }
 
 // ---------------------------------------------------------------- #25 POST /ontology/match
 
 #[test]
-fn ontology_match_validation_then_503() {
+fn ontology_match_validation_then_report() {
     let ctx = ctx();
-    // other_ontology 缺失 → 422
     let resp = post(&ctx, "/ontology/match", &json!({}).to_string());
     assert_only_detail(&resp, 422, "");
-    // other_ontology 非对象 → 422
     let resp = post(
         &ctx,
         "/ontology/match",
         &json!({"other_ontology": "x"}).to_string(),
     );
     assert_only_detail(&resp, 422, "");
-    // max_types 越界 → 422
     for mt in [0, 1001, -5] {
         let resp = post(
             &ctx,
@@ -365,7 +362,6 @@ fn ontology_match_validation_then_503() {
         );
         assert_only_detail(&resp, 422, "");
     }
-    // max_types 非整数 → 422
     let resp = post(
         &ctx,
         "/ontology/match",
@@ -373,58 +369,51 @@ fn ontology_match_validation_then_503() {
     );
     assert_only_detail(&resp, 422, "");
 
-    // 坏 other_ontology（实体类型缺 name）→ 400 "Invalid other_ontology: ..."
     let bad = json!({"other_ontology": {"entity_types": [{"description": "no name"}]}});
     let resp = post(&ctx, "/ontology/match", &bad.to_string());
     assert_only_detail(&resp, 400, "Invalid other_ontology: ");
-
-    // 坏 other_ontology（边的类型未注册 → register_edge_type ValueError）→ 400
     let bad = json!({
         "other_ontology": {"edge_types": [{"name": "E", "source_types": ["GhostType"]}]}
     });
     let resp = post(&ctx, "/ontology/match", &bad.to_string());
     assert_only_detail(&resp, 400, "Invalid other_ontology: ");
 
-    // 合法 → 503 "Ontology matcher not implemented"
     let resp = post(
         &ctx,
         "/ontology/match",
-        &json!({"other_ontology": {"entity_types": [{"name": "T"}], "edge_types": []}}).to_string(),
+        &json!({"other_ontology": {"entity_types": [{"name": "Persons"}]}, "max_types": 10})
+            .to_string(),
     );
-    assert_only_detail(&resp, 503, "Ontology matcher not implemented");
-    let resp = post(
-        &ctx,
-        "/ontology/match",
-        &json!({"other_ontology": {}, "max_types": 10}).to_string(),
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let v = json_body(&resp);
+    assert_eq!(v["max_types"], 10);
+    assert!(
+        v["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["source"] == "Person"
+                && m["target"] == "Persons"
+                && m["method"] == "lexical")
     );
-    assert_only_detail(&resp, 503, "Ontology matcher not implemented");
 }
 
 // ---------------------------------------------------------------- #26 POST /ontology/relations/extract
 
 #[test]
-fn ontology_relations_extract_validation_then_503() {
+fn ontology_relations_extract_validation_then_triples() {
     let ctx = ctx();
-    let resp = post(
-        &ctx,
-        "/ontology/relations/extract",
-        &json!({"text": ""}).to_string(),
-    );
-    assert_only_detail(&resp, 422, "");
-    let resp = post(&ctx, "/ontology/relations/extract", &json!({}).to_string());
-    assert_only_detail(&resp, 422, "");
-    let resp = post(
-        &ctx,
-        "/ontology/relations/extract",
-        &json!({"text": 5}).to_string(),
-    );
-    assert_only_detail(&resp, 422, "");
+    for body in [json!({"text": ""}), json!({}), json!({"text": 5})] {
+        let resp = post(&ctx, "/ontology/relations/extract", &body.to_string());
+        assert_only_detail(&resp, 422, "");
+    }
     let resp = post(
         &ctx,
         "/ontology/relations/extract",
         &json!({"text": "hello"}).to_string(),
     );
-    assert_only_detail(&resp, 503, "Relation extractor not implemented");
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(json_body(&resp), json!({"count": 0, "triples": []}));
 }
 
 // ---------------------------------------------------------------- #27 POST /ontology/evolve
@@ -555,7 +544,6 @@ fn every_error_body_has_only_detail_key() {
             HttpRequest::new("GET", "/ontology/export").with_query("format", "owl"),
             400,
         ),
-        (HttpRequest::new("GET", "/ontology/export"), 503),
         (
             HttpRequest::new("POST", "/ontology/match").json(r#"{"other_ontology":"x"}"#),
             422,
@@ -566,16 +554,8 @@ fn every_error_body_has_only_detail_key() {
             400,
         ),
         (
-            HttpRequest::new("POST", "/ontology/match").json(r#"{"other_ontology":{}}"#),
-            503,
-        ),
-        (
             HttpRequest::new("POST", "/ontology/relations/extract").json(r#"{"text":""}"#),
             422,
-        ),
-        (
-            HttpRequest::new("POST", "/ontology/relations/extract").json(r#"{"text":"hi"}"#),
-            503,
         ),
         (HttpRequest::new("POST", "/ontology/evolve").json("{}"), 503),
         (
@@ -634,7 +614,7 @@ fn query_params_are_read_from_request_query() {
         &ctx,
         HttpRequest::new("GET", "/ontology/export").with_query("format", "ttl"),
     );
-    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(resp.status, 200, "{}", resp.body);
     // include_resolved=false 合法
     let resp = call(
         &ctx,

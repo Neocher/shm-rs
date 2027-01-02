@@ -2818,28 +2818,102 @@ pub fn ontology_stats(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpRespon
     )
 }
 
+/// 扫描用的记忆正文上限（对齐 Python `LIMIT 2000`）。
+const DISCOVER_SCAN_LIMIT: usize = 2000;
+
+/// 读现行记忆正文；读库失败 → 503（Python 吞异常返回空扫描，这里如实报错）。
+fn discover_contents(ctx: &crate::AppContext) -> Result<Vec<String>, HttpResponse> {
+    ctx.store
+        .episode_contents(DISCOVER_SCAN_LIMIT)
+        .ok_or_else(|| unavailable("Entity discovery not supported by backend"))
+}
+
 /// POST /ontology/discover（B1）
-pub fn ontology_discover(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    unavailable("Entity discovery not supported by backend")
+pub fn ontology_discover(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let contents = match discover_contents(ctx) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let started = std::time::Instant::now();
+    let result = crate::ontology_tools::discovery::scan(&contents, &ctx.ontology, 2, 50);
+    let ms = (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    let entities: Vec<_> = result
+        .candidates
+        .iter()
+        .take(20)
+        .map(|e| {
+            serde_json::json!({
+                "name": e.canonical_name,
+                "type": e.inferred_type,
+                "occurrences": e.occurrences,
+                "confidence": (e.confidence * 100.0).round() / 100.0,
+                "aliases": e.aliases.iter().take(5).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let types: Vec<_> = result
+        .proposed_types
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "entity_count": t.entity_count,
+                "sample_entities": t.sample_entities.iter().take(5).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        serde_json::json!({
+            "status": "ok",
+            "total_nodes_scanned": result.total_nodes_scanned,
+            "candidate_count": result.candidates.len(),
+            "proposed_types": types,
+            "scan_time_ms": ms,
+            "entities": entities,
+        })
+        .to_string(),
+    )
 }
 
-/// POST /ontology/discover/apply（B2）
-pub fn ontology_discover_apply(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    unavailable("Entity discovery not supported by backend")
+/// POST /ontology/discover/apply（B2）：提案类型注册进进程内注册表（重启后丢失，同 Python）。
+pub fn ontology_discover_apply(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    let contents = match discover_contents(ctx) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let result = crate::ontology_tools::discovery::scan(&contents, &ctx.ontology, 2, 50);
+    let (registered, skipped) =
+        crate::ontology_tools::discovery::apply_to_registry(&result, &ctx.ontology);
+    HttpResponse::json(
+        200,
+        serde_json::json!({
+            "status": "ok",
+            "types_registered": registered,
+            "skipped_existing": skipped,
+            "total_candidates": result.candidates.len(),
+        })
+        .to_string(),
+    )
 }
 
-/// GET /ontology/export（B3）：`format ∉ {turtle,ttl}` → 400，否则 503。
-pub fn ontology_export(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+/// GET /ontology/export（B3）：`format ∉ {turtle,ttl}` → 400，否则 Turtle 文本。
+pub fn ontology_export(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let format = req.query_param("format").unwrap_or("turtle");
     let lower = format.to_ascii_lowercase();
     if lower != "turtle" && lower != "ttl" {
         return bad_request(&format!("Unsupported format '{format}', only turtle"));
     }
-    unavailable("OWL export not implemented")
+    HttpResponse::text(
+        200,
+        crate::ontology_tools::owl::export_turtle(&ctx.ontology),
+        "text/turtle; charset=utf-8",
+    )
 }
 
 /// 校验 `other_ontology` 的结构（复刻 Python `_ontology_from_dict` 的 KeyError/TypeError/ValueError）。
-fn validate_other_ontology(other: &Value) -> Result<(), String> {
+fn other_ontology_registry(other: &Value) -> Result<crate::ontology::OntologyRegistry, String> {
     let obj = other
         .as_object()
         .ok_or_else(|| "other_ontology must be an object".to_string())?;
@@ -2958,11 +3032,11 @@ fn validate_other_ontology(other: &Value) -> Result<(), String> {
             })?;
         }
     }
-    Ok(())
+    Ok(reg)
 }
 
 /// POST /ontology/match（B4）：`other_ontology` 坏 → 400；`max_types ∉ 1..=1000` → 422；其余 503。
-pub fn ontology_match(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+pub fn ontology_match(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
     let map = match body_object(req) {
         Ok(m) => m,
         Err(r) => return r,
@@ -2971,53 +3045,103 @@ pub fn ontology_match(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpRespon
         Some(v) if v.is_object() => v.clone(),
         _ => return unprocessable("other_ontology field required and must be an object"),
     };
-    if let Err(r) = opt_int_range_field(&map, "max_types", 100, 1, 1000) {
-        return r;
-    }
-    if let Err(e) = validate_other_ontology(&other) {
-        return bad_request(&format!("Invalid other_ontology: {e}"));
-    }
-    unavailable("Ontology matcher not implemented")
+    let max_types = match opt_int_range_field(&map, "max_types", 100, 1, 1000) {
+        Ok(v) => v as usize,
+        Err(r) => return r,
+    };
+    let other_reg = match other_ontology_registry(&other) {
+        Ok(r) => r,
+        Err(e) => return bad_request(&format!("Invalid other_ontology: {e}")),
+    };
+    HttpResponse::json(
+        200,
+        crate::ontology_tools::matcher::match_report(&ctx.ontology, &other_reg, max_types)
+            .to_string(),
+    )
 }
 
-/// POST /ontology/relations/extract（B5）：`text` 缺/空/非字符串 → 422；其余 503。
+/// POST /ontology/relations/extract（B5）：`text` 缺/空/非字符串 → 422；纯正则抽取，不调 LLM。
 pub fn ontology_relations_extract(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
     let map = match body_object(req) {
         Ok(m) => m,
         Err(r) => return r,
     };
-    match map.get("text") {
-        Some(Value::String(s)) if !s.is_empty() => {}
+    let text = match map.get("text") {
+        Some(Value::String(s)) if !s.is_empty() => s,
         _ => return unprocessable("text field required and must be a non-empty string"),
-    }
-    unavailable("Relation extractor not implemented")
+    };
+    let triples: Vec<_> = crate::ontology_tools::extract::extract_relations(text)
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "subject": t.subject,
+                "relation": t.relation,
+                "object": t.object,
+                "confidence": t.confidence,
+                "attributes": t.attributes,
+            })
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        serde_json::json!({ "count": triples.len(), "triples": triples }).to_string(),
+    )
 }
 
-/// POST /ontology/evolve（B6）：schema 校验后 503。
-pub fn ontology_evolve(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
+/// POST /ontology/evolve（B6）：属性/关系演化；`dry_run` 只返回统计。先审计后落库，幂等。
+pub fn ontology_evolve(req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    use crate::ontology_tools::evolve::{EvolveOutcome, EvolveRequest};
     let map = match body_object(req) {
         Ok(m) => m,
         Err(r) => return r,
     };
-    if let Err(r) = opt_nullable_str_array_field(&map, "episode_ids") {
-        return r;
+    let episode_ids = match opt_nullable_str_array_field(&map, "episode_ids") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let entity_ids = match opt_nullable_str_array_field(&map, "entity_ids") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let dry_run = match opt_bool_field(&map, "dry_run", false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let evolve = EvolveRequest {
+        episode_ids,
+        entity_ids,
+        dry_run,
+    };
+    let audit = ctx.store.audit_backend();
+    match ctx
+        .writer
+        .evolve(&evolve, audit.as_deref(), ctx.now() as f64)
+    {
+        EvolveOutcome::Done(stats) => HttpResponse::json(200, stats.to_json().to_string()),
+        EvolveOutcome::AuditFailed { message } => {
+            eprintln!("ontology evolve refused, audit append failed: {message}");
+            unavailable("Schema evolution refused: audit log is not writable, nothing was changed")
+        }
+        EvolveOutcome::Unavailable { message } => unavailable(&message),
     }
-    if let Err(r) = opt_nullable_str_array_field(&map, "entity_ids") {
-        return r;
-    }
-    if let Err(r) = opt_bool_field(&map, "dry_run", false) {
-        return r;
-    }
-    unavailable("Schema evolution not supported by backend")
 }
 
-/// GET /ontology/entity/{entity_id}/attributes（B7）
+/// GET /ontology/entity/{entity_id}/attributes（B7）：`attrs_json` 侧车原样返回；实体不存在或无侧车 → `{}`。
 pub fn ontology_entity_attributes(
-    _entity_id: &str,
+    entity_id: &str,
     _req: &HttpRequest,
-    _ctx: &crate::AppContext,
+    ctx: &crate::AppContext,
 ) -> HttpResponse {
-    unavailable("Not supported by backend")
+    match ctx.store.get_entity_attributes(entity_id) {
+        None => unavailable("Not supported by backend"),
+        Some(raw) => {
+            let body = raw
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            HttpResponse::json(200, body.to_string())
+        }
+    }
 }
 
 /// GET /communities（B8）：`limit 1..=500`（默认 50）、`offset ≥ 0`（默认 0）。
