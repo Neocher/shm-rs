@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use overgraph::{
     DatabaseEngine, DbOptions, DenseMetric, DenseVectorConfig, Direction, HnswConfig,
-    NeighborOptions, NodeKeyQuery, PageRequest, VectorHit,
+    NeighborOptions, NodeKeyQuery, PageRequest, PropValue as OgProp, VectorHit,
 };
 use shm_store::query::{EdgeRef, NodeRef, PropValue, Props, Query, QueryResult, ReturnExpr};
 use shm_store::{EdgeLabel, NodeLabel, Store, StoreError, StoreStats};
@@ -465,6 +465,27 @@ impl OverGraphStore {
         }
     }
 
+    /// 读单个属性并渲染成 JSON 文本：字符串原样，Map/Array 等非标量序列化（Python 写的侧车是 Map）。
+    /// 节点或属性不存在 → `Ok(None)`。
+    pub fn get_prop_json(
+        &self,
+        label: NodeLabel,
+        key: &str,
+        prop: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let db = self.db()?;
+        let Some(node) = db
+            .get_node_by_key(label.as_str(), key)
+            .map_err(to_store_error)?
+        else {
+            return Ok(None);
+        };
+        Ok(node.props.get(prop).map(|v| match v {
+            OgProp::String(s) => s.clone(),
+            other => og_to_json(other).to_string(),
+        }))
+    }
+
     /// 写单节点（`Query::UpsertNode` 的无锁 `&self` helper；R9-6 修正 1）。
     ///
     /// P2 硬要求：写入前校验维度 == 512 且全部分量有限，不满足显式 Err（不静默丢弃/截断）。
@@ -720,6 +741,22 @@ impl std::fmt::Debug for OverGraphStore {
 }
 
 /// 解析边端点 → node id；缺失 → `StoreError::NotFound`（不静默跳过）。
+fn og_to_json(v: &OgProp) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        OgProp::Null | OgProp::Bytes(_) => Value::Null,
+        OgProp::Bool(b) => Value::Bool(*b),
+        OgProp::Int(i) => Value::from(*i),
+        OgProp::UInt(u) => Value::from(*u),
+        OgProp::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        OgProp::String(s) => Value::String(s.clone()),
+        OgProp::Array(a) => Value::Array(a.iter().map(og_to_json).collect()),
+        OgProp::Map(m) => {
+            Value::Object(m.iter().map(|(k, v)| (k.clone(), og_to_json(v))).collect())
+        }
+    }
+}
+
 fn resolve_node_id(db: &DatabaseEngine, r: &NodeRef) -> Result<u64, StoreError> {
     match db
         .get_node_by_key(r.label.as_str(), &r.key)

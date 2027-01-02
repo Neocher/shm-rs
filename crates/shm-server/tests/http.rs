@@ -500,7 +500,7 @@ fn r7_query_params_flow_end_to_end() {
         ("GET /ontology/export?format=owl HTTP/1.1", "HTTP/1.1 400"),
         (
             "GET /ontology/export?format=turtle HTTP/1.1",
-            "HTTP/1.1 503",
+            "HTTP/1.1 200",
         ),
         (
             "GET /conflicts/reconcile/log?limit=1001 HTTP/1.1",

@@ -38,6 +38,7 @@ pub mod handlers;
 pub mod memory_reads;
 pub mod middleware;
 pub mod ontology;
+pub mod ontology_tools;
 pub mod passages;
 pub mod procfs;
 pub mod request;
@@ -421,6 +422,16 @@ pub trait StoreBackend: Send + Sync {
     /// `None` = 溯源链不可用 → 503 `{"detail":"Audit chain not available"}`；
     /// `Some(trace)` → 200（未知节点 → `operations:[]`，永不 404，D-audit-404）。
     fn get_audit_trace(&self, _node_id: &str) -> Option<AuditTrace> {
+        None
+    }
+
+    /// 现行记忆正文（至多 `limit` 条，跳过归档/被取代/隔离）；`None` = 后端不支持或读库失败。
+    fn episode_contents(&self, _limit: usize) -> Option<Vec<String>> {
+        None
+    }
+
+    /// 实体 `attrs_json` 侧车原文：`None` = 后端不支持；`Some(None)` = 实体不存在。
+    fn get_entity_attributes(&self, _id: &str) -> Option<Option<String>> {
         None
     }
 
@@ -1080,6 +1091,18 @@ pub trait WriterBackend: Send + Sync {
         _audit: Option<&dyn AuditBackend>,
     ) -> DreamApplyOutcome {
         DreamApplyOutcome::Unavailable
+    }
+
+    /// `POST /ontology/evolve`：属性/关系侧车演化（先审计后落库；默认不支持 → 503）。
+    fn evolve(
+        &self,
+        _req: &ontology_tools::evolve::EvolveRequest,
+        _audit: Option<&dyn AuditBackend>,
+        _now: f64,
+    ) -> ontology_tools::evolve::EvolveOutcome {
+        ontology_tools::evolve::EvolveOutcome::Unavailable {
+            message: "Schema evolution not supported by backend".to_string(),
+        }
     }
 }
 

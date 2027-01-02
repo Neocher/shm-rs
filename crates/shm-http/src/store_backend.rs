@@ -285,6 +285,29 @@ impl StoreBackend for OverGraphStoreBackend {
         Some(crate::entity_relations_from_edges(&out_edges, &in_edges))
     }
 
+    fn episode_contents(&self, limit: usize) -> Option<Vec<String>> {
+        let rows = self
+            .store
+            .get_nodes_by_label_paged(NodeLabel::EpisodeNode, limit)
+            .ok()?;
+        Some(
+            rows.into_iter()
+                .filter(|(_, p)| crate::ontology_tools::evolve_store::is_current(p))
+                .filter_map(|(_, p)| match p.get("content") {
+                    Some(PropValue::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    fn get_entity_attributes(&self, id: &str) -> Option<Option<String>> {
+        self.store
+            .get_prop_json(NodeLabel::EntityNode, id, "attrs_json")
+            .ok()
+            .map(|raw| raw.filter(|s| !s.is_empty()))
+    }
+
     fn get_rel_neighbors(
         &self,
         id: &str,
