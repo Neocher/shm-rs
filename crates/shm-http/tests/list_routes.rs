@@ -295,10 +295,10 @@ fn conflicts_reconcile_validation_then_503() {
     assert_only_detail(&resp, 503, "Write reconciler not available");
 }
 
-// ---------------------------------------------------------------- #23 GET /conflicts/reconcile/log（B′ 200 空）
+// ---------------------------------------------------------------- #23 GET /conflicts/reconcile/log（无 reconciler 后端 → 503）
 
 #[test]
-fn conflicts_reconcile_log_returns_200_empty_shape() {
+fn conflicts_reconcile_log_validates_then_503_without_reconciler() {
     let ctx = ctx();
     let resp = call(
         &ctx,
@@ -312,37 +312,7 @@ fn conflicts_reconcile_log_returns_200_empty_shape() {
     assert_only_detail(&resp, 422, "");
 
     let resp = get(&ctx, "/conflicts/reconcile/log");
-    assert_eq!(resp.status, 200, "body={}", resp.body);
-    let v = json_body(&resp);
-    assert_eq!(
-        v,
-        json!({
-            "reconciler_log": [],
-            "reconciler_stats": {},
-            "tx_manager_log": [],
-            "total_reconciler": 0,
-            "total_tx_manager": 0
-        })
-    );
-    // 5 键全在（按键集合）
-    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        vec![
-            "reconciler_log",
-            "reconciler_stats",
-            "total_reconciler",
-            "total_tx_manager",
-            "tx_manager_log"
-        ]
-    );
-
-    let resp = call(
-        &ctx,
-        HttpRequest::new("GET", "/conflicts/reconcile/log").with_query("limit", "1000"),
-    );
-    assert_eq!(resp.status, 200, "body={}", resp.body);
+    assert_only_detail(&resp, 503, "Write reconciler not available");
 }
 
 // ---------------------------------------------------------------- #24 GET /ontology/export

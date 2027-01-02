@@ -44,6 +44,15 @@ impl VectorBackfill {
         result.map(Some)
     }
 
+    /// 不看 `pending`，立刻跑一轮；没补完则置位，留给后台下轮。
+    pub fn run_now(&self, stop: &AtomicBool) -> Result<BackfillReport, StoreError> {
+        let result = self.pass(stop);
+        if !matches!(&result, Ok(r) if r.remaining == 0) {
+            self.pending.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+
     fn pass(&self, stop: &AtomicBool) -> Result<BackfillReport, StoreError> {
         let mut todo: Vec<(String, String)> = Vec::new();
         let mut after = None;

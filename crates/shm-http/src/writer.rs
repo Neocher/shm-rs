@@ -22,10 +22,16 @@ use shm_model::Entity;
 use shm_store::{EdgeLabel, NodeLabel, NodeRef, PropValue, Props, StoreError};
 use shm_store_overgraph::OverGraphStore;
 
+mod ops;
+
 use crate::CommunitySummary;
 use crate::bm25::Bm25Index;
+use crate::conflicts::ConflictWrite;
 use crate::entity_index::EntityIndex;
 use crate::fact_queue::FactQueueHandle;
+use crate::hyperedge_create::{HyperedgeOutcome, HyperedgeSpec};
+use crate::index_rebuild::IndexRebuild;
+use crate::reconcile::{ReconcileLog, ReconcileOutcome, ReconcileRequest};
 use crate::sidecar::audit::AuditBackend;
 use crate::{
     DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
@@ -194,6 +200,10 @@ pub struct OverGraphWriterBackend {
     recent: Mutex<BTreeMap<String, Vec<(f64, String)>>>,
     /// R9-9：超边序号（`hedge:{id_base}:{seq}`，单调）。
     hedge_seq: AtomicU64,
+    /// `/reconcile` 的消解日志（进程内环形缓冲）。
+    conflict_log: crate::reconcile::ConflictLog,
+    /// `/index/rebuild` 正在跑。
+    rebuilding: AtomicBool,
 }
 
 impl OverGraphWriterBackend {
@@ -242,6 +252,8 @@ impl OverGraphWriterBackend {
             vector_pending: opts.vector_pending,
             recent: Mutex::new(BTreeMap::new()),
             hedge_seq: AtomicU64::new(0),
+            conflict_log: crate::reconcile::ConflictLog::default(),
+            rebuilding: AtomicBool::new(false),
         }
     }
 
@@ -539,8 +551,7 @@ impl OverGraphWriterBackend {
         }
     }
 
-    /// 落一条超边：`HyperedgeNode` props 对齐 Python `_persist_hyperedge`
-    /// + 每条成员 `HYPEREDGE_MEMBER` 边（HyperedgeNode → EpisodeNode，`upsert_edge` 幂等）。
+    /// 自动超边：metadata 按类型生成，落库见 [`Self::persist_hyperedge`]。
     fn create_hyperedge(
         &self,
         htype: &str,
@@ -548,8 +559,6 @@ impl OverGraphWriterBackend {
         now: f64,
         source: &str,
     ) -> Result<(), StoreError> {
-        let seq = self.hedge_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let id = format!("hedge:{}:{}", self.id_base, seq);
         let metadata = if htype == "temporal" {
             serde_json::json!({
                 "start_time": now - HYPEREDGE_TEMPORAL_SECS,
@@ -558,6 +567,22 @@ impl OverGraphWriterBackend {
         } else {
             serde_json::json!({ "topic": format!("batch_{source}_{}", now as i64) })
         };
+        self.persist_hyperedge(htype, members, now, &metadata.to_string())
+            .map(|_| ())
+    }
+
+    /// 落一条超边：`HyperedgeNode` props 对齐 Python `_persist_hyperedge`
+    /// 加每条成员 `HYPEREDGE_MEMBER` 边（HyperedgeNode → EpisodeNode，`upsert_edge` 幂等）；
+    /// 写边失败时删掉半成品节点。调用方持写门。
+    fn persist_hyperedge(
+        &self,
+        htype: &str,
+        members: &[String],
+        now: f64,
+        metadata: &str,
+    ) -> Result<String, StoreError> {
+        let seq = self.hedge_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("hedge:{}:{}", self.id_base, seq);
         let mut props = Props::new();
         props.insert("id".to_string(), PropValue::Str(id.clone()));
         props.insert("type".to_string(), PropValue::Str(htype.to_string()));
@@ -578,10 +603,10 @@ impl OverGraphWriterBackend {
             .upsert_node(NodeLabel::HyperedgeNode, &id, &props, None)?;
         let from = NodeRef {
             label: NodeLabel::HyperedgeNode,
-            key: id,
+            key: id.clone(),
         };
         for member in members {
-            self.store.upsert_edge(
+            let edge = self.store.upsert_edge(
                 &from,
                 &NodeRef {
                     label: NodeLabel::EpisodeNode,
@@ -589,9 +614,13 @@ impl OverGraphWriterBackend {
                 },
                 &EdgeLabel::HyperedgeMember,
                 &Props::new(),
-            )?;
+            );
+            if let Err(e) = edge {
+                let _ = self.store.delete_node(NodeLabel::HyperedgeNode, &id);
+                return Err(e);
+            }
         }
-        Ok(())
+        Ok(id)
     }
 
     /// 读 `EpisodeNode` props（`None` = 不存在；`Err` = store 错误/已关闭）。
@@ -1242,6 +1271,34 @@ impl WriterBackend for OverGraphWriterBackend {
             superseded,
             amended,
         }
+    }
+
+    fn create_hyperedge_from(&self, spec: &HyperedgeSpec, now: f64) -> HyperedgeOutcome {
+        OverGraphWriterBackend::create_hyperedge_from(self, spec, now)
+    }
+
+    fn reconcile(
+        &self,
+        req: &ReconcileRequest,
+        audit: Option<&dyn AuditBackend>,
+    ) -> ReconcileOutcome {
+        self.reconcile_memory(req, audit)
+    }
+
+    fn reconcile_log(&self, limit: usize) -> Option<ReconcileLog> {
+        Some(self.reconcile_log_read(limit))
+    }
+
+    fn resolve_conflict(&self, id: &str) -> ConflictWrite {
+        self.resolve_conflict_node(id)
+    }
+
+    fn resolve_all_conflicts(&self) -> ConflictWrite {
+        self.resolve_all_conflict_nodes()
+    }
+
+    fn rebuild_index(&self) -> IndexRebuild {
+        self.rebuild_index_now()
     }
 
     fn supersede(&self, old: &str, new: Option<&str>, now: f64) -> SupersedeOutcome {

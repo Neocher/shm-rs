@@ -13,6 +13,7 @@ use std::path::Path;
 
 pub mod dense;
 pub mod error;
+pub mod gql;
 pub mod store;
 pub mod tx;
 pub mod value;
@@ -21,7 +22,8 @@ pub mod writer;
 
 pub use dense::{DENSE_DIM, DENSE_EF_SEARCH};
 pub use error::OverGraphError;
-pub use store::OverGraphStore;
+pub use gql::{QUERY_MAX_ROWS, QueryError, QueryRows};
+pub use store::{DensePatch, OverGraphStore};
 pub use tx::OverGraphTx;
 pub use vector_index::OverGraphVectorIndex;
 pub use writer::StoreWriter;

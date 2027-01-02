@@ -319,6 +319,41 @@ impl StoreBackend for OverGraphStoreBackend {
         Some(out)
     }
 
+    fn list_conflicts(
+        &self,
+        limit: usize,
+        include_resolved: bool,
+    ) -> Result<Vec<crate::ConflictView>, String> {
+        crate::conflicts::list(&self.store, limit, include_resolved).map_err(|e| e.to_string())
+    }
+
+    fn analyze_concepts(&self) -> Result<crate::Analysis, String> {
+        let mut collector = crate::conceptual::Collector::default();
+        let mut after = None;
+        loop {
+            let (rows, next) = self
+                .store
+                .get_nodes_by_label_page(NodeLabel::CommunityNode, 1_000, after)
+                .map_err(|e| e.to_string())?;
+            for (key, props) in &rows {
+                let c = community_from_props(key, props);
+                collector.add(&c.id, &c.keywords);
+            }
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => return Ok(collector.finish()),
+            }
+        }
+    }
+
+    fn query_read_only(
+        &self,
+        query: &str,
+        params: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Result<shm_store_overgraph::QueryRows, shm_store_overgraph::QueryError>> {
+        Some(self.store.query_read_only(query, params))
+    }
+
     fn get_community_nodes(&self) -> Option<Vec<CommunityNode>> {
         match self
             .store

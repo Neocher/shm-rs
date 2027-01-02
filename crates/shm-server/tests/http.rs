@@ -508,7 +508,7 @@ fn r7_query_params_flow_end_to_end() {
         ),
         (
             "GET /conflicts/reconcile/log?limit=50 HTTP/1.1",
-            "HTTP/1.1 200",
+            "HTTP/1.1 503",
         ),
     ];
     for (line, want) in cases {

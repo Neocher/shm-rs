@@ -6,6 +6,7 @@
 //! visual/episodes 读路由）；表外未知路由 → `404 {"detail":"Not Found"}`。
 
 use crate::AppContext;
+use crate::admin;
 use crate::handlers;
 use crate::memory_reads;
 use crate::request::HttpRequest;
@@ -47,7 +48,7 @@ pub const ROUTES: &[Route] = &[
         method: "GET",
         template: "/conflicts",
         params: &[],
-        target: RouteTarget::Implemented(handlers::conflicts_list),
+        target: RouteTarget::Implemented(admin::conflicts_list),
     },
     Route {
         method: "POST",
@@ -59,19 +60,19 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/conflicts/resolve-all",
         params: &[],
-        target: RouteTarget::Implemented(handlers::conflicts_resolve_all),
+        target: RouteTarget::Implemented(admin::conflicts_resolve_all),
     },
     Route {
         method: "POST",
         template: "/conflicts/reconcile",
         params: &[],
-        target: RouteTarget::Implemented(handlers::conflicts_reconcile),
+        target: RouteTarget::Implemented(admin::conflicts_reconcile),
     },
     Route {
         method: "GET",
         template: "/conflicts/reconcile/log",
         params: &[],
-        target: RouteTarget::Implemented(handlers::conflicts_reconcile_log),
+        target: RouteTarget::Implemented(admin::conflicts_reconcile_log),
     },
     Route {
         method: "POST",
@@ -119,7 +120,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/hyperedges",
         params: &[],
-        target: RouteTarget::Implemented(handlers::hyperedges_create),
+        target: RouteTarget::Implemented(admin::hyperedges_create),
     },
     Route {
         method: "GET",
@@ -317,7 +318,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/query",
         params: &[],
-        target: RouteTarget::Implemented(handlers::query),
+        target: RouteTarget::Implemented(admin::query),
     },
     Route {
         method: "GET",
@@ -335,7 +336,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/index/rebuild",
         params: &[],
-        target: RouteTarget::Implemented(memory_reads::index_rebuild),
+        target: RouteTarget::Implemented(admin::index_rebuild),
     },
     Route {
         method: "GET",
@@ -353,7 +354,7 @@ pub const ROUTES: &[Route] = &[
         method: "POST",
         template: "/conceptual/analyze",
         params: &[],
-        target: RouteTarget::Implemented(memory_reads::conceptual_analyze),
+        target: RouteTarget::Implemented(admin::conceptual_analyze),
     },
     Route {
         method: "POST",
@@ -689,7 +690,7 @@ fn community_get(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
 /// 带参 handler：`POST /conflicts/{conflict_id}/resolve`（R7-23）。
 fn conflict_resolve(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "conflict_id") {
-        Some(id) => handlers::conflict_resolve(&id, req, ctx),
+        Some(id) => admin::conflict_resolve(&id, req, ctx),
         None => not_found(),
     }
 }

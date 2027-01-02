@@ -8,7 +8,6 @@ use shm_retrieval::FusedItem;
 use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
-use crate::whitelist::{QueryBlock, validate_readonly_query};
 use crate::{
     DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, EntityRelations, MediaError, MediaKind,
     MultimodalInput, PromoteOutcome, RelNeighbor, RelationItem, RelationsOutcome, RestoreOutcome,
@@ -22,7 +21,7 @@ const BATCH_MAX: usize = 100;
 const DEFAULT_SOURCE_TYPE: SourceType = SourceType::Direct;
 
 /// 请求体 JSON 解析失败 → 422（`{"detail":...}` 形状）。
-fn parse_json(req: &HttpRequest) -> Result<Value, HttpResponse> {
+pub(crate) fn parse_json(req: &HttpRequest) -> Result<Value, HttpResponse> {
     match serde_json::from_slice::<Value>(&req.body) {
         Ok(v) => Ok(v),
         Err(e) => Err(unprocessable(&format!("request body parse failed: {e}"))),
@@ -30,22 +29,22 @@ fn parse_json(req: &HttpRequest) -> Result<Value, HttpResponse> {
 }
 
 /// 422 `{"detail": <msg>}`。
-fn unprocessable(msg: &str) -> HttpResponse {
+pub(crate) fn unprocessable(msg: &str) -> HttpResponse {
     HttpResponse::json(422, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
 }
 
 /// 503 `{"detail": <msg>}`。
-fn unavailable(msg: &str) -> HttpResponse {
+pub(crate) fn unavailable(msg: &str) -> HttpResponse {
     HttpResponse::json(503, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
 }
 
 /// 404 `{"detail": <msg>}`。
-fn not_found(msg: &str) -> HttpResponse {
+pub(crate) fn not_found(msg: &str) -> HttpResponse {
     HttpResponse::json(404, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
 }
 
 /// 400 `{"detail": <msg>}`。
-fn bad_request(msg: &str) -> HttpResponse {
+pub(crate) fn bad_request(msg: &str) -> HttpResponse {
     HttpResponse::json(400, format!("{{\"detail\":\"{}\"}}", json_escape(msg)))
 }
 
@@ -235,7 +234,7 @@ fn with_marks(mut body: String, result: &WriteResult) -> String {
 const CREDENTIAL_REJECTED: &str = "Content rejected: credential-like pattern detected";
 
 /// 任一字段含疑似凭证 → `true`，日志只记规则名、不记内容。
-fn has_credentials<'a>(fields: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn has_credentials<'a>(fields: impl IntoIterator<Item = &'a str>) -> bool {
     for field in fields {
         let rules = shm_engine::scan_credentials(field);
         if !rules.is_empty() {
@@ -1785,35 +1784,7 @@ fn render_rel_neighbors(entity_id: &str, neighbors: &[RelNeighbor]) -> String {
     Value::Object(root).to_string()
 }
 
-/// POST /query
-pub fn query(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    let body = match parse_json(req) {
-        Ok(v) => v,
-        // /query 冻结契约无 422（仅 200/400/503）；解析失败按空查询 → 400。
-        Err(_) => return not_readonly_blocked(),
-    };
-    // `params` 存在且非对象 → 400（golden 无 422，偏离 Python 422，见 design D5）。
-    if let Some(p) = body.get("params")
-        && !p.is_object()
-    {
-        return bad_request("params must be an object");
-    }
-    let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
-    match validate_readonly_query(q) {
-        // 只有校验，没有执行引擎：如实报错，不冒充「查到 0 行」。
-        Ok(()) => unavailable("Query execution is not implemented in this server"),
-        Err(QueryBlock::NotReadOnly) => not_readonly_blocked(),
-        Err(QueryBlock::WriteKeyword(kw)) => HttpResponse::json(
-            400,
-            format!(
-                "{{\"detail\":\"Write query blocked: {}\"}}",
-                json_escape(&kw)
-            ),
-        ),
-    }
-}
-
-fn not_readonly_blocked() -> HttpResponse {
+pub(crate) fn not_readonly_blocked() -> HttpResponse {
     HttpResponse::json(
         400,
         "{\"detail\":\"Only read-only MATCH queries are allowed\"}",
@@ -2277,7 +2248,9 @@ fn serialize_vector_items(items: &[FusedItem], store: &dyn crate::StoreBackend) 
 use crate::ontology::{EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, normalize_attr_type};
 
 /// 请求体必须为 JSON 对象（解析失败 / 非对象 → 422）。
-fn body_object(req: &HttpRequest) -> Result<serde_json::Map<String, Value>, HttpResponse> {
+pub(crate) fn body_object(
+    req: &HttpRequest,
+) -> Result<serde_json::Map<String, Value>, HttpResponse> {
     match parse_json(req)? {
         Value::Object(m) => Ok(m),
         _ => Err(unprocessable("request body must be a JSON object")),
@@ -2285,7 +2258,10 @@ fn body_object(req: &HttpRequest) -> Result<serde_json::Map<String, Value>, Http
 }
 
 /// 必填字符串字段（缺 / 非字符串 → 422）。
-fn need_str_field(map: &serde_json::Map<String, Value>, key: &str) -> Result<String, HttpResponse> {
+pub(crate) fn need_str_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<String, HttpResponse> {
     match map.get(key) {
         Some(Value::String(s)) => Ok(s.clone()),
         _ => Err(unprocessable(&format!(
@@ -2308,7 +2284,7 @@ fn opt_str_field(
 }
 
 /// 可空字符串字段（缺/null → None；非字符串 → 422）。
-fn opt_nullable_str_field(
+pub(crate) fn opt_nullable_str_field(
     map: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Result<Option<String>, HttpResponse> {
@@ -2380,7 +2356,7 @@ fn opt_nullable_str_array_field(
 }
 
 /// 可空数值字段（缺/null → None；数字 → Some(f64)；其它 → 422）。
-fn opt_nullable_f64_field(
+pub(crate) fn opt_nullable_f64_field(
     map: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Result<Option<f64>, HttpResponse> {
@@ -2428,7 +2404,7 @@ fn query_i64(req: &HttpRequest, key: &str, default: i64) -> Result<i64, HttpResp
 }
 
 /// query 整数区间参数（默认 + 闭区间；越界 → 422）。
-fn query_int_range(
+pub(crate) fn query_int_range(
     req: &HttpRequest,
     key: &str,
     default: i64,
@@ -2445,7 +2421,11 @@ fn query_int_range(
 }
 
 /// query 布尔参数（FastAPI/Pydantic 同款字面值；否则 → 422）。
-fn query_bool(req: &HttpRequest, key: &str, default: bool) -> Result<bool, HttpResponse> {
+pub(crate) fn query_bool(
+    req: &HttpRequest,
+    key: &str,
+    default: bool,
+) -> Result<bool, HttpResponse> {
     match req.query_param(key) {
         None => Ok(default),
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
@@ -2457,7 +2437,7 @@ fn query_bool(req: &HttpRequest, key: &str, default: bool) -> Result<bool, HttpR
 }
 
 /// Python 真值判定（用于 `node_id and data` / strategy 文案）。
-fn python_truthy(v: Option<&Value>) -> bool {
+pub(crate) fn python_truthy(v: Option<&Value>) -> bool {
     match v {
         None => false,
         Some(Value::Null) => false,
@@ -3091,56 +3071,8 @@ fn community_json(c: &crate::CommunityNode) -> serde_json::Value {
     })
 }
 
-/// POST /hyperedges（B10）：`type` 枚举 / `member_ids` ≥ 2 / 可选字段类型校验后 503。
-pub fn hyperedges_create(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    let map = match body_object(req) {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let ty = match need_str_field(&map, "type") {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    if !matches!(ty.as_str(), "episode" | "semantic" | "temporal") {
-        return unprocessable("type must be one of: episode, semantic, temporal");
-    }
-    let member_ids = match map.get("member_ids") {
-        Some(Value::Array(a)) => {
-            let mut out = Vec::with_capacity(a.len());
-            for item in a {
-                match item {
-                    Value::String(s) => out.push(s.clone()),
-                    _ => return unprocessable("member_ids items must be strings"),
-                }
-            }
-            out
-        }
-        _ => return unprocessable("member_ids field required and must be an array"),
-    };
-    if member_ids.len() < 2 {
-        return unprocessable("Hyperedge must have at least 2 member nodes");
-    }
-    match map.get("metadata") {
-        None | Some(Value::Null) | Some(Value::Object(_)) => {}
-        _ => return unprocessable("metadata must be an object"),
-    }
-    if let Err(r) = opt_nullable_str_field(&map, "topic") {
-        return r;
-    }
-    if let Err(r) = opt_nullable_str_field(&map, "conclusion") {
-        return r;
-    }
-    if let Err(r) = opt_nullable_f64_field(&map, "start_time") {
-        return r;
-    }
-    if let Err(r) = opt_nullable_f64_field(&map, "end_time") {
-        return r;
-    }
-    unavailable("Hyperedge manager not available")
-}
-
 /// 超边响应 JSON（R9-9；对齐 Python `HyperedgeResponse` 6 字段）。
-fn hyperedge_json(v: &crate::HyperedgeView) -> Value {
+pub(crate) fn hyperedge_json(v: &crate::HyperedgeView) -> Value {
     serde_json::json!({
         "id": v.id,
         "type": v.hyperedge_type,
@@ -3214,72 +3146,6 @@ pub fn node_hyperedges(node_id: &str, _req: &HttpRequest, ctx: &crate::AppContex
         None => unavailable("Hyperedge manager not available"),
         Some(rows) => hyperedge_list_response(&rows),
     }
-}
-
-/// GET /conflicts（B15）：`limit 1..=500`、`include_resolved` bool → 校验后 503。
-pub fn conflicts_list(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    if let Err(r) = query_int_range(req, "limit", 50, 1, 500) {
-        return r;
-    }
-    if let Err(r) = query_bool(req, "include_resolved", false) {
-        return r;
-    }
-    unavailable("GraphLite store not available")
-}
-
-/// POST /conflicts/{conflict_id}/resolve（B16）
-pub fn conflict_resolve(
-    _conflict_id: &str,
-    _req: &HttpRequest,
-    _ctx: &crate::AppContext,
-) -> HttpResponse {
-    unavailable("GraphLite store not available")
-}
-
-/// POST /conflicts/resolve-all（B17）
-pub fn conflicts_resolve_all(_req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    unavailable("GraphLite store not available")
-}
-
-/// POST /conflicts/reconcile（B18）：`node_id`/`data` → 400；`strategy` 枚举 → 400；其余 503。
-pub fn conflicts_reconcile(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    let map = match body_object(req) {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    if !python_truthy(map.get("node_id")) || !python_truthy(map.get("data")) {
-        return bad_request("node_id and data are required");
-    }
-    let default_strategy = Value::String("lww".to_string());
-    let strategy_val = map.get("strategy").unwrap_or(&default_strategy);
-    let ok = matches!(
-        strategy_val,
-        Value::String(s) if matches!(s.as_str(), "lww" | "merge" | "additive")
-    );
-    if !ok {
-        let shown = match strategy_val {
-            Value::String(s) => s.clone(),
-            Value::Null => "None".to_string(),
-            Value::Bool(true) => "True".to_string(),
-            Value::Bool(false) => "False".to_string(),
-            other => other.to_string(),
-        };
-        return bad_request(&format!(
-            "Unknown strategy '{shown}'. Use one of: lww, merge, additive"
-        ));
-    }
-    unavailable("Write reconciler not available")
-}
-
-/// GET /conflicts/reconcile/log（B′19）：`limit 1..=1000`（默认 50）→ 200 空五键。
-pub fn conflicts_reconcile_log(req: &HttpRequest, _ctx: &crate::AppContext) -> HttpResponse {
-    if let Err(r) = query_int_range(req, "limit", 50, 1, 1000) {
-        return r;
-    }
-    HttpResponse::json(
-        200,
-        "{\"reconciler_log\":[],\"reconciler_stats\":{},\"tx_manager_log\":[],\"total_reconciler\":0,\"total_tx_manager\":0}",
-    )
 }
 
 #[cfg(test)]

@@ -21,6 +21,14 @@ use crate::error::{edge_label, node_label, to_store_error};
 use crate::tx::OverGraphTx;
 use crate::value::{props_from_overgraph, props_to_overgraph};
 
+/// [`OverGraphStore::patch_node_props_dense`] 对节点向量的处理。
+#[derive(Debug, Clone, Copy)]
+pub enum DensePatch<'a> {
+    Keep,
+    Set(&'a [f32]),
+    Clear,
+}
+
 /// OverGraph `Store` 后端（持 `Option<DatabaseEngine>` + 可选侧车锁文件）。
 pub struct OverGraphStore {
     db: Option<DatabaseEngine>,
@@ -426,6 +434,20 @@ impl OverGraphStore {
         key: &str,
         changes: &Props,
     ) -> Result<bool, StoreError> {
+        self.patch_node_props_dense(label, key, changes, DensePatch::Keep)
+    }
+
+    /// 同 [`Self::patch_node_props`]，并按 `dense` 保留 / 换掉 / 清掉向量。
+    pub fn patch_node_props_dense(
+        &self,
+        label: NodeLabel,
+        key: &str,
+        changes: &Props,
+        dense: DensePatch<'_>,
+    ) -> Result<bool, StoreError> {
+        if let DensePatch::Set(v) = dense {
+            validate_dense_vector(v).map_err(|e| StoreError::Other(e.to_string()))?;
+        }
         let db = self.db()?;
         let Some(node) = db
             .get_node_by_key(label.as_str(), key)
@@ -439,7 +461,11 @@ impl OverGraphStore {
         let opts = overgraph::UpsertNodeOptions {
             props,
             weight: node.weight,
-            dense_vector: node.dense_vector,
+            dense_vector: match dense {
+                DensePatch::Keep => node.dense_vector,
+                DensePatch::Set(v) => Some(v.to_vec()),
+                DensePatch::Clear => None,
+            },
             sparse_vector: node.sparse_vector,
         };
         db.upsert_node(node.labels, key, opts)
@@ -701,6 +727,10 @@ impl OverGraphStore {
     /// 保留 `&mut self` 的 [`Self::flush`] 并委托到这里（跨线程写门持有的共享句柄可调）。
     pub fn flush_shared(&self) -> Result<Option<overgraph::SegmentInfo>, StoreError> {
         self.db()?.flush().map_err(to_store_error)
+    }
+
+    pub(crate) fn db_ref(&self) -> Result<&DatabaseEngine, StoreError> {
+        self.db()
     }
 
     fn db(&self) -> Result<&DatabaseEngine, StoreError> {

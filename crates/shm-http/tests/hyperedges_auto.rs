@@ -842,7 +842,7 @@ fn hyperedges_routes_served_from_real_backend() {
     );
     assert_eq!(resp.status, 422, "{}", resp.body);
 
-    // POST /hyperedges 保持 503（手动创建不在 scope）。
+    // POST /hyperedges：成员不存在 → 404，且什么都没写。
     let resp = handle(
         post_auth(
             "/hyperedges",
@@ -851,9 +851,9 @@ fn hyperedges_routes_served_from_real_backend() {
         &cfg,
         &ctx,
     );
-    assert_eq!(resp.status, 503, "{}", resp.body);
+    assert_eq!(resp.status, 404, "{}", resp.body);
     let v: Value = serde_json::from_str(&resp.body).unwrap();
-    assert_eq!(v["detail"], "Hyperedge manager not available");
+    assert_eq!(v["detail"], "Member node a not found");
 
     // 路由写路径同时落了实体节点（内容含 Alice Smith）。
     let eid = entity_id("Alice Smith", "Person", 1000.0);

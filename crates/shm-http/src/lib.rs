@@ -24,8 +24,11 @@ use shm_store::{
     EdgeLabel, EdgeRef, IndexError, NodeLabel, NodeRef, PropValue, Query, QueryResult, Store,
 };
 
+pub mod admin;
 pub mod backfill;
 pub mod bm25;
+pub mod conceptual;
+pub mod conflicts;
 pub mod dream_candidate;
 pub mod dream_persist;
 pub mod dream_run;
@@ -35,11 +38,14 @@ pub mod embed;
 pub mod entity_index;
 pub mod fact_queue;
 pub mod handlers;
+pub mod hyperedge_create;
+pub mod index_rebuild;
 pub mod memory_reads;
 pub mod middleware;
 pub mod ontology;
 pub mod passages;
 pub mod procfs;
+pub mod reconcile;
 pub mod request;
 pub mod rerank;
 pub mod response;
@@ -93,9 +99,12 @@ pub use vector_search::{
 };
 
 pub use backfill::{BackfillReport, VectorBackfill};
+pub use conceptual::{Analysis, AnalyzedConcept};
+pub use conflicts::{ConflictView, ConflictWrite};
+pub use hyperedge_create::{HyperedgeOutcome, HyperedgeSpec};
+pub use index_rebuild::IndexRebuild;
 pub use memory_reads::{
-    conceptual_analyze, conceptual_concepts, evidence_stats, index_rebuild, procedural_patterns,
-    session_memories,
+    conceptual_concepts, evidence_stats, procedural_patterns, session_memories,
 };
 pub use middleware::{
     AuthConfig, BodySizeLimit, Clock, FixedClock, OriginPolicy, RateLimitConfig, RateLimiter,
@@ -105,6 +114,10 @@ pub use ontology::{AttributeDef, EdgeAttributeDef, EdgeTypeDef, EntityTypeDef, O
 pub use passages::{
     Passage, PassageBackend, PassageIndex, PassageRequest, PassageResult, PassageSearch,
     PassageSync, RECALL_TOP_K, SyncReport, split,
+};
+pub use reconcile::{
+    ConflictLog, ConflictRecord, ReconcileLog, ReconcileOutcome, ReconcileRequest, ReconcileResult,
+    ReconcileStrategy,
 };
 pub use request::HttpRequest;
 pub use rerank::SidecarReranker;
@@ -325,6 +338,29 @@ pub trait StoreBackend: Send + Sync {
     ///
     /// `None` = 后端不支持 → 503 `{"detail":"GraphLite store not available"}`。
     fn get_community_nodes(&self) -> Option<Vec<CommunityNode>> {
+        None
+    }
+
+    /// 按 `detected_at` 倒序的冲突（`GET /conflicts`）。`Err` = 后端不支持或读失败 → 503。
+    fn list_conflicts(
+        &self,
+        _limit: usize,
+        _include_resolved: bool,
+    ) -> Result<Vec<ConflictView>, String> {
+        Err("GraphLite store not available".to_string())
+    }
+
+    /// 分页读有关键词的社区，汇总跨社区概念（`POST /conceptual/analyze`）。
+    fn analyze_concepts(&self) -> Result<Analysis, String> {
+        Err("GraphLite store not available".to_string())
+    }
+
+    /// 只读 GQL（`POST /query`）。`None` = 后端不支持。
+    fn query_read_only(
+        &self,
+        _query: &str,
+        _params: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Result<shm_store_overgraph::QueryRows, shm_store_overgraph::QueryError>> {
         None
     }
 
@@ -1006,6 +1042,44 @@ pub trait WriterBackend: Send + Sync {
     fn promote(&self, _episode_id: &str, _created_at: f64) -> PromoteOutcome {
         PromoteOutcome::Unavailable {
             message: "promote not supported".to_string(),
+        }
+    }
+
+    /// 手动创建超边（`POST /hyperedges`）；成员须全部存在。
+    fn create_hyperedge_from(&self, _spec: &HyperedgeSpec, _now: f64) -> HyperedgeOutcome {
+        HyperedgeOutcome::Unavailable("Hyperedge manager not available".to_string())
+    }
+
+    /// OCC 写入消解（`POST /conflicts/reconcile`）。
+    fn reconcile(
+        &self,
+        _req: &ReconcileRequest,
+        _audit: Option<&dyn crate::sidecar::audit::AuditBackend>,
+    ) -> ReconcileOutcome {
+        ReconcileOutcome::Unavailable {
+            message: "Write reconciler not available".to_string(),
+        }
+    }
+
+    /// 消解日志（`GET /conflicts/reconcile/log`）；`None` = 后端不支持。
+    fn reconcile_log(&self, _limit: usize) -> Option<ReconcileLog> {
+        None
+    }
+
+    /// 标记一条冲突已解决。
+    fn resolve_conflict(&self, _id: &str) -> ConflictWrite {
+        ConflictWrite::Unavailable("GraphLite store not available".to_string())
+    }
+
+    /// 标记全部未解决冲突。
+    fn resolve_all_conflicts(&self) -> ConflictWrite {
+        ConflictWrite::Unavailable("GraphLite store not available".to_string())
+    }
+
+    /// 补齐缺失向量（`POST /index/rebuild`）。
+    fn rebuild_index(&self) -> IndexRebuild {
+        IndexRebuild::Unavailable {
+            message: "GraphLite store not available".to_string(),
         }
     }
 

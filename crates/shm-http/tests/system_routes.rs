@@ -476,7 +476,7 @@ fn conceptual_concepts_passes_level_and_serializes() {
 }
 
 #[test]
-fn conceptual_analyze_is_503_even_with_communities() {
+fn conceptual_analyze_is_503_without_store_support() {
     let store = FakeStore {
         communities: Some(vec![CommunityNode {
             id: "c-1".to_string(),
@@ -490,10 +490,7 @@ fn conceptual_analyze_is_503_even_with_communities() {
     for ctx in [default_ctx(), ctx_with(Box::new(store), None)] {
         let resp = post(&ctx, "/conceptual/analyze");
         assert_eq!(resp.status, 503, "{}", resp.body);
-        assert_eq!(
-            detail(&resp),
-            "Conceptual analysis is not implemented in this server"
-        );
+        assert_eq!(detail(&resp), "GraphLite store not available");
     }
 }
 
