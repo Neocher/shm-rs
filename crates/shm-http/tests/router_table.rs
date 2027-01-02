@@ -763,6 +763,8 @@ fn r7_routes_are_dispatched_not_placeholder() {
                 Some("text/plain; charset=utf-8"),
                 "{method} {path}"
             );
+        } else if path == "/dashboard" {
+            assert_eq!(content_type, Some("text/html; charset=utf-8"));
         } else {
             assert_eq!(content_type, Some("application/json"), "{method} {path}");
         }
