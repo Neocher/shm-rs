@@ -13,21 +13,36 @@ pub const MAX_UPLOAD_SIZE: i64 = 10 * 1024 * 1024;
 pub const AUTH_401_BODY: &str = "{\"detail\":\"Invalid or missing API key. Set A2A_API_KEY env var or provide Authorization: Bearer <key> header.\"}";
 
 /// 认证：`A2A_API_KEY` 设了才启用；`Authorization: Bearer <k>` / `Authorization: ApiKey <k>` /
-/// `X-API-Key` 三取一，不匹配 → 401。返回 `Some` 表示拦截，`None` 表示放行。
+/// `X-API-Key` 任一命中即放行，否则 401。返回 `Some` 表示拦截，`None` 表示放行。
+///
+/// 与 Python 的差异：Python 只看 Authorization 或 X-API-Key 其中一个。挂在主端口后，
+/// `Authorization: Bearer` 已被主鉴权占用（放主 token），A2A key 只能走 `X-API-Key`，
+/// 所以三处都看。
 pub fn verify_auth(req: &A2aRequest, api_key: &str) -> Option<A2aResponse> {
     let auth = req.get_header("authorization").unwrap_or("");
-    let token = if let Some(rest) = auth.strip_prefix("Bearer ") {
-        rest
-    } else if let Some(rest) = auth.strip_prefix("ApiKey ") {
-        rest
-    } else {
-        req.get_header("x-api-key").unwrap_or("")
-    };
-    if token != api_key {
-        Some(A2aResponse::json(401, AUTH_401_BODY))
-    } else {
+    let candidates = [
+        auth.strip_prefix("Bearer ").unwrap_or(""),
+        auth.strip_prefix("ApiKey ").unwrap_or(""),
+        req.get_header("x-api-key").unwrap_or(""),
+    ];
+    // 不用短路：每个候选都比较，耗时与命中位置无关。
+    let hit = candidates
+        .iter()
+        .fold(false, |acc, c| acc | constant_time_eq(c, api_key));
+    if hit {
         None
+    } else {
+        Some(A2aResponse::json(401, AUTH_401_BODY))
     }
+}
+
+/// 定长比较（长度不同直接不等；长度本身不算秘密）。
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 /// 体限：非法/负 Content-Length → 400；超 10 MB → 413。返回 `Some` 表示拦截。

@@ -1863,14 +1863,21 @@ fn running_without_spawn(ctx: &crate::AppContext, now_u: u64) -> HttpResponse {
 /// - 已运行 → 200 `status:"running"`，不 bump epoch、不 spawn、`run_count` 不变；
 /// - 调度器不可用 → 503 `{"detail":"Dream scheduler not available"}`。
 pub fn dream_trigger(_req: &HttpRequest, ctx: &crate::AppContext) -> HttpResponse {
+    match trigger_dream(ctx) {
+        Ok((_, resp)) | Err(resp) => resp,
+    }
+}
+
+/// 显式触发：`Ok((是否新受理, 200 响应))`；调度器不可用 → `Err(503)`。A2A `/memory/dream` 复用。
+pub(crate) fn trigger_dream(ctx: &crate::AppContext) -> Result<(bool, HttpResponse), HttpResponse> {
     if !ctx.dream.is_available() {
-        return unavailable("Dream scheduler not available");
+        return Err(unavailable("Dream scheduler not available"));
     }
     let now_u = ctx.now();
-    match ctx.dream.begin_explicit() {
-        None => running_without_spawn(ctx, now_u),
-        Some(epoch) => accept_explicit_dream(ctx, now_u, epoch),
-    }
+    Ok(match ctx.dream.begin_explicit() {
+        None => (false, running_without_spawn(ctx, now_u)),
+        Some(epoch) => (true, accept_explicit_dream(ctx, now_u, epoch)),
+    })
 }
 
 /// POST /dream/reset

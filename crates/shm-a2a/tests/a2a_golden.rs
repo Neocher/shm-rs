@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use serde_json::Value;
 use shm_a2a::{
-    A2aConfig, A2aRequest, A2aResponse, DreamResult, EchoBackend, GatewayBackend, HealthResult,
-    ROUTES, RetrieveInput, RetrieveResult, SearchInput, SearchResult, StoreEpisodeInput,
-    StoreResult, WriteResult, handle,
+    A2aConfig, A2aRequest, A2aResponse, DreamResult, EchoBackend, GatewayBackend, GatewayError,
+    GatewayResult, HealthResult, ROUTES, RetrieveInput, RetrieveResult, SearchInput, SearchResult,
+    StoreEpisodeInput, StoreResult, WriteResult, handle,
 };
 
 const A2A_GOLDEN: &str = include_str!(concat!(
@@ -23,57 +23,57 @@ struct Probe {
 }
 
 impl GatewayBackend for Probe {
-    fn write_sensory(&self, _c: &str, _s: &str, _n: Option<&str>) -> WriteResult {
-        WriteResult {
+    fn write_sensory(&self, _c: &str, _s: &str, _n: Option<&str>) -> GatewayResult<WriteResult> {
+        Ok(WriteResult {
             record_id: "r".into(),
-            buffer_usage: 0.0,
-        }
+            buffer_usage: 0,
+        })
     }
-    fn store_episode(&self, req: &StoreEpisodeInput) -> StoreResult {
-        StoreResult {
+    fn store_episode(&self, req: &StoreEpisodeInput) -> GatewayResult<StoreResult> {
+        Ok(StoreResult {
             episode_id: "e".into(),
             status: "ok".into(),
             tau_initial: 0.0,
-            created_at: "t".into(),
+            created_at: 0.0,
             source: req.source.clone(),
-        }
+        })
     }
-    fn retrieve(&self, req: &RetrieveInput) -> RetrieveResult {
+    fn retrieve(&self, req: &RetrieveInput) -> GatewayResult<RetrieveResult> {
         self.retrieves.borrow_mut().push(req.clone());
-        RetrieveResult {
+        Ok(RetrieveResult {
             query: req.query.clone(),
             strategy_used: "hybrid".into(),
             results: vec![],
             total_found: 0,
             latency_ms: 0.0,
             degraded: false,
-        }
+        })
     }
-    fn search_vector(&self, req: &SearchInput) -> SearchResult {
+    fn search_vector(&self, req: &SearchInput) -> GatewayResult<SearchResult> {
         self.searches.borrow_mut().push(req.clone());
-        SearchResult {
+        Ok(SearchResult {
             query: req.query.clone(),
             results: vec![],
             total_found: 0,
             latency_ms: 0.0,
             degraded: false,
-        }
+        })
     }
-    fn health(&self) -> HealthResult {
-        HealthResult {
+    fn health(&self) -> GatewayResult<HealthResult> {
+        Ok(HealthResult {
             status: "ok".into(),
             graph_connected: true,
             faiss_loaded: true,
             dream_scheduler_running: true,
             stats: Value::Object(Default::default()),
             timestamp: 0.0,
-        }
+        })
     }
-    fn trigger_dream(&self, _m: &str) -> DreamResult {
-        DreamResult {
+    fn trigger_dream(&self, _m: &str) -> GatewayResult<DreamResult> {
+        Ok(DreamResult {
             accepted: true,
             message: "ok".into(),
-        }
+        })
     }
 }
 
@@ -253,6 +253,7 @@ fn auth_disabled_no_key() {
 fn auth_401_exact_body() {
     let cfg = A2aConfig {
         api_key: Some("secret".into()),
+        ..A2aConfig::default()
     };
     let r = handle(A2aRequest::new("GET", "/memory/health"), &cfg, &EchoBackend);
     assert_eq!(r.status, 401);
@@ -267,6 +268,7 @@ fn auth_401_exact_body() {
 fn auth_three_mechanisms() {
     let cfg = A2aConfig {
         api_key: Some("secret".into()),
+        ..A2aConfig::default()
     };
     // Bearer / ApiKey / X-API-Key 三取一，各 1 正 1 反
     let ok = |r: A2aResponse| assert_eq!(r.status, 200, "body={}", r.body);
@@ -311,6 +313,7 @@ fn auth_before_body_limit() {
     // 中间件顺序：auth → body_limit → route（无 key + 超大 body → 先 401 不是 413）
     let cfg = A2aConfig {
         api_key: Some("secret".into()),
+        ..A2aConfig::default()
     };
     let r = handle(
         post("/memory/write", "{}").header("Content-Length", "99999999"),
@@ -365,7 +368,7 @@ fn write_field_order() {
         &EchoBackend,
     );
     assert_eq!(r.status, 200);
-    assert_eq!(r.body, r#"{"record_id":"rec-0001","buffer_usage":0.42}"#);
+    assert_eq!(r.body, r#"{"record_id":"rec-0001","buffer_usage":3}"#);
 }
 
 #[test]
@@ -378,7 +381,7 @@ fn store_episode_field_order() {
     assert_eq!(r.status, 200);
     assert_eq!(
         r.body,
-        r#"{"episode_id":"ep-0001","status":"ok","tau_initial":0.5,"created_at":"2026-01-01T00:00:00Z","source":"user"}"#
+        r#"{"episode_id":"ep-0001","status":"ok","tau_initial":0.5,"created_at":1735689600.0,"source":"user"}"#
     );
 }
 
@@ -435,7 +438,7 @@ fn dream_fields() {
     assert_eq!(r.body, r#"{"accepted":true,"message":"dream triggered"}"#);
 }
 
-// ── 10. AgentCard 逐字节（D6：version 冻结 "5.10.0"） ───────────────
+// ── 10. AgentCard 逐字节（默认 url/version；宿主可覆盖） ───────────────
 
 #[test]
 fn agent_card_exact() {
@@ -459,4 +462,65 @@ fn determinism() {
     let r1 = handle(req.clone(), &A2aConfig::default(), &EchoBackend);
     let r2 = handle(req, &A2aConfig::default(), &EchoBackend);
     assert_eq!(r1, r2, "同请求同 cfg → byte 级一致");
+}
+
+// ── 12. 后端失败 → 对应状态码 + {"detail"}，不冒充成功 ────────────────
+
+struct Failing(GatewayError);
+
+impl GatewayBackend for Failing {
+    fn write_sensory(&self, _: &str, _: &str, _: Option<&str>) -> GatewayResult<WriteResult> {
+        Err(self.0.clone())
+    }
+    fn store_episode(&self, _: &StoreEpisodeInput) -> GatewayResult<StoreResult> {
+        Err(self.0.clone())
+    }
+    fn retrieve(&self, _: &RetrieveInput) -> GatewayResult<RetrieveResult> {
+        Err(self.0.clone())
+    }
+    fn search_vector(&self, _: &SearchInput) -> GatewayResult<SearchResult> {
+        Err(self.0.clone())
+    }
+    fn health(&self) -> GatewayResult<HealthResult> {
+        Err(self.0.clone())
+    }
+    fn trigger_dream(&self, _: &str) -> GatewayResult<DreamResult> {
+        Err(self.0.clone())
+    }
+}
+
+#[test]
+fn backend_errors_surface_with_status() {
+    let gw = Failing(GatewayError::new(503, "store \"down\""));
+    let cases = [
+        post("/memory/write", r#"{"content":"x"}"#),
+        post("/memory/store_episode", r#"{"content":"x"}"#),
+        post("/memory/retrieve", r#"{"query":"x"}"#),
+        post("/memory/search", r#"{"query":"x"}"#),
+        A2aRequest::new("GET", "/memory/health"),
+        A2aRequest::new("POST", "/memory/dream"),
+    ];
+    for req in cases {
+        let path = req.path.clone();
+        let r = handle(req, &A2aConfig::default(), &gw);
+        assert_eq!(r.status, 503, "{path}");
+        assert_eq!(r.body, r#"{"detail":"store \"down\""}"#, "{path}");
+    }
+}
+
+#[test]
+fn agent_card_uses_configured_url_and_version() {
+    let cfg = A2aConfig {
+        url: "http://127.0.0.1:8000".into(),
+        version: "6.28.2".into(),
+        ..A2aConfig::default()
+    };
+    let r = handle(
+        A2aRequest::new("GET", "/.well-known/agent-card.json"),
+        &cfg,
+        &EchoBackend,
+    );
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["url"], "http://127.0.0.1:8000");
+    assert_eq!(v["version"], "6.28.2");
 }

@@ -9,7 +9,8 @@ use crate::agent_card;
 use crate::request::A2aRequest;
 use crate::response::{A2aResponse, fmt_f64, json_escape};
 use crate::{
-    GatewayBackend, RetrieveInput, RetrieveResult, SearchInput, SearchResult, StoreEpisodeInput,
+    A2aConfig, GatewayBackend, GatewayError, RetrieveInput, RetrieveResult, SearchInput,
+    SearchResult, StoreEpisodeInput,
 };
 
 /// 7 路由（method, path）集合 —— 与 golden/a2a.json 一一对应，无缺无多。
@@ -24,7 +25,7 @@ pub const ROUTES: [(&str, &str); 7] = [
 ];
 
 /// 路由分发（认证/体限已在前置中间件处理）。
-pub fn route(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
+pub fn route(req: &A2aRequest, cfg: &A2aConfig, gw: &dyn GatewayBackend) -> A2aResponse {
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/memory/write") => write(req, gw),
         ("POST", "/memory/store_episode") => store_episode(req, gw),
@@ -32,7 +33,7 @@ pub fn route(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
         ("POST", "/memory/search") => search(req, gw),
         ("GET", "/memory/health") => health(gw),
         ("POST", "/memory/dream") => dream(req, gw),
-        ("GET", "/.well-known/agent-card.json") => agent_card::agent_card(),
+        ("GET", "/.well-known/agent-card.json") => agent_card::agent_card(&cfg.url, &cfg.version),
         _ => A2aResponse::json(404, r#"{"detail":"Not Found"}"#),
     }
 }
@@ -55,13 +56,16 @@ fn write(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
         Ok(n) => n,
         Err(r) => return r,
     };
-    let r = gw.write_sensory(&content, &source, namespace.as_deref());
+    let r = match gw.write_sensory(&content, &source, namespace.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return gateway_error(e),
+    };
     A2aResponse::json(
         200,
         format!(
             r#"{{"record_id":"{}","buffer_usage":{}}}"#,
             json_escape(&r.record_id),
-            fmt_f64(r.buffer_usage)
+            r.buffer_usage
         ),
     )
 }
@@ -97,22 +101,25 @@ fn store_episode(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
         Ok(None) => "private".to_string(),
         Err(r) => return r,
     };
-    let r = gw.store_episode(&StoreEpisodeInput {
+    let r = match gw.store_episode(&StoreEpisodeInput {
         content,
         source,
         metadata,
         namespace,
         force_promote,
         visibility,
-    });
+    }) {
+        Ok(r) => r,
+        Err(e) => return gateway_error(e),
+    };
     A2aResponse::json(
         200,
         format!(
-            r#"{{"episode_id":"{}","status":"{}","tau_initial":{},"created_at":"{}","source":"{}"}}"#,
+            r#"{{"episode_id":"{}","status":"{}","tau_initial":{},"created_at":{},"source":"{}"}}"#,
             json_escape(&r.episode_id),
             json_escape(&r.status),
             fmt_f64(r.tau_initial),
-            json_escape(&r.created_at),
+            fmt_f64(r.created_at),
             json_escape(&r.source)
         ),
     )
@@ -147,15 +154,17 @@ fn retrieve(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
         Ok(s) => s,
         Err(r) => return r,
     };
-    let r = gw.retrieve(&RetrieveInput {
+    match gw.retrieve(&RetrieveInput {
         query,
         top_k,
         namespace,
         include_shared,
         session_ts,
         strategy,
-    });
-    retrieve_response(r)
+    }) {
+        Ok(r) => retrieve_response(r),
+        Err(e) => gateway_error(e),
+    }
 }
 
 fn retrieve_response(r: RetrieveResult) -> A2aResponse {
@@ -199,8 +208,10 @@ fn search(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
         Ok(k) => k,
         Err(r) => return r,
     };
-    let r = gw.search_vector(&SearchInput { query, top_k });
-    search_response(r)
+    match gw.search_vector(&SearchInput { query, top_k }) {
+        Ok(r) => search_response(r),
+        Err(e) => gateway_error(e),
+    }
 }
 
 fn search_response(r: SearchResult) -> A2aResponse {
@@ -231,7 +242,10 @@ fn search_response(r: SearchResult) -> A2aResponse {
 }
 
 fn health(gw: &dyn GatewayBackend) -> A2aResponse {
-    let h = gw.health();
+    let h = match gw.health() {
+        Ok(h) => h,
+        Err(e) => return gateway_error(e),
+    };
     A2aResponse::json(
         200,
         format!(
@@ -261,7 +275,10 @@ fn dream(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
             Err(r) => return r,
         }
     };
-    let r = gw.trigger_dream(&mode);
+    let r = match gw.trigger_dream(&mode) {
+        Ok(r) => r,
+        Err(e) => return gateway_error(e),
+    };
     A2aResponse::json(
         200,
         format!(
@@ -273,6 +290,13 @@ fn dream(req: &A2aRequest, gw: &dyn GatewayBackend) -> A2aResponse {
 }
 
 // ── 校验助手 ────────────────────────────────────────────────────────
+
+fn gateway_error(e: GatewayError) -> A2aResponse {
+    A2aResponse::json(
+        e.status,
+        format!(r#"{{"detail":"{}"}}"#, json_escape(&e.detail)),
+    )
+}
 
 fn parse_body(body: &str) -> Result<Value, A2aResponse> {
     serde_json::from_str(body)
