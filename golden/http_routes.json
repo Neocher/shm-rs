@@ -316,6 +316,11 @@
   },
   {
     "method": "POST",
+    "path": "/episodes/{episode_id}/archive",
+    "summary": "归档情节节点，可恢复（Rust 新增）"
+  },
+  {
+    "method": "POST",
     "path": "/episodes/{episode_id}/restore",
     "summary": "恢复已归档情节节点"
   },

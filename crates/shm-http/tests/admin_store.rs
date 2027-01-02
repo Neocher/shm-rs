@@ -86,6 +86,16 @@ impl WriterBackend for SharedWriter {
     fn resolve_all_conflicts(&self) -> shm_http::ConflictWrite {
         self.0.resolve_all_conflicts()
     }
+    fn archive(
+        &self,
+        id: &str,
+        audit: Option<&dyn shm_http::AuditBackend>,
+    ) -> shm_http::ArchiveOutcome {
+        self.0.archive(id, audit)
+    }
+    fn restore(&self, id: &str) -> shm_http::RestoreOutcome {
+        self.0.restore(id)
+    }
     fn rebuild_index(&self) -> shm_http::IndexRebuild {
         self.0.rebuild_index()
     }
@@ -526,4 +536,54 @@ fn conceptual_analyze_counts_shared_keywords_across_communities_without_storing(
     assert_eq!(v["concepts"][0]["concept_name"], "rust");
     assert_eq!(v["concepts"][0]["abstraction_level"], "theory");
     assert_eq!(fx.store.count_nodes(None).unwrap(), 4);
+}
+
+#[test]
+fn archive_only_marks_audits_first_and_is_undone_by_restore() {
+    let _g = db_guard();
+    let mut fx = fixture("arch", &[("noise", 1), ("keep me", 2)]);
+    let id = fx.remember("noise");
+    let path = format!("/episodes/{id}/archive");
+    let before = fx.node(NodeLabel::EpisodeNode, &id).unwrap();
+    let blocks = |fx: &Fx| {
+        let text = std::fs::read_to_string(fx.dir.join("audit_chain.json")).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        v.as_array().unwrap().len()
+    };
+
+    let (st, v) = fx.post(&path, json!({}));
+    assert_eq!((st, &v["status"]), (200, &json!("archived")), "{v}");
+    assert_eq!(v["episode_id"], json!(id));
+    let mut after = fx.node(NodeLabel::EpisodeNode, &id).unwrap();
+    assert_eq!(after.remove("archived"), Some(PropValue::Bool(true)));
+    let mut expect = before;
+    expect.remove("archived");
+    assert_eq!(after, expect, "只加标记");
+    assert_eq!(fx.vector_hits(1), std::slice::from_ref(&id));
+    assert_eq!(blocks(&fx), 1);
+
+    let (st, v) = fx.post(&path, json!({}));
+    assert_eq!((st, &v["status"]), (200, &json!("already_archived")));
+    assert_eq!(blocks(&fx), 1, "重复归档不再写审计");
+
+    let (st, _) = fx.post(&format!("/episodes/{id}/restore"), json!({}));
+    assert_eq!(st, 200);
+    let props = fx.node(NodeLabel::EpisodeNode, &id).unwrap();
+    assert_eq!(props.get("archived"), Some(&s("false")));
+    assert_eq!(props.get("content"), Some(&s("noise")));
+
+    assert_eq!(fx.post("/episodes/ghost/archive", json!({})).0, 404);
+    let locked = fx.remember("keep me");
+    let mark = Props::from([("protected".to_string(), PropValue::Bool(true))]);
+    fx.store
+        .patch_node_props(NodeLabel::EpisodeNode, &locked, &mark)
+        .unwrap();
+    let locked_path = format!("/episodes/{locked}/archive");
+    assert_eq!(fx.post(&locked_path, json!({})).0, 422);
+
+    // 没有审计后端：503，且不改库。
+    fx.ctx.store = Box::new(OverGraphStoreBackend::new(Arc::clone(&fx.store)));
+    assert_eq!(fx.post(&path, json!({})).0, 503);
+    let props = fx.node(NodeLabel::EpisodeNode, &id).unwrap();
+    assert_eq!(props.get("archived"), Some(&s("false")));
 }

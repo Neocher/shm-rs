@@ -412,6 +412,12 @@ pub const ROUTES: &[Route] = &[
     },
     Route {
         method: "POST",
+        template: "/episodes/{episode_id}/archive",
+        params: &["episode_id"],
+        target: RouteTarget::Implemented(episode_archive),
+    },
+    Route {
+        method: "POST",
         template: "/episodes/{episode_id}/restore",
         params: &["episode_id"],
         target: RouteTarget::Implemented(episode_restore),
@@ -629,6 +635,14 @@ fn capture_param(req: &HttpRequest, name: &str) -> Option<String> {
 fn session_memories(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
     match capture_param(req, "session_id") {
         Some(id) => memory_reads::session_memories(&id, req, ctx),
+        None => not_found(),
+    }
+}
+
+/// 带参 handler：`POST /episodes/{episode_id}/archive`。
+fn episode_archive(req: &HttpRequest, ctx: &AppContext) -> HttpResponse {
+    match capture_param(req, "episode_id") {
+        Some(id) => handlers::archive(&id, ctx),
         None => not_found(),
     }
 }

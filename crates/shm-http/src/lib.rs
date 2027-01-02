@@ -972,6 +972,16 @@ pub struct MultimodalResult {
     pub error: Option<String>,
 }
 
+/// 归档端点结果（`POST /episodes/{id}/archive`）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArchiveOutcome {
+    Archived,
+    AlreadyArchived,
+    NotFound,
+    Refused { reason: String },
+    Unavailable { message: String },
+}
+
 /// restore 端点结果（`POST /episodes/{episode_id}/restore`；真实 unarchive）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum RestoreOutcome {
@@ -1145,6 +1155,17 @@ pub trait WriterBackend: Send + Sync {
             episode_id: String::new(),
             persisted: false,
             error: Some("multimodal not supported".to_string()),
+        }
+    }
+
+    /// 归档一条记忆（只加标记，可用 `restore` 恢复；默认不支持 → 503）。
+    fn archive(
+        &self,
+        _id: &str,
+        _audit: Option<&dyn crate::sidecar::audit::AuditBackend>,
+    ) -> ArchiveOutcome {
+        ArchiveOutcome::Unavailable {
+            message: "archive not supported".to_string(),
         }
     }
 

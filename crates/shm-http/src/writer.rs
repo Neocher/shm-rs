@@ -34,8 +34,8 @@ use crate::index_rebuild::IndexRebuild;
 use crate::reconcile::{ReconcileLog, ReconcileOutcome, ReconcileRequest};
 use crate::sidecar::audit::AuditBackend;
 use crate::{
-    DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError, MediaKind,
-    MultimodalInput, MultimodalResult, PromoteOutcome, RelationItem, RelationsOutcome,
+    ArchiveOutcome, DeleteNamespaceOutcome, DreamApplyOps, DreamApplyOutcome, Embed, MediaError,
+    MediaKind, MultimodalInput, MultimodalResult, PromoteOutcome, RelationItem, RelationsOutcome,
     RestoreOutcome, SupersedeOutcome, WriteInput, WriteResult, WriterBackend, supersede,
 };
 
@@ -1283,6 +1283,10 @@ impl WriterBackend for OverGraphWriterBackend {
         audit: Option<&dyn AuditBackend>,
     ) -> ReconcileOutcome {
         self.reconcile_memory(req, audit)
+    }
+
+    fn archive(&self, id: &str, audit: Option<&dyn AuditBackend>) -> ArchiveOutcome {
+        self.archive_memory(id, audit)
     }
 
     fn reconcile_log(&self, limit: usize) -> Option<ReconcileLog> {

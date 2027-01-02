@@ -20,7 +20,7 @@ use crate::reconcile::{
 };
 use crate::sidecar::audit::AuditBackend;
 use crate::sidecar::dream_source::prop_truthy;
-use crate::{HyperedgeView, supersede};
+use crate::{ArchiveOutcome, HyperedgeView, supersede};
 
 const WRITABLE: [&str; 3] = ["content", "source", "visibility"];
 
@@ -53,6 +53,69 @@ fn now_secs() -> f64 {
 }
 
 impl OverGraphWriterBackend {
+    /// 先写审计，再只加 `archived` 标记；原文和向量不动，可用 `restore` 恢复。
+    pub(super) fn archive_memory(
+        &self,
+        id: &str,
+        audit: Option<&dyn AuditBackend>,
+    ) -> ArchiveOutcome {
+        let result = {
+            let _guard = self.lock_write();
+            self.archive_locked(id, audit)
+        };
+        match result {
+            Ok(ArchiveOutcome::Archived) => {
+                self.notify_write();
+                ArchiveOutcome::Archived
+            }
+            Ok(other) => other,
+            Err(message) => ArchiveOutcome::Unavailable { message },
+        }
+    }
+
+    fn archive_locked(
+        &self,
+        id: &str,
+        audit: Option<&dyn AuditBackend>,
+    ) -> Result<ArchiveOutcome, String> {
+        let Some(props) = self.read_episode_props(id).map_err(|e| e.to_string())? else {
+            return Ok(ArchiveOutcome::NotFound);
+        };
+        if prop_truthy(&props, "archived") {
+            return Ok(ArchiveOutcome::AlreadyArchived);
+        }
+        if Self::is_protected_or_quarantined(&props) {
+            return Ok(ArchiveOutcome::Refused {
+                reason: "memory is protected or quarantined".to_string(),
+            });
+        }
+        let audit = audit.ok_or("audit backend not configured, nothing was changed")?;
+        let size = self
+            .store
+            .count_nodes(Some(NodeLabel::EpisodeNode))
+            .map_err(|e| e.to_string())? as u64;
+        let op = AuditOperation {
+            op_type: OpType::Update,
+            node_id: id.to_string(),
+            old_value: Some(Self::props_snapshot(&props)),
+            new_value: Some("archived".to_string()),
+            reason: "manual archive".to_string(),
+        };
+        let stats = BlockStats {
+            created: 0,
+            updated: 1,
+            deleted: 0,
+            before_size: size,
+            after_size: size,
+        };
+        audit
+            .append(&[op], &stats)
+            .map_err(|e| format!("audit write failed: {e}"))?;
+        self.patch_episode(id, &[("archived", PropValue::Bool(true))])
+            .map_err(|e| e.to_string())?;
+        Ok(ArchiveOutcome::Archived)
+    }
+
     pub(super) fn create_hyperedge_from(&self, spec: &HyperedgeSpec, now: f64) -> HyperedgeOutcome {
         let result = {
             let _guard = self.lock_write();

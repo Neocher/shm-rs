@@ -9,9 +9,9 @@ use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
 use crate::version::{VERSION, VERSION_NAME};
 use crate::{
-    DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, EntityRelations, MediaError, MediaKind,
-    MultimodalInput, PromoteOutcome, RelNeighbor, RelationItem, RelationsOutcome, RestoreOutcome,
-    RetrieveRequest, Strategy, SupersedeOutcome, WriteInput, WriteResult,
+    ArchiveOutcome, DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, EntityRelations, MediaError,
+    MediaKind, MultimodalInput, PromoteOutcome, RelNeighbor, RelationItem, RelationsOutcome,
+    RestoreOutcome, RetrieveRequest, Strategy, SupersedeOutcome, WriteInput, WriteResult,
 };
 
 /// 批量 episodes 上限（P3：超限 → 422 `too many episodes (max 100)`）。
@@ -973,6 +973,25 @@ pub fn restore(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
         RestoreOutcome::NotFound => not_found(&format!("Episode {episode_id} not found")),
         RestoreOutcome::Unavailable { message } => unavailable(&message),
     }
+}
+
+/// POST /episodes/{episode_id}/archive：检索默认不再返回，原文保留；重复归档同样返回 200。
+pub fn archive(episode_id: &str, ctx: &crate::AppContext) -> HttpResponse {
+    let audit = ctx.store.audit_backend();
+    let status = match ctx.writer.archive(episode_id, audit.as_deref()) {
+        ArchiveOutcome::Archived => "archived",
+        ArchiveOutcome::AlreadyArchived => "already_archived",
+        ArchiveOutcome::NotFound => return not_found(&format!("Episode {episode_id} not found")),
+        ArchiveOutcome::Refused { reason } => return unprocessable(&reason),
+        ArchiveOutcome::Unavailable { message } => return unavailable(&message),
+    };
+    HttpResponse::json(
+        200,
+        format!(
+            "{{\"episode_id\":\"{}\",\"status\":\"{status}\"}}",
+            json_escape(episode_id)
+        ),
+    )
 }
 
 /// DELETE /memories/namespace/{namespace}
