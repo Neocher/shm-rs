@@ -205,7 +205,8 @@ fn skip_paths_reach_handler_without_token() {
     let resp = handle(HttpRequest::new("GET", "/api/version"), &cfg, &ctx);
     assert_eq!(resp.status, 200, "/api/version: {}", resp.body);
     assert!(
-        resp.body.contains("\"version\":\"6.28.2\""),
+        resp.body
+            .contains(&format!("\"version\":\"{}\"", shm_http::VERSION)),
         "{}",
         resp.body
     );

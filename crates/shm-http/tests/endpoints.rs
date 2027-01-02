@@ -183,10 +183,12 @@ fn health_keyset_matches_golden_recursively() {
     // golden/health.json 生成时把 `stats.memory` 折叠为 `memory_status`（易变），但 Python 真值
     // 确实返回 rss_mb/vms_mb（observability/health.py:205-206）。恰好这两条允许为额外键；
     // 其余任何层级的多发键仍失败。
-    const VOLATILE_MEMORY_EXTRAS: [&str; 2] = ["stats.memory.rss_mb", "stats.memory.vms_mb"];
+    // `stats.commit` 是 Rust 版新增的编译提交号，Python 版没有。
+    const ALLOWED_EXTRAS: [&str; 3] =
+        ["stats.memory.rss_mb", "stats.memory.vms_mb", "stats.commit"];
     let extras: Vec<String> = extras
         .into_iter()
-        .filter(|p| !VOLATILE_MEMORY_EXTRAS.contains(&p.as_str()))
+        .filter(|p| !ALLOWED_EXTRAS.contains(&p.as_str()))
         .collect();
 
     // 不多：除上面两条易变真值外，任何层级都不允许多发键（含 stats.* / stats.memory.* 深层）
@@ -272,8 +274,8 @@ fn health_has_18_required_keys_and_no_community_metrics() {
     // stats.version / stats.version_name 来自单一常量（P4）
     assert_eq!(v["stats"]["version"].as_str(), Some(VERSION));
     assert_eq!(v["stats"]["version_name"].as_str(), Some(VERSION_NAME));
-    assert_eq!(VERSION, "6.28.2");
-    assert_eq!(VERSION_NAME, "StateRestore");
+    assert!(v["stats"]["commit"].as_str().is_some_and(|c| !c.is_empty()));
+    assert!(VERSION.starts_with("7."), "Rust 版从 7.0.0 起独立编号");
 }
 
 // ── #3: /api/health 恰好 3 键且 200（P3=False） ─────────────────────────────

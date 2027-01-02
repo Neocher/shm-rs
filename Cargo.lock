@@ -609,28 +609,28 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shm-a2a"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "shm-acp"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "shm-cli"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "shm-core"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde_json",
  "vstd",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "shm-engine"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "sha2",
  "shm-model",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "shm-governance"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "blake3",
  "serde",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "shm-http"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "regex",
  "serde_json",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "shm-llm"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde_json",
  "ureq",
@@ -679,14 +679,14 @@ dependencies = [
 
 [[package]]
 name = "shm-mcp"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "shm-model"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -696,11 +696,11 @@ dependencies = [
 
 [[package]]
 name = "shm-retrieval"
-version = "0.1.0"
+version = "7.0.0"
 
 [[package]]
 name = "shm-server"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "shm-store"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "overgraph",
  "shm-model",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "shm-store-overgraph"
-version = "0.1.0"
+version = "7.0.0"
 dependencies = [
  "overgraph",
  "serde_json",

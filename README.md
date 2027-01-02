@@ -1,7 +1,8 @@
 # SHM Rust 迁移工作区
 
-Python 版（v6.28.2，基线 tag `migration-base-v6.28.2`）保持不变，作为迁移期的 oracle；
-Rust 实现在本目录按 crate 逐步落地，当前只有 `crates/shm-core`（P0 冒烟）。
+当前版本 **7.0.0**，已替代 Python 版（最后版本 6.28.2，基线 tag `migration-base-v6.28.2`）提供服务。
+版本号只在根 `Cargo.toml` 的 `workspace.package.version` 维护；`GET /health` 的 `stats.version` 和
+`stats.commit` 显示正在运行的版本与提交。
 
 ## 环境（pdd-kit 固定版本，别用系统 rustup 的版本跑验证）
 

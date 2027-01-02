@@ -7,7 +7,7 @@ use shm_retrieval::FusedItem;
 
 use crate::request::HttpRequest;
 use crate::response::{HttpResponse, json_escape};
-use crate::version::{VERSION, VERSION_NAME};
+use crate::version::{COMMIT, VERSION, VERSION_NAME};
 use crate::{
     ArchiveOutcome, DEFAULT_RETRIEVE_TOP_K, DeleteNamespaceOutcome, EntityRelations, MediaError,
     MediaKind, MultimodalInput, PromoteOutcome, RelNeighbor, RelationItem, RelationsOutcome,
@@ -846,7 +846,7 @@ fn health_body(ctx: &crate::AppContext, mem: Option<crate::procfs::MemInfo>) -> 
         concat!(
             "{{\"status\":\"ok\",\"graph_connected\":{},\"faiss_loaded\":{},",
             "\"dream_scheduler_running\":{},\"timestamp\":{},",
-            "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"uptime_seconds\":{},",
+            "\"stats\":{{\"version\":\"{}\",\"version_name\":\"{}\",\"commit\":\"{}\",\"uptime_seconds\":{},",
             "\"vector_index_size\":{},\"faiss_index_size\":0,\"chain_verified\":{},",
             "\"node_count\":{},\"hyperedge_count\":{},\"last_dream_time\":{},\"dream_run_count\":{},",
             "\"circuit_breaker\":{{\"state\":\"not_configured\"}},",
@@ -858,6 +858,7 @@ fn health_body(ctx: &crate::AppContext, mem: Option<crate::procfs::MemInfo>) -> 
         now,
         VERSION,
         VERSION_NAME,
+        COMMIT,
         uptime,
         stats.vector_index_size,
         chain_verified,

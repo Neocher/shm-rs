@@ -2,5 +2,8 @@
 resolver = "2"
 members = ["crates/shm-core", "crates/shm-model", "crates/shm-store", "crates/shm-store-overgraph", "crates/shm-engine", "crates/shm-retrieval", "crates/shm-governance", "crates/shm-http", "crates/shm-mcp", "crates/shm-a2a", "crates/shm-acp", "crates/shm-cli", "crates/shm-llm", "crates/shm-server"]
 
+[workspace.package]
+version = "7.0.0"
+
 [profile.release]
 opt-level = 3

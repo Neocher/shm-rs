@@ -134,7 +134,7 @@ pub use sidecar::{
     serialize_audit_block,
 };
 pub use store_backend::OverGraphStoreBackend;
-pub use version::{VERSION, VERSION_NAME};
+pub use version::{COMMIT, VERSION, VERSION_NAME};
 pub use whitelist::{QueryBlock, validate_readonly_query};
 pub use working_memory::{MemoryItem, WORKING_MEMORY_MAX, WorkingMemory};
 pub use writer::{OverGraphWriterBackend, WriterOptions};
