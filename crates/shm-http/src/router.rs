@@ -505,6 +505,36 @@ pub const ROUTES: &[Route] = &[
         params: &[],
         target: RouteTarget::Implemented(crate::a2a_gateway::serve),
     },
+    Route {
+        method: "GET",
+        template: "/dashboard",
+        params: &[],
+        target: RouteTarget::Implemented(crate::dashboard::serve),
+    },
+    Route {
+        method: "GET",
+        template: "/dashboard/api/overview",
+        params: &[],
+        target: RouteTarget::Implemented(crate::dashboard::serve),
+    },
+    Route {
+        method: "GET",
+        template: "/dashboard/api/memories",
+        params: &[],
+        target: RouteTarget::Implemented(crate::dashboard::serve),
+    },
+    Route {
+        method: "GET",
+        template: "/dashboard/api/dreams",
+        params: &[],
+        target: RouteTarget::Implemented(crate::dashboard::serve),
+    },
+    Route {
+        method: "GET",
+        template: "/dashboard/api/logs",
+        params: &[],
+        target: RouteTarget::Implemented(crate::dashboard::serve),
+    },
 ];
 
 /// 按 `method` + `path` 匹配路由；返回路由项与按模板顺序捕获的参数值。

@@ -393,5 +393,30 @@
     "method": "GET",
     "path": "/.well-known/agent-card.json",
     "summary": "A2A 网关（挂主端口）"
+  },
+  {
+    "method": "GET",
+    "path": "/dashboard",
+    "summary": "仪表盘"
+  },
+  {
+    "method": "GET",
+    "path": "/dashboard/api/overview",
+    "summary": "仪表盘"
+  },
+  {
+    "method": "GET",
+    "path": "/dashboard/api/memories",
+    "summary": "仪表盘"
+  },
+  {
+    "method": "GET",
+    "path": "/dashboard/api/dreams",
+    "summary": "仪表盘"
+  },
+  {
+    "method": "GET",
+    "path": "/dashboard/api/logs",
+    "summary": "仪表盘"
   }
 ]

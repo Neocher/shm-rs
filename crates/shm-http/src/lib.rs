@@ -27,6 +27,7 @@ use shm_store::{
 pub mod a2a_gateway;
 pub mod backfill;
 pub mod bm25;
+pub mod dashboard;
 pub mod dream_candidate;
 pub mod dream_persist;
 pub mod dream_run;
@@ -415,6 +416,20 @@ pub trait StoreBackend: Send + Sync {
     /// 真实 OverGraph 后端覆写为一次 `get_nodes_batch`。
     fn node_summaries(&self, ids: &[String]) -> Vec<Option<NodeSummary>> {
         ids.iter().map(|id| self.node_summary(id)).collect()
+    }
+
+    /// 仪表盘计数（不含已归档）；`None` = 后端不支持或读失败 → 503。
+    fn dashboard_counts(&self) -> Option<dashboard::Counts> {
+        None
+    }
+
+    /// 仪表盘记忆页（新的在前，不含已归档）：`(未归档总数, 本页)`；`None` → 503。
+    fn dashboard_memories(
+        &self,
+        _offset: usize,
+        _limit: usize,
+    ) -> Option<(usize, Vec<dashboard::MemoryRow>)> {
+        None
     }
 
     /// 读节点溯源链（R7-25 `GET /memories/audit/{node_id}`）。

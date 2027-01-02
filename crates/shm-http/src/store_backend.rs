@@ -401,6 +401,18 @@ impl StoreBackend for OverGraphStoreBackend {
         }
     }
 
+    fn dashboard_counts(&self) -> Option<crate::dashboard::Counts> {
+        crate::dashboard::store_counts(&self.store).ok()
+    }
+
+    fn dashboard_memories(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(usize, Vec<crate::dashboard::MemoryRow>)> {
+        crate::dashboard::store_memories(&self.store, offset, limit).ok()
+    }
+
     fn memory_history(
         &self,
         id: &str,
